@@ -1,6 +1,6 @@
 {
   "name": "CloudDive 云桌面",
-  "description": "不用装命令行，在 Cindy 里直接打开专属云端 Linux 桌面和浏览器，支持 CNB / GitHub 私有仓一键开机与扫码接管。",
+  "description": "不用装命令行，在 Cindy 里按需拉起专属云端 Linux 桌面和浏览器，支持多云主机命名、自适应高帧率与多 AI / 独立语音模型。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "panel": {
     "title": "CloudDive 云桌面"
@@ -45,14 +45,35 @@
     "clouddive_up": {
       "description": "「打开 / 启动 / 连接 / 查看云电脑」的唯一首选一步直达入口（直接调用即可，无需先调用 clouddive_status 或 clouddive_handoff）。支持零档案极速一步启动：尚未保存任何档案且未传 profile 时，自动校验目标后端凭证、全量发现已有 CloudDive 私有仓无损接入开机，或自动新建私有仓并立即开机；已有档案时按需唤醒或复用指定 CloudDive 私有云桌面实例，等待加密存档恢复，自动热切对齐目标分辨率、自适应帧率与 autoOverlay 偏好，并在 Cindy 内展开高清画面。若缺少 CNB 凭证，严禁调用 connect_account（否则会误弹 GitHub 登录窗），请改用 get_settings_link(page='ghosts', query='CloudDive') 引导用户在插件详情页点「使用」展开右侧面板保存 cnb_token。"
     },
+    "clouddive_status": {
+      "description": "只读查询 CloudDive 云桌面运行状态、分辨率、CPU、闲置倒计时、控制权归属、存档恢复状态、镜像版本漂移与档案列表；即使尚未配置任何档案也始终返回脱敏的双后端凭证就绪态（backends、secrets）、独立插件目录与 Vault 状态（pluginHome）及零 CLI 下一步引导（nextStep）。配置 CNB 时严禁调用 connect_account，应按 nextStep 引导用户前往插件设置页。"
+    },
+    "clouddive_open_viewer": {
+      "description": "为运行中的 CloudDive 云桌面签发 30 分钟有效 Viewer 票据，并直接在 Cindy 内置云桌面视图中展开高清交互画面。"
+    },
     "clouddive_handoff": {
       "description": "仅在自动化执行中遇到人工登录 / 扫码 / 验证码需要暂停并移交控制权、等待用户点交还时使用；用户只是说「帮我打开云电脑」时严禁调用本工具，请直接调用 clouddive_up。本工具一步完成人工接管交接：自动确保云桌面在线、打开目标网址、推送桌面提示条、移交控制权、在 Cindy 右侧栏展开画面并弹出带「交还控制权」按钮的交互卡片，可选阻塞等待用户交还。"
+    },
+    "clouddive_web_search": {
+      "description": "通过运行中的 CloudDive 网关执行免浏览器极速联网搜索（POST /web-search），返回标题、还原后的真实链接和摘要。"
     },
     "clouddive_browser": {
       "description": "通过 Playwright/CDP 操控云桌面内持久登录态的有头 Chrome 浏览器（支持 open/snapshot/read/click/fill/type/press/scroll/eval/screenshot/tabs/switch_tab/new_tab/close_tab/back/forward/reload/wait/dialog/fetch/hover/select/upload/batch）。关闭网页标签页优先使用 action='close_tab'，严禁用 clouddive_exec 强杀整个 Chrome 进程以免破坏 CDP 9222 自动化通道。全局继承档案（非隔离 Vault，含默认档与继承全局的非默认档）的截图会自动入库供 Cindy 原生预览；隔离 Vault 域按安全隔离边界跳过宿主自动入库。"
     },
+    "clouddive_desktop": {
+      "description": "操控云端完整 Linux X11 桌面 GUI（默认 1920x1080）：截图（可选 100px 坐标网格）、键鼠点击/拖拽/滚轮/输入/快捷键、列出与聚焦窗口及启动原生桌面应用。"
+    },
+    "clouddive_exec": {
+      "description": "在运行中的 CloudDive 云端 Linux 容器内执行 Bash 命令（走脱敏环境，默认工作目录 /workspace），返回 exitCode、stdout 与 stderr。"
+    },
     "clouddive_manage": {
-      "description": "管理 CloudDive 生命周期与环境：save（加密存档，支持指定 sn）、down（存档并销毁实例，支持 sn/all/branch 与 allowSkippedSave，默认 false 仅放行 skipped 保存分支、真实保存失败仍中止）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、control（查看或切换人机控制权）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读体检，空档案下也始终返回脱敏的双后端/凭证就绪态、独立插件目录与 Vault 状态及零 CLI 下一步引导；配置 CNB 严禁调用 connect_account）。"
+      "description": "管理 CloudDive 生命周期与环境：save（加密存档，支持指定 sn）、down（存档并销毁实例，支持 sn/all/branch 与 allowSkippedSave，默认 false 仅放行 skipped 保存分支、真实保存失败仍中止）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率/帧率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、control（查看或切换人机控制权）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读体检，空档案下也始终返回脱敏的双后端/凭证就绪态、独立插件目录与 Vault 状态及零 CLI 下一步引导；配置 CNB 严禁调用 connect_account）。"
+    },
+    "clouddive_ui_state": {
+      "description": "仅供插件内置工作台与状态栏弹层读取当前 CloudDive 档案列表、运行态、分辨率、核数与后端摘要。"
+    },
+    "clouddive_ui_action": {
+      "description": "仅供插件内置工作台、实时云桌面视图与状态栏弹层执行唤醒开机、切换档案、调整分辨率/核数/帧率、加密存档、查看快照、运行体检、关机与按新规格重启操作。"
     }
   }
 }

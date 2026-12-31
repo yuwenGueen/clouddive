@@ -6,6 +6,60 @@ import { t } from "./viewer-i18n.mjs";
 
 export const AUDIO_FRAME_PCM16 = 0x11;
 export const AUDIO_HEADER_BYTES = 13;
+export const AUDIO_PREF_STORAGE_KEY = "clouddive_viewer_audio_pref";
+
+function resolveAudioStorage(explicit) {
+  if (explicit !== undefined) return explicit;
+  try {
+    if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+  } catch {}
+  return null;
+}
+
+export function normalizeAudioPref(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "on") return "on";
+  if (s === "off") return "off";
+  return null;
+}
+
+export function loadAudioPref(storage) {
+  try {
+    return normalizeAudioPref(resolveAudioStorage(storage)?.getItem?.(AUDIO_PREF_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+
+export function saveAudioPref(pref, storage) {
+  const norm = normalizeAudioPref(pref);
+  try {
+    const st = resolveAudioStorage(storage);
+    if (norm) st?.setItem?.(AUDIO_PREF_STORAGE_KEY, norm);
+    else st?.removeItem?.(AUDIO_PREF_STORAGE_KEY);
+  } catch {}
+  return norm;
+}
+
+export function shouldShowAudioPrompt({
+  available = false,
+  playing = false,
+  enabled = false,
+  voiceActive = false,
+  mutedByVoice = false,
+  promptDismissed = false,
+  lifecycleRunning = true,
+} = {}) {
+  return Boolean(
+    lifecycleRunning &&
+    available &&
+    playing &&
+    !enabled &&
+    !voiceActive &&
+    !mutedByVoice &&
+    !promptDismissed,
+  );
+}
 
 /**
  * Decode a binary audio packet from WSS /viewer/audio:
@@ -108,12 +162,19 @@ export function createDesktopAudioPlayer({
   wsUrl,
   onStateChange = null,
   showToast = null,
+  storage = undefined,
+  audioContextFactory = null,
+  webSocketFactory = null,
 } = {}) {
   let enabled = false;
   let available = false;
+  let playing = false;
   let connected = false;
   let mutedByVoice = false;
   let voiceActive = false;
+  let preferred = loadAudioPref(storage);
+  let autoUnlockArmed = preferred === "on";
+  let promptDismissed = false;
   let sampleRate = 24000;
   let channels = 2;
   let ws = null;
@@ -123,13 +184,29 @@ export function createDesktopAudioPlayer({
   const activeSources = new Set();
   const scheduler = createAudioJitterScheduler();
 
+  function computePromptVisible({ lifecycleRunning = true } = {}) {
+    return shouldShowAudioPrompt({
+      available,
+      playing,
+      enabled,
+      voiceActive,
+      mutedByVoice,
+      promptDismissed,
+      lifecycleRunning,
+    });
+  }
+
   function emitState() {
     onStateChange?.({
       enabled,
       available,
+      playing,
       connected,
       mutedByVoice,
       voiceActive,
+      pref: preferred,
+      promptDismissed,
+      shouldShowPrompt: computePromptVisible(),
       sampleRate,
       channels,
     });
@@ -155,24 +232,41 @@ export function createDesktopAudioPlayer({
   }
 
   function ensureAudioContextUnlocked() {
-    const AudioCtor = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtor) return false;
-    if (!audioCtx || audioCtx.state === "closed") {
-      audioCtx = new AudioCtor();
-      gainNode = audioCtx.createGain();
-      gainNode.gain.value = 1;
-      gainNode.connect(audioCtx.destination);
+    try {
+      if (typeof audioContextFactory === "function") {
+        if (!audioCtx || audioCtx.state === "closed") {
+          audioCtx = audioContextFactory();
+          if (!audioCtx) return false;
+          gainNode = audioCtx.createGain();
+          gainNode.gain.value = 1;
+          gainNode.connect(audioCtx.destination);
+        }
+        if (audioCtx.state === "suspended" && typeof audioCtx.resume === "function") {
+          void Promise.resolve(audioCtx.resume()).catch(() => {});
+        }
+        return true;
+      }
+      const AudioCtor = typeof window !== "undefined" ? (window.AudioContext || window.webkitAudioContext) : null;
+      if (!AudioCtor) return false;
+      if (!audioCtx || audioCtx.state === "closed") {
+        audioCtx = new AudioCtor();
+        gainNode = audioCtx.createGain();
+        gainNode.gain.value = 1;
+        gainNode.connect(audioCtx.destination);
+      }
+      if (audioCtx.state === "suspended" && typeof audioCtx.resume === "function") {
+        void Promise.resolve(audioCtx.resume()).catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
     }
-    if (audioCtx.state === "suspended") {
-      void audioCtx.resume().catch(() => {});
-    }
-    return true;
   }
 
   function playPcmPayload(pcmBytes) {
     if (!enabled || !audioCtx || !gainNode || audioCtx.state === "closed") return;
-    if (audioCtx.state === "suspended") {
-      void audioCtx.resume().catch(() => {});
+    if (audioCtx.state === "suspended" && typeof audioCtx.resume === "function") {
+      void Promise.resolve(audioCtx.resume()).catch(() => {});
     }
     const channelData = deinterleavePcm16(pcmBytes, channels);
     const frameCount = channelData[0]?.length || 0;
@@ -200,7 +294,20 @@ export function createDesktopAudioPlayer({
   function connectSocket() {
     closeSocket();
     if (!enabled) return;
-    const sock = new WebSocket(wsUrl("./audio"));
+    let sock = null;
+    try {
+      const targetUrl = wsUrl("./audio");
+      sock = typeof webSocketFactory === "function" ? webSocketFactory(targetUrl) : new WebSocket(targetUrl);
+    } catch {
+      enabled = false;
+      emitState();
+      return;
+    }
+    if (!sock) {
+      enabled = false;
+      emitState();
+      return;
+    }
     sock.binaryType = "arraybuffer";
     ws = sock;
 
@@ -248,21 +355,25 @@ export function createDesktopAudioPlayer({
     };
   }
 
-  function enable() {
+  function enable({ persist = true, silent = false } = {}) {
     if (!available) {
-      showToast?.(t("toast.audioUnavailable"), 2400);
+      if (!silent) showToast?.(t("toast.audioUnavailable"), 2400);
       return false;
     }
     if (voiceActive) {
-      showToast?.(t("toast.audioMutedByVoice"), 2600);
+      if (!silent) showToast?.(t("toast.audioMutedByVoice"), 2600);
       mutedByVoice = true;
       emitState();
       return false;
     }
     if (!ensureAudioContextUnlocked()) {
-      showToast?.(t("toast.audioUnsupported"), 2200);
+      if (!silent) showToast?.(t("toast.audioUnsupported"), 2200);
       return false;
     }
+    if (persist) {
+      preferred = saveAudioPref("on", storage);
+    }
+    autoUnlockArmed = false;
     mutedByVoice = false;
     enabled = true;
     emitState();
@@ -270,9 +381,13 @@ export function createDesktopAudioPlayer({
     return true;
   }
 
-  function disable({ silent = false } = {}) {
+  function disable({ silent = false, persist = true } = {}) {
     const wasEnabled = enabled;
     enabled = false;
+    if (persist) {
+      preferred = saveAudioPref("off", storage);
+      autoUnlockArmed = false;
+    }
     closeSocket();
     stopPlaybackNodes();
     emitState();
@@ -283,28 +398,56 @@ export function createDesktopAudioPlayer({
 
   function toggle() {
     if (enabled) {
-      disable();
+      disable({ persist: true });
       return false;
     }
-    return enable();
+    return enable({ persist: true });
   }
 
   function setAvailable(nextAvailable) {
     const next = Boolean(nextAvailable);
     if (next === available) return;
     available = next;
-    if (!available && enabled) {
-      disable({ silent: true });
-    } else {
-      emitState();
+    if (!available) {
+      playing = false;
+      if (enabled) {
+        disable({ silent: true, persist: false });
+        return;
+      }
     }
+    emitState();
+  }
+
+  function setPlaying(nextPlaying) {
+    const next = Boolean(nextPlaying) && available;
+    if (next === playing) return;
+    playing = next;
+    emitState();
+  }
+
+  function dismissPrompt() {
+    if (promptDismissed) return;
+    promptDismissed = true;
+    emitState();
+  }
+
+  function handleUserGesture() {
+    if (enabled && audioCtx && audioCtx.state === "suspended" && typeof audioCtx.resume === "function") {
+      try { void Promise.resolve(audioCtx.resume()).catch(() => {}); } catch {}
+      return true;
+    }
+    if (!autoUnlockArmed || preferred !== "on" || enabled || voiceActive || mutedByVoice || !available) {
+      return false;
+    }
+    autoUnlockArmed = false;
+    return enable({ persist: false, silent: true });
   }
 
   function setVoiceCopilotActive(active) {
     voiceActive = Boolean(active);
     if (voiceActive && enabled) {
       mutedByVoice = true;
-      disable({ silent: true });
+      disable({ silent: true, persist: false });
       showToast?.(t("toast.audioAutoMutedByVoice"), 2800);
     } else if (!voiceActive) {
       mutedByVoice = false;
@@ -319,13 +462,22 @@ export function createDesktopAudioPlayer({
     disable,
     toggle,
     setAvailable,
+    setPlaying,
+    dismissPrompt,
+    handleUserGesture,
     setVoiceCopilotActive,
     isEnabled: () => enabled,
     isAvailable: () => available,
+    isPlaying: () => playing,
     isConnected: () => connected,
     isMutedByVoice: () => mutedByVoice,
+    isVoiceActive: () => voiceActive,
+    getPref: () => preferred,
+    isPromptDismissed: () => promptDismissed,
+    shouldShowPrompt: computePromptVisible,
     shutdown: () => {
       enabled = false;
+      playing = false;
       mutedByVoice = false;
       closeSocket();
       stopPlaybackNodes();

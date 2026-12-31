@@ -373,6 +373,8 @@
   function renderTopStrip() {
     const onlineBtn = document.getElementById('btn-online-summary');
     const topHint = document.getElementById('top-hint');
+    const refBtn = document.getElementById('btn-top-refresh');
+    if (refBtn) refBtn.disabled = Boolean(state.loading || state.busy);
     const onlineList = state.profiles.filter(isProfileOnline);
     const cap = state.maxConcurrentHosts || MAX_CONCURRENT_HOSTS;
     const atCap = onlineList.length >= cap;
@@ -443,6 +445,7 @@
               type: 'button',
               className: 'cd-link',
               text: t('关机', 'Stop'),
+              disabled: Boolean(state.busy || state.wakingProfileId),
               onClick: () => void handleShutdown(item.id),
             }),
           ]),
@@ -810,6 +813,7 @@
     state.needsOrgCreation = false;
     state.discoveredRepos = [];
     state.selectedRepo = '';
+    state.pendingEmptyAttach = null;
     state.repoSearch = '';
     state.newRepoOwner = '';
     state.manualOwnerInput = false;
@@ -1655,6 +1659,34 @@
       );
     }
 
+    if (
+      state.repoMode === 'attach' &&
+      state.pendingEmptyAttach &&
+      state.pendingEmptyAttach.slug === String(state.selectedRepo || '').trim()
+    ) {
+      step3.appendChild(
+        el('div', { className: 'cd-banner warn', style: 'margin-top:6px;flex-direction:column;align-items:flex-start;gap:6px' }, [
+          el('span', { text: state.pendingEmptyAttach.message }),
+          el('div', { className: 'cd-input-row', style: 'width:100%' }, [
+            el('button', {
+              type: 'button',
+              className: 'cd-btn-mini primary',
+              text: t('确认写入模板并接入', 'Confirm & Initialize'),
+              disabled: state.busy,
+              onClick: () => void handleAttachRepo({ confirmInitEmpty: true }),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'cd-btn-mini',
+              text: t('取消', 'Cancel'),
+              disabled: state.busy,
+              onClick: () => { state.pendingEmptyAttach = null; renderConnectPane(); },
+            }),
+          ]),
+        ]),
+      );
+    }
+
     step3.appendChild(
       el('label', { className: 'cd-check-line' }, [
         el('input', {
@@ -1777,6 +1809,7 @@
                   className: 'cd-btn-mini danger',
                   text: '×',
                   title: t('删除该模型配置', 'Delete model'),
+                  disabled: Boolean(state.busy || state.testingChatId),
                   onClick: () => void handleDeleteChatModel(m),
                 })
               : null,
@@ -1795,8 +1828,8 @@
             ]),
             !m.free
               ? el('div', { className: 'cd-model-actions' }, [
-                  el('button', { type: 'button', className: 'cd-btn-mini', text: t('重测', 'Retry'), onClick: () => void handleTestSavedChatModel(m) }),
-                  el('button', { type: 'button', className: 'cd-btn-mini danger', text: '×', onClick: () => void handleDeleteChatModel(m) }),
+                  el('button', { type: 'button', className: 'cd-btn-mini', text: state.testingChatId === m.id ? '…' : t('重测', 'Retry'), disabled: Boolean(state.testingChatId), onClick: () => void handleTestSavedChatModel(m) }),
+                  el('button', { type: 'button', className: 'cd-btn-mini danger', text: '×', disabled: Boolean(state.busy || state.testingChatId), onClick: () => void handleDeleteChatModel(m) }),
                 ])
               : null,
           ]))),
@@ -1959,6 +1992,12 @@
         ]))),
       );
 
+      const reuseMatch = lv.provider !== 'custom'
+        ? (lvMeta.reusableChatByProvider?.[lv.provider] || (lvMeta.provider === lv.provider && lvMeta.canReuseChatKey
+            ? { id: lvMeta.reusableChatId, label: lvMeta.reusableChatLabel }
+            : null))
+        : null;
+
       if (lv.provider === 'custom') {
         voiceCard.appendChild(el('input', {
           type: 'url',
@@ -1967,10 +2006,10 @@
           placeholder: 'wss://your-realtime-endpoint/v1/realtime',
           onInput: (e) => { lv.wsUrl = e.target.value; },
         }));
-      } else if (lvMeta.canReuseChatKey && lvMeta.provider === lv.provider) {
+      } else if (reuseMatch) {
         voiceCard.appendChild(
           el('div', { className: 'cd-connected-strip' }, [
-            el('span', { text: lv.reuseChatKey ? t(`✓ 复用上方「${lvMeta.reusableChatLabel}」Key`, `✓ Reusing ${lvMeta.reusableChatLabel} key`) : t('已切为独立语音 Key', 'Using independent key') }),
+            el('span', { text: lv.reuseChatKey ? t(`✓ 复用上方「${reuseMatch.label}」Key`, `✓ Reusing ${reuseMatch.label} key`) : t('已切为独立语音 Key', 'Using independent key') }),
             el('button', {
               type: 'button',
               className: 'cd-link',
@@ -1981,7 +2020,7 @@
         );
       }
 
-      if (lv.provider === 'custom' || !lv.reuseChatKey || !lvMeta.canReuseChatKey || lvMeta.provider !== lv.provider) {
+      if (lv.provider === 'custom' || !lv.reuseChatKey || !reuseMatch) {
         voiceCard.appendChild(
           el('div', { className: 'cd-input-row' }, [
             el('input', {
@@ -1992,7 +2031,7 @@
               onInput: (e) => { lv.apiKey = e.target.value; },
             }),
             hasIndepKey
-              ? el('button', { type: 'button', className: 'cd-btn-mini danger', text: t('清 Key', 'Clear'), onClick: () => void handleClearLiveKey(lv.provider) })
+              ? el('button', { type: 'button', className: 'cd-btn-mini danger', text: t('清 Key', 'Clear'), disabled: Boolean(state.busy || state.testingVoice), onClick: () => void handleClearLiveKey(lv.provider) })
               : null,
           ]),
         );
@@ -2182,11 +2221,11 @@
       state.loading = false;
       renderAll();
     }
-    if (state.tab === 'models') void loadModelsState();
+    if (state.tab === 'models') void loadModelsState({ preserveDraft: quiet });
     if (state.tab === 'connect' && !state.discoveredRepos.length) void maybeDiscoverRepos();
   }
 
-  async function loadModelsState() {
+  async function loadModelsState({ preserveDraft = false } = {}) {
     const p = getActiveProfile();
     state.modelsLoading = true;
     renderModelsPane();
@@ -2197,7 +2236,7 @@
       }, 15000);
       if (res?.ok) {
         state.modelsData = res;
-        if (res.liveVoice) {
+        if (res.liveVoice && !preserveDraft) {
           state.voiceDraft = {
             ...state.voiceDraft,
             enabled: Boolean(res.liveVoice.enabled),
@@ -2212,7 +2251,7 @@
         }
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), 'err');
+      if (!preserveDraft) showToast(err instanceof Error ? err.message : String(err), 'err');
     } finally {
       state.modelsLoading = false;
       renderModelsPane();
@@ -2595,7 +2634,7 @@
         const pairRes = await shared.saveSecretPair('cnb_token', 'cnb_git_token', val, { isZh: isZh() });
         if (!pairRes.ok) throw new Error(pairRes.error || t('保存 CNB 令牌失败', 'Failed to save CNB token'));
       } else {
-        const ghRes = await shared.saveSingleSecret('github_token', val);
+        const ghRes = await shared.saveSecretPair('github_token', 'github_sync_pat', val, { isZh: isZh() });
         if (!ghRes.ok) throw new Error(ghRes.error || t('保存 GitHub 令牌失败', 'Failed to save GitHub token'));
       }
       state.tokenDraft = '';
@@ -2675,23 +2714,42 @@
     }
   }
 
-  async function handleAttachRepo() {
+  async function handleAttachRepo({ confirmInitEmpty = false } = {}) {
     const slug = String(state.selectedRepo || '').trim();
     if (!slug || !slug.includes('/')) { showToast(t('请选择或填写私有仓（如 owner/repo）', 'Select or enter a private repo'), 'err'); return; }
     state.busy = true;
     renderConnectPane();
     try {
+      if (confirmInitEmpty) {
+        await shared.ensureInitSecretsReady({ isZh: isZh() });
+      }
       const { leaf } = splitRepoSlug(slug);
       const label = clampChars(state.newMachineName || suggestHostNameFromLeaf(leaf), MAX_NAME_LEN) || 'CloudDive';
       const existingIds = state.profiles.map((x) => x.id);
       const profileId = shared.deriveRepoProfileId(state.connectBackend, slug, existingIds);
-      await rpc.rpcCall('ui/attach_existing_repo', {
+      const res = await rpc.rpcCall('ui/attach_existing_repo', {
         backend: state.connectBackend,
         repo: slug,
         profileId,
         label,
         setDefault: state.newSetDefault || state.profiles.length === 0,
+        ...(confirmInitEmpty ? { confirmInitEmpty: true } : {}),
       }, 60000);
+      if (res?.needsInitConfirm) {
+        state.pendingEmptyAttach = {
+          slug,
+          label,
+          profileId,
+          message: res.message || t('该私有仓尚未初始化 CloudDive 启动模板，确认后将写入模板并同步网关口令。', 'This private repo is not initialized yet. Confirm to bootstrap templates and sync gateway token.'),
+        };
+        showToast(t('请确认是否向该空私有仓写入 CloudDive 模板', 'Confirm initializing this empty private repo'), 'info');
+        renderConnectPane();
+        return;
+      }
+      if (res?.ok === false) {
+        throw new Error(res.message || res.error || t('接入私有仓失败', 'Failed to attach private repo'));
+      }
+      state.pendingEmptyAttach = null;
       state.activeProfileId = profileId;
       state.tab = 'control';
       showToast(t(`已无损接入「${label}」`, `Attached "${label}"`), 'ok');
@@ -3024,14 +3082,26 @@
     });
 
     const modal = document.getElementById('cnb-guide-modal');
-    document.getElementById('btn-close-cnb-guide')?.addEventListener('click', () => { if (modal) modal.hidden = true; });
-    modal?.addEventListener('click', (e) => { if (e.target === modal) modal.hidden = true; });
     let zoomed = false;
+    function closeCnbGuide() {
+      if (modal) modal.hidden = true;
+      zoomed = false;
+      const img = document.getElementById('cnb-guide-img');
+      if (img) img.style.transform = '';
+      const zBtn = document.getElementById('btn-zoom-cnb-guide');
+      if (zBtn) zBtn.textContent = t('放大查看', 'Zoom In');
+      const wrap = document.getElementById('cnb-guide-img-wrap');
+      if (wrap) { wrap.scrollTop = 0; wrap.scrollLeft = 0; }
+    }
+    document.getElementById('btn-close-cnb-guide')?.addEventListener('click', closeCnbGuide);
+    modal?.addEventListener('click', (e) => { if (e.target === modal) closeCnbGuide(); });
     document.getElementById('btn-zoom-cnb-guide')?.addEventListener('click', (e) => {
       zoomed = !zoomed;
       const img = document.getElementById('cnb-guide-img');
-      if (img) img.style.transform = zoomed ? 'scale(1.5)' : '';
-      if (img) img.style.transformOrigin = 'top left';
+      if (img) {
+        img.style.transform = zoomed ? 'scale(1.5)' : '';
+        img.style.transformOrigin = 'top left';
+      }
       e.target.textContent = zoomed ? t('还原尺寸', 'Reset Zoom') : t('放大查看', 'Zoom In');
     });
 
@@ -3063,9 +3133,40 @@
         closeTwoStepDeleteModal(false);
       } else if (modal && !modal.hidden) {
         e.preventDefault();
-        modal.hidden = true;
+        closeCnbGuide();
       }
     });
+  }
+
+  function localizeStaticDom() {
+    document.documentElement.lang = isZh() ? 'zh-CN' : 'en';
+    document.title = t('CloudDive 云桌面', 'CloudDive Desktop');
+    const setText = (id, zh, en) => {
+      const node = document.getElementById(id);
+      if (node) node.textContent = t(zh, en);
+    };
+    const setAttr = (id, attr, zh, en) => {
+      const node = document.getElementById(id);
+      if (node) node.setAttribute(attr, t(zh, en));
+    };
+    setAttr('btn-top-refresh', 'title', '刷新云主机状态', 'Refresh host status');
+    setAttr('btn-top-refresh', 'aria-label', '刷新云主机状态', 'Refresh host status');
+    setAttr('btn-toast-close', 'aria-label', '关闭提示', 'Dismiss notice');
+    const tabNav = document.querySelector('.cd-seg-tabs');
+    if (tabNav) tabNav.setAttribute('aria-label', t('CloudDive 功能区', 'CloudDive sections'));
+    setText('tab-btn-control', '控制', 'Control');
+    setText('tab-btn-connect', '连接', 'Connect');
+    setText('tab-btn-models', '模型', 'Models');
+    setText('tab-btn-prefs', '偏好', 'Prefs');
+    setText('cnb-guide-title', 'CNB 访问令牌勾选参考', 'CNB Token Scope Guide');
+    setAttr('btn-close-cnb-guide', 'aria-label', '关闭', 'Close');
+    setText('cnb-guide-caption', '资源范围选「全部」，下面每行把最右边一列点满即可（介意删除可跳过 *-delete）。', 'Select "All" resources and enable the rightmost column on every row (skip *-delete if preferred).');
+    setAttr('cnb-guide-img', 'alt', 'CNB 令牌权限勾选示意图', 'CNB token scopes guide');
+    setText('btn-zoom-cnb-guide', '放大查看', 'Zoom In');
+    setText('cnb-guide-console-link', '前往 CNB 创建令牌 ↗', 'Create CNB Token ↗');
+    setText('confirm-delete-badge', '两步验证', '2-Step Confirm');
+    setAttr('btn-close-confirm-delete', 'aria-label', '关闭', 'Close');
+    setText('btn-cancel-confirm-delete', '取消', 'Cancel');
   }
 
   async function init() {
@@ -3101,13 +3202,28 @@
         }
       } catch {}
     }
+    localizeStaticDom();
     applyTheme(state.panelTheme);
     renderAll();
     await refreshAll();
 
-    // Auto-refresh online/offline dots every 25s while panel is visible
+    // Auto-refresh online/offline dots every 25s while panel is visible and user is not editing forms/modals
     setInterval(() => {
-      if (document.visibilityState === 'visible' && !state.busy && !state.wakingProfileId && !state.renaming) {
+      const activeTag = document.activeElement?.tagName;
+      const isEditingInput = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+      const modalOpen =
+        document.getElementById('cnb-guide-modal')?.hidden === false ||
+        document.getElementById('confirm-delete-modal')?.hidden === false;
+      if (
+        document.visibilityState === 'visible' &&
+        !state.busy &&
+        !state.wakingProfileId &&
+        !state.renaming &&
+        !state.showAddChatForm &&
+        !state.rotatingToken &&
+        !isEditingInput &&
+        !modalOpen
+      ) {
         void refreshAll({ quiet: true });
       }
     }, 25000);

@@ -137,6 +137,7 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
           description: "Required. One of: " + [...VALID_BROWSER_ACTIONS].join(", "),
         },
         url: { type: "STRING", description: "Target URL for action='open'/'fetch' (relative /path or http(s)://), or URL substring/prefix to wait for when action='wait'" },
+        new_tab: { type: "BOOLEAN", description: "For action='open': open URL in a new tab instead of navigating the active tab" },
         index: { type: "INTEGER", description: "0-based tab index for switch_tab or close_tab (0 is the first tab)" },
         ref: { type: "INTEGER", description: "Current page element ref for click/fill/type/wait/press. Press focuses this element first." },
         target: { type: "STRING", description: "Element locator: @21, ref=21, text=partial, text=\"exact\", loc=role:button[name='Save'], loc=href:..., css=..., :has-text(...) or >> nth=N. Legacy ref/selector/role+name/text also work." },
@@ -144,6 +145,18 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         role: { type: "STRING", description: "ARIA role locator (e.g. button, link, textbox, dialog; supports cross-iframe fallback)" },
         name: { type: "STRING", description: "Accessible name paired with role locator" },
         exact: { type: "BOOLEAN", description: "Require exact accessible name match when using role+name (default false)" },
+        button: { type: "STRING", enum: ["left", "middle", "right"], description: "Mouse button for action='click' (default left)" },
+        double: { type: "BOOLEAN", description: "Double-click when action='click'" },
+        x: { type: "NUMBER", description: "Viewport X coordinate for click/hover/scroll" },
+        y: { type: "NUMBER", description: "Viewport Y coordinate for click/hover/scroll" },
+        direction: { type: "STRING", enum: ["up", "down", "left", "right"], description: "Scroll direction for action='scroll'" },
+        amount: { type: "INTEGER", description: "Scroll distance in pixels for action='scroll'" },
+        values: { type: "ARRAY", items: { type: "STRING" }, description: "Option values for multi-select when action='select'" },
+        full_page: { type: "BOOLEAN", description: "Capture full scrollable page when action='screenshot'" },
+        path: { type: "STRING", description: "Output container file path under /workspace or /tmp for screenshot/pdf" },
+        op: { type: "STRING", enum: ["get", "set", "clear"], description: "Cookie operation when action='cookies'" },
+        urls: { type: "ARRAY", items: { type: "STRING" }, description: "Optional URL filter list for action='cookies' op='get'" },
+        cookies: { type: "ARRAY", items: { type: "OBJECT" }, description: "Cookie objects to set when action='cookies' op='set'" },
         scope: { type: "STRING", enum: ["viewport", "full_page", "full", "subtree"], description: "Snapshot viewport, full_page (alias full), or subtree under root." },
         root: { type: "STRING", description: "Subtree or iframe root ref (e.g. @12) or selector for snapshot." },
         condition: { type: "STRING", description: "JavaScript expression to wait for a truthy result (waitForFunction) when action='wait'." },
@@ -195,16 +208,19 @@ export const COPILOT_FUNCTION_DECLARATIONS = [
         },
         x: { type: "INTEGER", description: "Screen X coordinate (0..width-1, default 0..1919)" },
         y: { type: "INTEGER", description: "Screen Y coordinate (0..height-1, default 0..1079)" },
+        button: { type: "STRING", enum: ["left", "middle", "right"], description: "Mouse button for click (default left)" },
         from_x: { type: "INTEGER", description: "Drag start X" },
         from_y: { type: "INTEGER", description: "Drag start Y" },
         to_x: { type: "INTEGER", description: "Drag end X" },
         to_y: { type: "INTEGER", description: "Drag end Y" },
         value: { type: "STRING", description: "Text to type" },
+        submit: { type: "BOOLEAN", description: "Press Return after typing when action='type'" },
         keys: { type: "STRING", description: "Key or hotkey combination (e.g. Return, ctrl+l, alt+F4)" },
         direction: { type: "STRING", description: "Scroll direction: up, down, left, right" },
         amount: { type: "INTEGER", description: "Scroll wheel ticks" },
         window: { type: "STRING", description: "Window title substring for focus" },
         command: { type: "STRING", description: "Native desktop app command for launch (NOT for URLs/xdg-open)" },
+        cwd: { type: "STRING", description: "Working directory for action='launch'" },
         grid: { type: "BOOLEAN", description: "Draw 100px coordinate grid on screenshot" },
         intent: { type: "STRING", description: "Short human-readable description shown on Skydive overlay" },
       },
@@ -1563,6 +1579,7 @@ const VALID_BROWSER_BATCH_STEP_ACTIONS = new Set([
   "forward",
   "reload",
   "switch_tab",
+  "tabs",
   "read",
   "snapshot",
   "screenshot",
@@ -1658,10 +1675,14 @@ export function normalizeCopilotToolCall(name, args = {}) {
         `${reason} To open a website call browser with {"action":"open","url":"https://example.com"} or list tabs with {"action":"tabs"}.`,
       );
     }
-    if (normalized.action === "open" && !String(normalized.url || "").trim()) {
-      throw new Error(
-        'Missing required \'url\' for browser open. Example: {"action":"open","url":"https://example.com"}.',
-      );
+    if (normalized.action === "open") {
+      const openUrl = String(normalized.url || normalized.target || "").trim();
+      if (!openUrl) {
+        throw new Error(
+          'Missing required \'url\' for browser open. Example: {"action":"open","url":"https://example.com"}.',
+        );
+      }
+      normalized.url = openUrl;
     }
     if (normalized.action === "fetch") {
       const fUrl = String(normalized.url || normalized.target || "").trim();
@@ -3320,8 +3341,10 @@ export async function probeLiveProviderConnection({
       done({ ok: false, ...classifyLiveTestError(redact(err instanceof Error ? err.message : String(err))) });
     });
 
-    ws.on("close", (code, reason) => {
+    ws.on("close", (evt, legacyReason) => {
       if (settled) return;
+      const code = typeof evt === "object" && evt ? evt.code : evt;
+      const reason = typeof evt === "object" && evt ? evt.reason : legacyReason;
       const msg = redact(reason || (setupSent ? `WebSocket closed (${code})` : `Handshake failed (${code})`));
       done({ ok: false, ...classifyLiveTestError(msg) });
     });
@@ -3518,8 +3541,13 @@ export function createLiveConfigManager({
     return override?.apiKey ? [override.apiKey] : [];
   }
 
+  function isDisabled() {
+    return Boolean(override && override.enabled === false);
+  }
+
   return {
     getExtraEnv,
+    isDisabled,
     getPublicConfig,
     updateConfig,
     clearMemoryOverride,

@@ -297,3 +297,17 @@ test('panel/shared.js automatically routes RPC and secrets over window.orca.plug
   assert.equal(longRes.booted, true);
   assert.ok(requests.some((r) => r.name === 'clouddive.rpc_start' && r.input.method === 'ui/up'));
 });
+
+test('cindy-bridge wraps node results consistently and worker openWindow mirrors openTab online-host guard', async () => {
+  const bridgeSrc = fs.readFileSync(path.join(ORCA_PLUGIN_ROOT, 'src', 'cindy-bridge.mjs'), 'utf8');
+  assert.ok(
+    bridgeSrc.includes('return { ok: true, result };'),
+    'cindy-bridge node shim must return wrapped { ok: true, result } matching Cindy host contract',
+  );
+  const workerSrc = fs.readFileSync(path.join(ORCA_PLUGIN_ROOT, 'src', 'worker.mjs'), 'utf8');
+  const openWinBlock = workerSrc.slice(workerSrc.indexOf("orca.commands.register('clouddive.openWindow'"));
+  assert.ok(
+    openWinBlock.includes('onlineList.length === 0') && openWinBlock.includes('profile: targetId, openMode: \'window\''),
+    'clouddive.openWindow must check online hosts and target the selected online profile like openTab',
+  );
+});

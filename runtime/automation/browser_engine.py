@@ -891,7 +891,7 @@ SNAPSHOT_COLLECTOR_JS = r"""
   const activeModals = [];
   const recordedModalNodes = new WeakSet();
   const MODAL_AUTH_RE = /(?:登录|登陆|扫码|二维码|手机号|注册|账号登录|微信登录|快捷登录|人机验证|安全验证|滑块验证|验证码|身份验证|sign\s*in|log\s*in|login|qr\s*code|scan\s*to|captcha|verify\s*you|two[- ]?factor|2fa|authenticate)/i;
-  const MODAL_PAYMENT_RE = /(?:开通\s*vip|vip\s*专享|会员专享|开通会员|黑胶|付费|立即购买|立即开通|升级会员|订阅|付费解锁|去支付|充值|subscribe|upgrade|paywall|membership|premium|checkout|purchase)/i;
+  const MODAL_PAYMENT_RE = /(?:开通\s*vip|vip\s*专享|会员专享|开通会员|付费|立即购买|立即开通|升级会员|订阅|付费解锁|去支付|充值|subscribe|upgrade|paywall|membership|premium|checkout|purchase)/i;
   const MODAL_CONSENT_RE = /(?:cookie|隐私政策|隐私协议|用户协议|服务协议|同意并继续|全部接受|accept\s*all|privacy\s*policy|terms\s*of\s*service|consent)/i;
   const MODAL_CLOSE_LABEL_RE = /(?:close|dismiss|cancel|关闭|取消|跳过|暂不|以后再说|不登录|关闭弹窗)/i;
   const MODAL_CLOSE_TEXT_RE = /^(?:×|✕|✖|╳|x|关闭|取消|跳过|暂不|稍后|以后再说|close|cancel|dismiss|skip|no thanks)$/i;
@@ -1391,7 +1391,7 @@ _POINTER_CLASSIFIER_HELPERS_JS = r"""
     return false;
   };
   const MODAL_AUTH_RE = /(?:登录|登陆|扫码|二维码|手机号|注册|账号登录|微信登录|快捷登录|人机验证|安全验证|滑块验证|验证码|身份验证|sign\s*in|log\s*in|login|qr\s*code|scan\s*to|captcha|verify\s*you|two[- ]?factor|2fa|authenticate)/i;
-  const MODAL_PAYMENT_RE = /(?:开通\s*vip|vip\s*专享|会员专享|开通会员|黑胶|付费|立即购买|立即开通|升级会员|订阅|付费解锁|去支付|充值|subscribe|upgrade|paywall|membership|premium|checkout|purchase)/i;
+  const MODAL_PAYMENT_RE = /(?:开通\s*vip|vip\s*专享|会员专享|开通会员|付费|立即购买|立即开通|升级会员|订阅|付费解锁|去支付|充值|subscribe|upgrade|paywall|membership|premium|checkout|purchase)/i;
   const MODAL_CONSENT_RE = /(?:cookie|隐私政策|隐私协议|用户协议|服务协议|同意并继续|全部接受|accept\s*all|privacy\s*policy|terms\s*of\s*service|consent)/i;
   const MODAL_CLOSE_LABEL_RE = /(?:close|dismiss|cancel|关闭|取消|跳过|暂不|以后再说|不登录|关闭弹窗)/i;
   const MODAL_CLOSE_TEXT_RE = /^(?:×|✕|✖|╳|x|关闭|取消|跳过|暂不|稍后|以后再说|close|cancel|dismiss|skip|no thanks)$/i;
@@ -1973,6 +1973,428 @@ EDITABLE_FOCUS_STATE_JS = r"""
   }
   const stillCovered = Boolean(hit && hit !== el && !(typeof el.contains === "function" && el.contains(hit)));
   return { focused: true, stillCovered };
+}
+"""
+
+# Read-only fast probe detecting non-modal hover-reveal targets (e.g. row/list/card action buttons
+# hidden with opacity: 0 or covered by a sibling inside a row/card until the row/card is hovered).
+# Strictly rejects whenever any visible active modal is present in the document or shadow root.
+HOVER_REVEAL_PROBE_JS = r"""
+(el) => {
+  const NO = { shouldHover: false };
+  if (!el || !el.isConnected || el.nodeType !== 1) return NO;
+  if (el.disabled || String(el.getAttribute?.("aria-disabled") || "").trim().toLowerCase() === "true") return NO;
+
+  const doc = el.ownerDocument || document;
+  const win = doc.defaultView || window;
+  const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (!r || r.width <= 0 || r.height <= 0) return NO;
+  const vpW = Math.max(1, win.innerWidth || 0);
+  const vpH = Math.max(1, win.innerHeight || 0);
+  const vx1 = Math.max(0, r.left);
+  const vy1 = Math.max(0, r.top);
+  const vx2 = Math.min(vpW, r.right);
+  const vy2 = Math.min(vpH, r.bottom);
+  if (vx2 <= vx1 || vy2 <= vy1) return NO;
+  const cx = (vx1 + vx2) / 2;
+  const cy = (vy1 + vy2) / 2;
+
+  const parentOrHost = (node) => {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const rn = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    if (rn && rn !== node && rn.host && rn.host.nodeType === 1) return rn.host;
+    return null;
+  };
+  const containsDeep = (anc, desc) => {
+    if (!anc || !desc) return false;
+    for (let cur = desc; cur; cur = parentOrHost(cur)) {
+      if (cur === anc) return true;
+    }
+    return false;
+  };
+  const deepHit = (rootDoc, x, y) => {
+    let hit = rootDoc.elementFromPoint ? rootDoc.elementFromPoint(x, y) : null;
+    let depth = 0;
+    while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && depth < 8) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+      depth += 1;
+    }
+    return hit;
+  };
+  const isExplicitModal = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.tagName === "DIALOG" && node.hasAttribute?.("open")) return true;
+    if (String(node.getAttribute?.("aria-modal") || "").trim().toLowerCase() === "true") return true;
+    const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+    if (role === "dialog" || role === "alertdialog") return true;
+    try {
+      if (typeof node.matches === "function" && node.matches(":modal")) return true;
+    } catch {}
+    return false;
+  };
+  const hasVisibleModalIn = (root) => {
+    if (!root || typeof root.querySelectorAll !== "function") return false;
+    try {
+      const nodes = root.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]');
+      for (const n of nodes) {
+        if (!n || n.nodeType !== 1) continue;
+        const cs = win.getComputedStyle ? win.getComputedStyle(n) : null;
+        if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
+        const nr = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
+        if (nr && nr.width >= 2 && nr.height >= 2) return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  const hasVisibleModalAcrossRoots = (node) => {
+    if (hasVisibleModalIn(doc)) return true;
+    const seen = new Set([doc]);
+    for (let cur = node; cur; cur = parentOrHost(cur)) {
+      const root = typeof cur.getRootNode === "function" ? cur.getRootNode() : null;
+      if (root && !seen.has(root)) {
+        seen.add(root);
+        if (hasVisibleModalIn(root)) return true;
+      }
+    }
+    return false;
+  };
+
+  if (hasVisibleModalAcrossRoots(el)) {
+    return { shouldHover: false, hasActiveModal: true };
+  }
+  for (let a = el; a && a.nodeType === 1; a = parentOrHost(a)) {
+    if (isExplicitModal(a)) return { shouldHover: false, hasActiveModal: true };
+  }
+
+  // Feature A: compute cumulative effective opacity & hidden layer BEFORE blocker===el check
+  // so unoccluded opacity:0 hover-reveal targets are also detected cleanly.
+  let highestHiddenLayer = null;
+  let effectiveOpacity = 1;
+  let steps = 0;
+  for (let cur = el; cur && cur.nodeType === 1 && cur !== doc.body && cur !== doc.documentElement && steps < 6; cur = parentOrHost(cur)) {
+    if (cur.tagName === "MAIN") break;
+    const cs = win.getComputedStyle ? win.getComputedStyle(cur) : null;
+    if (cs) {
+      const prevEffective = effectiveOpacity;
+      const op = parseFloat(cs.opacity);
+      if (Number.isFinite(op)) effectiveOpacity *= Math.max(0, Math.min(1, op));
+      const isHiddenLayer =
+        (Number.isFinite(op) && op <= 0.05) ||
+        (prevEffective > 0.05 && effectiveOpacity <= 0.05) ||
+        cs.visibility === "hidden" ||
+        cs.pointerEvents === "none";
+      if (isHiddenLayer) highestHiddenLayer = cur;
+    }
+    steps += 1;
+  }
+  const hasHiddenStyle = Boolean(highestHiddenLayer);
+
+  const INTERACTIVE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY", "OPTION"]);
+  const INTERACTIVE_ROLES = new Set([
+    "button", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "tab", "checkbox", "radio", "switch", "textbox"
+  ]);
+  const isInteractive = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (INTERACTIVE_TAGS.has(node.tagName)) return true;
+    const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+    return INTERACTIVE_ROLES.has(role);
+  };
+
+  const blocker = deepHit(doc, cx, cy);
+  if (blocker && hasVisibleModalAcrossRoots(blocker)) {
+    return { shouldHover: false, hasActiveModal: true };
+  }
+  if (blocker === el) {
+    if (!hasHiddenStyle) return NO;
+  } else if (blocker && containsDeep(el, blocker)) {
+    if (isExplicitModal(blocker)) return { shouldHover: false, hasActiveModal: true };
+    if (!isInteractive(blocker) && !hasHiddenStyle) return NO;
+  }
+
+  if (blocker && blocker !== doc.body && blocker !== doc.documentElement) {
+    for (let cur = blocker; cur && cur.nodeType === 1 && cur !== doc.body && cur !== doc.documentElement; cur = parentOrHost(cur)) {
+      if (isExplicitModal(cur)) return { shouldHover: false, hasActiveModal: true };
+    }
+    const bCs = win.getComputedStyle ? win.getComputedStyle(blocker) : null;
+    const bRect = blocker.getBoundingClientRect ? blocker.getBoundingClientRect() : null;
+    if (bCs && bCs.position === "fixed" && bRect && bRect.width >= vpW * 0.8 && bRect.height >= vpH * 0.8) {
+      return NO;
+    }
+  }
+
+  if ((!blocker || blocker === doc.body || blocker === doc.documentElement) && !hasHiddenStyle) {
+    return NO;
+  }
+
+  const FORBIDDEN_HOVER_TAGS = new Set(["HTML", "BODY", "MAIN", "HEADER", "FOOTER"]);
+  const SEMANTIC_ROW_TAGS = new Set(["LI", "TR", "ARTICLE"]);
+  const SEMANTIC_ROW_ROLES = new Set(["row", "listitem", "option", "treeitem", "menuitem", "tab", "article", "gridcell"]);
+  const GENERIC_WRAPPER_RE = /(?:^|[\s_-])(?:row|item|card|cell|tile|entry)(?:$|[\s_-])/i;
+
+  const isVisibleHoverCandidate = (node) => {
+    if (!node || node.nodeType !== 1 || !node.isConnected) return false;
+    if (FORBIDDEN_HOVER_TAGS.has(node.tagName) || isExplicitModal(node)) return false;
+    const cs = win.getComputedStyle ? win.getComputedStyle(node) : null;
+    if (!cs || cs.display === "none" || cs.visibility === "hidden" || cs.pointerEvents === "none") return false;
+    if (cs.position === "fixed") return false;
+    const op = parseFloat(cs.opacity);
+    if (Number.isFinite(op) && op <= 0.05) return false;
+    const nr = node.getBoundingClientRect ? node.getBoundingClientRect() : null;
+    if (!nr || nr.width < 16 || nr.height < 12) return false;
+    if (nr.height >= vpH * 0.85) return false;
+    const nvx1 = Math.max(0, nr.left);
+    const nvy1 = Math.max(0, nr.top);
+    const nvx2 = Math.min(vpW, nr.right);
+    const nvy2 = Math.min(vpH, nr.bottom);
+    return nvx2 > nvx1 + 2 && nvy2 > nvy1 + 2;
+  };
+
+  const hasRepeatedSiblings = (node) => {
+    const p = node.parentElement || node.parentNode;
+    if (!p || p === doc.body || p === doc.documentElement) return false;
+    if (p.nodeType !== 1 && p.nodeType !== 11) return false;
+    let same = 0;
+    for (let ch = p.firstElementChild; ch; ch = ch.nextElementSibling) {
+      if (ch.tagName === node.tagName) {
+        same += 1;
+        if (same >= 2) return true;
+      }
+    }
+    return false;
+  };
+
+  const isSemanticOrRowCard = (node) => {
+    if (SEMANTIC_ROW_TAGS.has(node.tagName)) return true;
+    const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+    if (SEMANTIC_ROW_ROLES.has(role)) return true;
+    if ((node.tagName === "DIV" || node.tagName === "SECTION") && blocker && (blocker === node || containsDeep(node, blocker))) {
+      if (hasRepeatedSiblings(node)) return true;
+      const cls = typeof node.className === "string" ? node.className : "";
+      if (cls && GENERIC_WRAPPER_RE.test(cls)) return true;
+    }
+    return false;
+  };
+
+  const startAnc = highestHiddenLayer ? parentOrHost(highestHiddenLayer) : parentOrHost(el);
+  let bestSharedSemantic = null;
+  let bestSemantic = null;
+  let bestVisibleParent = null;
+  let depth = 0;
+  for (let cur = startAnc; cur && cur.nodeType === 1 && cur !== doc.body && cur !== doc.documentElement && depth < 8; cur = parentOrHost(cur)) {
+    if (isVisibleHoverCandidate(cur)) {
+      if (!bestVisibleParent) bestVisibleParent = cur;
+      const sem = isSemanticOrRowCard(cur);
+      const sharesBlocker = Boolean(blocker && (blocker === cur || containsDeep(cur, blocker)));
+      if (sem && !bestSemantic) bestSemantic = cur;
+      if (sem && sharesBlocker && !bestSharedSemantic) {
+        bestSharedSemantic = cur;
+        break;
+      }
+    }
+    depth += 1;
+  }
+
+  let hoverContainer = null;
+  if (hasHiddenStyle) {
+    hoverContainer = bestSharedSemantic || bestSemantic || bestVisibleParent;
+  } else {
+    const bCs = blocker && blocker.nodeType === 1 && win.getComputedStyle ? win.getComputedStyle(blocker) : null;
+    if (!bCs || bCs.position !== "fixed") {
+      hoverContainer = bestSharedSemantic;
+    }
+  }
+  if (!hoverContainer) return NO;
+
+  // Reject if a non-shared fixed overlay outside hoverContainer is blocking the target (e.g. fixed navbar/drawer).
+  if (blocker && blocker !== doc.body && blocker !== doc.documentElement && blocker !== hoverContainer && !containsDeep(hoverContainer, blocker)) {
+    for (let cur = blocker; cur && cur.nodeType === 1 && cur !== doc.body && cur !== doc.documentElement; cur = parentOrHost(cur)) {
+      if (cur === hoverContainer || containsDeep(cur, hoverContainer)) break;
+      const curCs = win.getComputedStyle ? win.getComputedStyle(cur) : null;
+      if (curCs && curCs.position === "fixed") return NO;
+    }
+  }
+
+  const cr = hoverContainer.getBoundingClientRect();
+  const cvx1 = Math.max(0, cr.left);
+  const cvy1 = Math.max(0, cr.top);
+  const cvx2 = Math.min(vpW, cr.right);
+  const cvy2 = Math.min(vpH, cr.bottom);
+  const cvw = cvx2 - cvx1;
+  const cvh = cvy2 - cvy1;
+  if (cvw <= 2 || cvh <= 2) return NO;
+
+  const candidates = [
+    [cvx1 + cvw * 0.5, cvy1 + cvh * 0.5],
+    [cvx1 + Math.min(24, cvw * 0.25), cvy1 + cvh * 0.5],
+    [cvx1 + cvw * 0.25, cvy1 + cvh * 0.5],
+    [cvx1 + cvw * 0.75, cvy1 + cvh * 0.5],
+  ];
+  if (cx >= cvx1 && cx <= cvx2 && cy >= cvy1 && cy <= cvy2) {
+    candidates.push([cx, cy]);
+  }
+
+  let chosenPt = null;
+  for (const [px, py] of candidates) {
+    const hit = deepHit(doc, px, py);
+    if (!hit) continue;
+    if (hit !== hoverContainer && !containsDeep(hoverContainer, hit)) continue;
+    let modalHit = false;
+    for (let h = hit; h && h.nodeType === 1 && h !== doc.body && h !== doc.documentElement; h = parentOrHost(h)) {
+      if (isExplicitModal(h)) {
+        modalHit = true;
+        break;
+      }
+    }
+    if (!modalHit) {
+      chosenPt = { x: px, y: py };
+      break;
+    }
+  }
+  if (!chosenPt) return NO;
+
+  return {
+    shouldHover: true,
+    hoverPoint: chosenPt,
+    targetPoint: { x: cx, y: cy },
+    hasHiddenStyle,
+    containerTag: String(hoverContainer.tagName || "").toLowerCase(),
+  };
+}
+"""
+
+# Read-only post-hover verification: confirms zero active modals, effective opacity > 0.05,
+# visible non-pointer-events-none target, and hit-test landing on target or its non-interactive child.
+HOVER_REVEAL_VERIFY_JS = r"""
+(el) => {
+  if (!el || !el.isConnected || el.nodeType !== 1) return { ready: false, hasActiveModal: false, effectiveOpacity: 0 };
+  const doc = el.ownerDocument || document;
+  const win = doc.defaultView || window;
+
+  const parentOrHost = (node) => {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const rn = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+    if (rn && rn !== node && rn.host && rn.host.nodeType === 1) return rn.host;
+    return null;
+  };
+  const containsDeep = (anc, desc) => {
+    if (!anc || !desc) return false;
+    for (let cur = desc; cur; cur = parentOrHost(cur)) {
+      if (cur === anc) return true;
+    }
+    return false;
+  };
+  const deepHit = (rootDoc, x, y) => {
+    let hit = rootDoc.elementFromPoint ? rootDoc.elementFromPoint(x, y) : null;
+    let depth = 0;
+    while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && depth < 8) {
+      const inner = hit.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === hit) break;
+      hit = inner;
+      depth += 1;
+    }
+    return hit;
+  };
+  const isExplicitModal = (node) => {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.tagName === "DIALOG" && node.hasAttribute?.("open")) return true;
+    if (String(node.getAttribute?.("aria-modal") || "").trim().toLowerCase() === "true") return true;
+    const role = String(node.getAttribute?.("role") || "").trim().toLowerCase();
+    if (role === "dialog" || role === "alertdialog") return true;
+    try {
+      if (typeof node.matches === "function" && node.matches(":modal")) return true;
+    } catch {}
+    return false;
+  };
+  const hasVisibleModalIn = (root) => {
+    if (!root || typeof root.querySelectorAll !== "function") return false;
+    try {
+      const nodes = root.querySelectorAll('dialog[open], [aria-modal="true"], [role="dialog"], [role="alertdialog"]');
+      for (const n of nodes) {
+        if (!n || n.nodeType !== 1) continue;
+        const cs = win.getComputedStyle ? win.getComputedStyle(n) : null;
+        if (!cs || cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity) === 0) continue;
+        const nr = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
+        if (nr && nr.width >= 2 && nr.height >= 2) return true;
+      }
+    } catch {}
+    return false;
+  };
+
+  const hasVisibleModalAcrossRoots = (node) => {
+    if (hasVisibleModalIn(doc)) return true;
+    const seen = new Set([doc]);
+    for (let cur = node; cur; cur = parentOrHost(cur)) {
+      const root = typeof cur.getRootNode === "function" ? cur.getRootNode() : null;
+      if (root && !seen.has(root)) {
+        seen.add(root);
+        if (hasVisibleModalIn(root)) return true;
+      }
+    }
+    return false;
+  };
+
+  if (hasVisibleModalAcrossRoots(el)) {
+    return { ready: false, hasActiveModal: true, effectiveOpacity: 0 };
+  }
+
+  let effectiveOpacity = 1;
+  for (let cur = el; cur && cur.nodeType === 1; cur = parentOrHost(cur)) {
+    if (isExplicitModal(cur)) return { ready: false, hasActiveModal: true, effectiveOpacity: 0 };
+    const cs = win.getComputedStyle ? win.getComputedStyle(cur) : null;
+    if (!cs) continue;
+    if (cs.display === "none" || cs.visibility === "hidden") {
+      return { ready: false, hasActiveModal: false, effectiveOpacity: 0 };
+    }
+    const op = parseFloat(cs.opacity);
+    if (Number.isFinite(op)) effectiveOpacity *= Math.max(0, Math.min(1, op));
+    if (effectiveOpacity <= 0.05) {
+      return { ready: false, hasActiveModal: false, effectiveOpacity };
+    }
+  }
+  const selfCs = win.getComputedStyle ? win.getComputedStyle(el) : null;
+  if (selfCs && selfCs.pointerEvents === "none") {
+    return { ready: false, hasActiveModal: false, effectiveOpacity };
+  }
+
+  const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+  if (!r || r.width <= 0 || r.height <= 0) {
+    return { ready: false, hasActiveModal: false, effectiveOpacity };
+  }
+  const vpW = Math.max(1, win.innerWidth || 0);
+  const vpH = Math.max(1, win.innerHeight || 0);
+  const vx1 = Math.max(0, r.left);
+  const vy1 = Math.max(0, r.top);
+  const vx2 = Math.min(vpW, r.right);
+  const vy2 = Math.min(vpH, r.bottom);
+  if (vx2 <= vx1 || vy2 <= vy1) {
+    return { ready: false, hasActiveModal: false, effectiveOpacity };
+  }
+
+  const cx = (vx1 + vx2) / 2;
+  const cy = (vy1 + vy2) / 2;
+  const hit = deepHit(doc, cx, cy);
+  if (!hit) return { ready: false, hasActiveModal: false, effectiveOpacity };
+  if (hit === el) {
+    return { ready: true, hasActiveModal: false, effectiveOpacity, localPoint: { x: cx, y: cy } };
+  }
+  if (containsDeep(el, hit)) {
+    if (isExplicitModal(hit)) return { ready: false, hasActiveModal: true, effectiveOpacity };
+    const INTERACTIVE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY", "OPTION"]);
+    const INTERACTIVE_ROLES = new Set([
+      "button", "link", "menuitem", "menuitemcheckbox", "menuitemradio", "option", "tab", "checkbox", "radio", "switch", "textbox"
+    ]);
+    const role = String(hit.getAttribute?.("role") || "").trim().toLowerCase();
+    if (INTERACTIVE_TAGS.has(hit.tagName) || INTERACTIVE_ROLES.has(role)) {
+      return { ready: false, hasActiveModal: false, effectiveOpacity };
+    }
+    return { ready: true, hasActiveModal: false, effectiveOpacity, localPoint: { x: cx, y: cy } };
+  }
+  return { ready: false, hasActiveModal: false, effectiveOpacity };
 }
 """
 
@@ -3868,14 +4290,25 @@ def _sanitize_cdp_target_url(raw_url: str | None) -> str:
         return "about:blank"
     try:
         parsed = urlparse(raw)
-        if parsed.scheme in ("http", "https") and parsed.netloc:
-            path = parsed.path or "/"
+        if parsed.scheme in ("http", "https") and parsed.hostname:
+            host = parsed.hostname
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            authority = f"{host}:{port}" if port else host
+            path = sanitize_urls_in_text(parsed.path or "/")
             if len(path) > 64:
                 path = path[:63] + "…"
-            return f"{parsed.scheme}://{parsed.netloc}{path}"
-        return parsed.scheme + ":" + (parsed.path[:40] if parsed.path else "")
+            return f"{parsed.scheme}://{authority}{path}"
+        scheme = re.sub(r"[^a-zA-Z0-9+.-]", "", parsed.scheme or "")
+        if scheme:
+            return f"{scheme}:{sanitize_urls_in_text(parsed.path[:40]) if parsed.path else ''}"
+        return "[url_redacted]"
     except Exception:
-        return raw[:60]
+        return "[url_redacted]"
 
 
 def _cdp_http_request_sync(
@@ -5008,7 +5441,10 @@ class BrowserEngine:
             except Exception:
                 pass
         await self._settle_paused_dialog_tasks(page, timeout=0.35)
-        return {"type": entry.get("type") or "alert", "message": entry.get("message") or ""}
+        return {
+            "type": entry.get("type") or "alert",
+            "message": sanitize_urls_in_text(str(entry.get("message") or "")),
+        }
 
     @staticmethod
     async def _safe_dispose_elem(elem: Any, *, dialog_pending: bool = False) -> None:
@@ -6065,7 +6501,11 @@ class BrowserEngine:
             raise ValueError("Cannot save to a symlinked downloads directory.")
         path = self.downloads_dir / f"{secrets.token_hex(8)}-{name[-56:]}"
         await download.save_as(str(path))
-        return {"path": str(path), "suggestedFilename": suggested, "url": download.url}
+        return {
+            "path": str(path),
+            "suggestedFilename": suggested,
+            "url": sanitize_sensitive_url(download.url),
+        }
 
     @staticmethod
     def _role_locator_kwargs(args: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
@@ -6663,6 +7103,310 @@ class BrowserEngine:
 
         return None
 
+    async def _probe_hover_reveal_target(
+        self,
+        elem: Any,
+        *,
+        page: Any = None,
+        frame: Any = None,
+        dialog_pending: bool = False,
+        deadline: float | None = None,
+        budget_s: float = 0.20,
+    ) -> dict[str, Any] | None:
+        """Read-only fast probe detecting non-modal hover-reveal targets inside row/list/card containers."""
+        if (
+            elem is None
+            or dialog_pending
+            or not hasattr(elem, "evaluate")
+            or page is None
+            or not hasattr(page, "mouse")
+            or not hasattr(page.mouse, "move")
+        ):
+            return None
+        if deadline is None:
+            effective_deadline = time.monotonic() + max(0.05, float(budget_s))
+        else:
+            effective_deadline = min(deadline, time.monotonic() + max(0.05, float(budget_s)))
+
+        def remaining_s() -> float:
+            return max(0.0, effective_deadline - time.monotonic())
+
+        try:
+            rem = remaining_s()
+            if rem <= 0.01:
+                return None
+            raw = await asyncio.wait_for(elem.evaluate(HOVER_REVEAL_PROBE_JS), timeout=rem)
+        except Exception:
+            return None
+
+        if not isinstance(raw, dict) or raw.get("shouldHover") is not True:
+            return None
+
+        hover_pt = raw.get("hoverPoint") if isinstance(raw.get("hoverPoint"), dict) else None
+        hx = _finite_number(hover_pt.get("x")) if hover_pt else None
+        hy = _finite_number(hover_pt.get("y")) if hover_pt else None
+        if hx is None or hy is None:
+            return None
+
+        main_frame = getattr(page, "main_frame", None)
+        is_child_frame = bool(frame is not None and frame is not main_frame and frame is not page)
+        frame_box: dict[str, float] | None = None
+        top_hover_pt = {"x": hx, "y": hy}
+
+        if is_child_frame:
+            rem = remaining_s()
+            if rem <= 0.01:
+                return None
+            try:
+                frame_box = await asyncio.wait_for(
+                    self._get_frame_viewport_box(frame, main_frame),
+                    timeout=rem,
+                )
+                rem2 = remaining_s()
+                if not isinstance(frame_box, dict) or rem2 <= 0.01:
+                    return None
+                top_hover_pt = {"x": hx + frame_box["x"], "y": hy + frame_box["y"]}
+                uncovered = await asyncio.wait_for(
+                    page.evaluate(TOP_FRAME_IFRAME_UNCOVERED_JS, top_hover_pt),
+                    timeout=rem2,
+                )
+                if uncovered is not True:
+                    return None
+            except Exception:
+                return None
+
+        return {
+            "hoverPoint": top_hover_pt,
+            "isChildFrame": is_child_frame,
+            "frameBox": frame_box,
+            "hasHiddenStyle": bool(raw.get("hasHiddenStyle")),
+            "containerTag": str(raw.get("containerTag") or ""),
+        }
+
+    async def _attempt_hover_reveal_click(
+        self,
+        elem: Any,
+        hover_info: dict[str, Any],
+        *,
+        page: Any,
+        frame: Any = None,
+        button: str = "left",
+        double: bool = False,
+        control_check: ControlCheckFn | None = None,
+        revision: int | None = None,
+        deadline: float,
+        click_timeout: int = 4000,
+    ) -> tuple[bool, bool] | None:
+        """Hover the verified non-modal ancestor container, confirm visibility + hit-test, then run standard click.
+
+        NEVER uses force=True. Returns (dialog_triggered, True) when hover-reveal click succeeds,
+        or None if target did not become cleanly visible/hittable (caller falls back to standard error path).
+        """
+        hover_pt = hover_info.get("hoverPoint") if isinstance(hover_info, dict) else None
+        if not isinstance(hover_pt, dict):
+            return None
+        hx = _finite_number(hover_pt.get("x"))
+        hy = _finite_number(hover_pt.get("y"))
+        if hx is None or hy is None:
+            return None
+
+        rem_s = deadline - time.monotonic()
+        if rem_s <= 0.08:
+            return None
+
+        if control_check is not None:
+            ctrl_rem_ms = _deadline_remaining_ms(deadline, cap_ms=click_timeout)
+            if ctrl_rem_ms <= 0:
+                return None
+            try:
+                await asyncio.wait_for(control_check(revision), timeout=ctrl_rem_ms / 1000.0)
+            except HandoffInterrupted:
+                raise
+            except Exception as ctrl_err:
+                raw_sens = _is_sensitive_raw_error(ctrl_err)
+                if _is_real_timeout_exception(ctrl_err):
+                    raise _StructuredBrowserError(
+                        str(ctrl_err),
+                        timeout_ms=None if raw_sens else ctrl_rem_ms,
+                        error_sensitive=raw_sens,
+                        click_strategy="standard",
+                        page_key=self._build_page_key(page),
+                    ) from ctrl_err
+                raise
+
+        rem_move_s = max(0.0, min(0.35, deadline - time.monotonic() - 0.05))
+        if rem_move_s <= 0.02:
+            return None
+        try:
+            dialog_triggered, _ = await asyncio.wait_for(
+                self._await_with_dialog_guard(page, page.mouse.move(hx, hy)),
+                timeout=rem_move_s,
+            )
+            if dialog_triggered or page in self._pending_dialogs:
+                pending_info = self._pending_dialog_payload(page) or {"pending": True}
+                raise _PendingDialogError(
+                    f"A JS {pending_info.get('type', 'alert')} dialog opened while hovering; "
+                    "call browser(action='dialog', accept=true|false) to handle it first.",
+                    pending_info,
+                )
+        except (HandoffInterrupted, _PendingDialogError):
+            raise
+        except Exception:
+            return None
+
+        # Poll read-only hit-test + effective opacity (up to 3 attempts, bounded <= ~300ms inside click_deadline).
+        main_frame = getattr(page, "main_frame", None)
+        is_child_frame = bool(hover_info.get("isChildFrame"))
+        frame_box = hover_info.get("frameBox") if isinstance(hover_info.get("frameBox"), dict) else None
+        rem_after_move = max(0.0, deadline - time.monotonic())
+        poll_budget_s = min(0.30, max(0.05, rem_after_move * 0.42))
+        poll_deadline = min(deadline - 0.06, time.monotonic() + poll_budget_s)
+        verified_ready = False
+
+        for attempt in range(3):
+            poll_rem = poll_deadline - time.monotonic()
+            if poll_rem <= 0.01:
+                break
+            wait_s = min(0.08 if attempt == 0 else 0.09, poll_rem * 0.6)
+            if wait_s > 0.005:
+                await asyncio.sleep(wait_s)
+            if page in self._pending_dialogs:
+                pending_info = self._pending_dialog_payload(page) or {"pending": True}
+                raise _PendingDialogError(
+                    f"A JS {pending_info.get('type', 'alert')} dialog is pending on this page; "
+                    "call browser(action='dialog', accept=true|false) to handle it first.",
+                    pending_info,
+                )
+            if control_check is not None:
+                ctrl_rem = deadline - time.monotonic()
+                if ctrl_rem <= 0:
+                    return None
+                await asyncio.wait_for(control_check(revision), timeout=ctrl_rem)
+            verify_rem = max(0.0, min(0.12, deadline - time.monotonic() - 0.04))
+            if verify_rem <= 0.01:
+                break
+            try:
+                vraw = await asyncio.wait_for(elem.evaluate(HOVER_REVEAL_VERIFY_JS), timeout=verify_rem)
+            except Exception:
+                break
+            if not isinstance(vraw, dict):
+                continue
+            if vraw.get("hasActiveModal") is True:
+                return None
+            if vraw.get("ready") is True:
+                if is_child_frame:
+                    lpt = vraw.get("localPoint") if isinstance(vraw.get("localPoint"), dict) else None
+                    lx = _finite_number(lpt.get("x")) if lpt else None
+                    ly = _finite_number(lpt.get("y")) if lpt else None
+                    if lx is None or ly is None:
+                        continue
+                    try:
+                        if frame_box is None:
+                            fb_rem = max(0.0, min(0.08, deadline - time.monotonic() - 0.03))
+                            if fb_rem <= 0.01:
+                                break
+                            frame_box = await asyncio.wait_for(
+                                self._get_frame_viewport_box(frame, main_frame),
+                                timeout=fb_rem,
+                            )
+                        top_rem = max(0.0, min(0.08, deadline - time.monotonic() - 0.03))
+                        if not isinstance(frame_box, dict) or top_rem <= 0.01:
+                            break
+                        top_target_pt = {"x": lx + frame_box["x"], "y": ly + frame_box["y"]}
+                        uncovered = await asyncio.wait_for(
+                            page.evaluate(TOP_FRAME_IFRAME_UNCOVERED_JS, top_target_pt),
+                            timeout=top_rem,
+                        )
+                        if uncovered is not True:
+                            return None
+                    except Exception:
+                        return None
+                verified_ready = True
+                break
+
+        if not verified_ready:
+            return None
+
+        if control_check is not None:
+            ctrl_rem_ms = _deadline_remaining_ms(deadline, cap_ms=click_timeout)
+            if ctrl_rem_ms <= 0:
+                raise _StructuredBrowserError(
+                    f"ElementHandle.click: Timeout {click_timeout}ms exceeded before hover-reveal click.",
+                    timeout_ms=click_timeout,
+                    click_strategy="standard",
+                    page_key=self._build_page_key(page),
+                )
+            try:
+                await asyncio.wait_for(control_check(revision), timeout=ctrl_rem_ms / 1000.0)
+            except HandoffInterrupted:
+                raise
+            except Exception as ctrl_err:
+                raw_sens = _is_sensitive_raw_error(ctrl_err)
+                if _is_real_timeout_exception(ctrl_err):
+                    raise _StructuredBrowserError(
+                        str(ctrl_err),
+                        timeout_ms=None if raw_sens else ctrl_rem_ms,
+                        error_sensitive=raw_sens,
+                        click_strategy="standard",
+                        page_key=self._build_page_key(page),
+                    ) from ctrl_err
+                raise
+
+        rem_for_click_ms = _deadline_remaining_ms(deadline, cap_ms=click_timeout)
+        if rem_for_click_ms <= 0:
+            raise _StructuredBrowserError(
+                f"ElementHandle.click: Timeout {click_timeout}ms exceeded.",
+                timeout_ms=click_timeout,
+                click_strategy="standard",
+                page_key=self._build_page_key(page),
+            )
+        if rem_for_click_ms >= 150:
+            diag_reserve_ms = min(120, rem_for_click_ms - MIN_TRUSTED_TIMEOUT_MS, rem_for_click_ms // 4)
+            click_phase_ms = max(MIN_TRUSTED_TIMEOUT_MS, rem_for_click_ms - diag_reserve_ms)
+        else:
+            click_phase_ms = rem_for_click_ms
+
+        click_coro = (
+            elem.dblclick(button=button, timeout=click_phase_ms)
+            if double
+            else elem.click(button=button, timeout=click_phase_ms)
+        )
+        try:
+            dialog_triggered, _ = await self._await_with_dialog_guard(page, click_coro)
+            return dialog_triggered, True
+        except Exception as click_err:
+            raw_sens = _is_sensitive_raw_error(click_err)
+            is_real_to = _is_real_timeout_exception(click_err)
+            if _is_pointer_intercepted_error(click_err):
+                diag = await self._diagnose_pointer_interception(
+                    elem,
+                    page=page,
+                    frame=frame,
+                    dialog_pending=page in self._pending_dialogs,
+                    deadline=deadline,
+                )
+                raise _StructuredBrowserError(
+                    str(click_err),
+                    error_category=diag["category"],
+                    timeout_ms=(click_phase_ms if is_real_to and not raw_sens else None),
+                    error_sensitive=raw_sens,
+                    click_strategy="standard",
+                    blocker_tag=diag.get("blockerTag", ""),
+                    blocker_role=diag.get("blockerRole", ""),
+                    modal_kind=diag.get("modalKind", ""),
+                    modal_closeable=diag.get("modalCloseable"),
+                    page_key=self._build_page_key(page),
+                ) from click_err
+            if is_real_to:
+                raise _StructuredBrowserError(
+                    str(click_err),
+                    timeout_ms=None if raw_sens else click_phase_ms,
+                    error_sensitive=raw_sens,
+                    click_strategy="standard",
+                    page_key=self._build_page_key(page),
+                ) from click_err
+            raise
+
     async def _compute_viewport_point_overlay(
         self,
         page: Any,
@@ -7149,6 +7893,7 @@ class BrowserEngine:
             double = bool(args.get("double"))
             dialog_triggered = False
             focus_strategy = ""
+            click_strategy = "standard"
             if args.get("ref") is not None or args.get("selector") or args.get("role") or args.get("text"):
                 elem, target_desc, elem_frame = await self._resolve_element_handle(
                     page, args, deadline=click_deadline,
@@ -7186,15 +7931,29 @@ class BrowserEngine:
                                 elem, page=page, frame=elem_frame, deadline=ov_deadline,
                             )
                     if control_check is not None:
-                        ctrl_rem = click_deadline - time.monotonic()
-                        if ctrl_rem <= 0:
+                        ctrl_rem_ms = _deadline_remaining_ms(click_deadline, cap_ms=click_timeout)
+                        if ctrl_rem_ms <= 0:
                             raise _StructuredBrowserError(
                                 f"ElementHandle.click: Timeout {click_timeout}ms exceeded before control check.",
                                 timeout_ms=click_timeout,
                                 click_strategy="standard",
                                 page_key=self._build_page_key(page),
                             )
-                        await asyncio.wait_for(control_check(revision), timeout=ctrl_rem)
+                        try:
+                            await asyncio.wait_for(control_check(revision), timeout=ctrl_rem_ms / 1000.0)
+                        except HandoffInterrupted:
+                            raise
+                        except Exception as ctrl_err:
+                            raw_sens = _is_sensitive_raw_error(ctrl_err)
+                            if _is_real_timeout_exception(ctrl_err):
+                                raise _StructuredBrowserError(
+                                    str(ctrl_err),
+                                    timeout_ms=None if raw_sens else ctrl_rem_ms,
+                                    error_sensitive=raw_sens,
+                                    click_strategy="standard",
+                                    page_key=self._build_page_key(page),
+                                ) from ctrl_err
+                            raise
                     benign_handled = False
                     if not double and button == "left":
                         benign_info = await self._probe_benign_input_overlay(
@@ -7216,7 +7975,33 @@ class BrowserEngine:
                             if focus_res is not None:
                                 dialog_triggered, focus_strategy, _ = focus_res
                                 benign_handled = True
+                    hover_handled = False
                     if not benign_handled:
+                        hover_info = await self._probe_hover_reveal_target(
+                            elem,
+                            page=page,
+                            frame=elem_frame,
+                            dialog_pending=dialog_triggered or (page in self._pending_dialogs),
+                            deadline=click_deadline,
+                        )
+                        if hover_info is not None:
+                            hover_res = await self._attempt_hover_reveal_click(
+                                elem,
+                                hover_info,
+                                page=page,
+                                frame=elem_frame,
+                                button=button,
+                                double=double,
+                                control_check=control_check,
+                                revision=revision,
+                                deadline=click_deadline,
+                                click_timeout=click_timeout,
+                            )
+                            if hover_res is not None:
+                                dialog_triggered, hover_handled = hover_res
+                                if hover_handled:
+                                    click_strategy = "hover_reveal"
+                    if not benign_handled and not hover_handled:
                         rem_for_click_ms = _deadline_remaining_ms(click_deadline, cap_ms=click_timeout)
                         if rem_for_click_ms <= 0:
                             raise _StructuredBrowserError(
@@ -7345,7 +8130,7 @@ class BrowserEngine:
             else:
                 raise ValueError("click requires ref, selector, role, text, or x/y coordinates.")
 
-            out = {"ok": True, "action": "click", "target": target_desc, "clickStrategy": "standard"}
+            out = {"ok": True, "action": "click", "target": target_desc, "clickStrategy": click_strategy}
             if focus_strategy:
                 out["focusStrategy"] = focus_strategy
 
@@ -8084,7 +8869,7 @@ class BrowserEngine:
 
             out = {"ok": True, "action": "wait", "state": state, **(await self._page_meta(page))}
             if wait_url:
-                out["matchedUrl"] = wait_url
+                out["matchedUrl"] = sanitize_sensitive_url(wait_url)
 
         elif action in ("url", "title"):
             out = {"ok": True, "action": action, **(await self._page_meta(page))}

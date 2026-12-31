@@ -226,7 +226,7 @@ export function createOverlayRenderer({
     const list = filterVisibleOverlays(lastOverlayItems, viewerOverlayVisible);
     const { width: deskW, height: deskH } = getDesktopSize?.() || { width: 1920, height: 1080 };
 
-    overlayShapes.innerHTML = "";
+    overlayShapes.replaceChildren();
     const activeCalloutIds = new Set();
     let cursorItem = null;
 

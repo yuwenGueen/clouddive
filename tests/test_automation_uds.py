@@ -4827,6 +4827,515 @@ console.log("BENIGN_AND_MODAL_JS_OK");
 
         asyncio.run(scenario())
 
+    def test_hover_reveal_click_probe_verify_and_modal_guard(self):
+        from runtime.automation.browser_engine import (
+            HOVER_REVEAL_PROBE_JS,
+            HOVER_REVEAL_VERIFY_JS,
+            BrowserEngine,
+            HandoffInterrupted,
+        )
+
+        # 1. Execute HOVER_REVEAL_PROBE_JS & HOVER_REVEAL_VERIFY_JS directly in Node against simulated DOM
+        node_script = (
+            f"const probe = {HOVER_REVEAL_PROBE_JS};\n"
+            f"const verify = {HOVER_REVEAL_VERIFY_JS};\n"
+            r"""
+function makeEnv(hitFn) {
+  const all = [];
+  const doc = {
+    body: null,
+    documentElement: null,
+    defaultView: null,
+    elementFromPoint: (x, y) => hitFn(x, y),
+    querySelectorAll: (sel) => {
+      const parts = sel.split(",").map((s) => s.trim());
+      return all.filter((n) => parts.some((p) => {
+        if (p === "dialog[open]") return n.tagName === "DIALOG" && n.hasAttribute("open");
+        if (p === '[aria-modal="true"]') return n.getAttribute("aria-modal") === "true";
+        if (p === '[role="dialog"]') return n.getAttribute("role") === "dialog";
+        if (p === '[role="alertdialog"]') return n.getAttribute("role") === "alertdialog";
+        return false;
+      }));
+    },
+  };
+  const win = {
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: (n) => ({
+      display: "block",
+      visibility: "visible",
+      opacity: "1",
+      position: "static",
+      pointerEvents: "auto",
+      ...(n._style || {}),
+    }),
+  };
+  doc.defaultView = win;
+  const html = makeEl("html", { doc, all });
+  const body = makeEl("body", { doc, all, parent: html });
+  doc.documentElement = html;
+  doc.body = body;
+  return { doc, win, body, all };
+}
+function makeEl(tag, { doc, all = [], parent = null, attrs = {}, style = {}, rect = null, className = "" } = {}) {
+  const node = {
+    nodeType: 1,
+    isConnected: true,
+    tagName: tag.toUpperCase(),
+    className,
+    parentElement: parent,
+    ownerDocument: doc,
+    children: [],
+    disabled: Boolean(attrs.disabled),
+    _attrs: { ...attrs },
+    _style: { ...style },
+    _rect: rect || { left: 20, top: 20, right: 340, bottom: 68, width: 320, height: 48 },
+    get firstElementChild() { return this.children[0] || null; },
+    get nextElementSibling() {
+      if (!this.parentElement) return null;
+      const idx = this.parentElement.children.indexOf(this);
+      return idx >= 0 ? (this.parentElement.children[idx + 1] || null) : null;
+    },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? String(this._attrs[k]) : null; },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k); },
+    getBoundingClientRect() { return this._rect; },
+    getRootNode() { return doc; },
+    contains(other) {
+      for (let c = other; c; c = c.parentElement) { if (c === this) return true; }
+      return false;
+    },
+  };
+  if (parent) parent.children.push(node);
+  all.push(node);
+  return node;
+}
+
+// Case A: li > .row-menu { opacity: 0 } occluded by non-modal div.row-bg -> shouldHover=true,
+// and after hover sets opacity: 1 + hit -> button, verify returns ready=true!
+{
+  let hovered = false;
+  let btn, rowBg;
+  const env = makeEnv((x, y) => (hovered && x >= 260 ? btn : rowBg));
+  const ul = makeEl("ul", { doc: env.doc, all: env.all, parent: env.body });
+  const li = makeEl("li", { doc: env.doc, all: env.all, parent: ul, rect: { left: 20, top: 20, right: 340, bottom: 68, width: 320, height: 48 } });
+  rowBg = makeEl("div", { doc: env.doc, all: env.all, parent: li, className: "row-bg", rect: { left: 20, top: 20, right: 340, bottom: 68, width: 320, height: 48 } });
+  const menu = makeEl("div", { doc: env.doc, all: env.all, parent: li, className: "row-menu", style: { opacity: "0" }, rect: { left: 260, top: 28, right: 332, bottom: 60, width: 72, height: 32 } });
+  btn = makeEl("button", { doc: env.doc, all: env.all, parent: menu, rect: { left: 260, top: 28, right: 332, bottom: 60, width: 72, height: 32 } });
+
+  const pr = probe(btn);
+  if (!pr.shouldHover || pr.containerTag !== "li" || !pr.hasHiddenStyle || !pr.hoverPoint) {
+    throw new Error("Case A expected shouldHover on li, got: " + JSON.stringify(pr));
+  }
+  // Before hover -> verify must return ready=false
+  const vBefore = verify(btn);
+  if (vBefore.ready !== false) throw new Error("Case A verify before hover must be false");
+
+  // Simulate li:hover revealing .row-menu
+  hovered = true;
+  menu._style.opacity = "1";
+  const vAfter = verify(btn);
+  if (vAfter.ready !== true || vAfter.hasActiveModal !== false || !(vAfter.effectiveOpacity > 0.5)) {
+    throw new Error("Case A verify after hover failed: " + JSON.stringify(vAfter));
+  }
+}
+
+// Case B: Real <div role="dialog" aria-modal="true"> open -> MUST NEVER hover bypass!
+{
+  let rowBg, dlg;
+  const env = makeEnv(() => dlg);
+  const ul = makeEl("ul", { doc: env.doc, all: env.all, parent: env.body });
+  const li = makeEl("li", { doc: env.doc, all: env.all, parent: ul });
+  rowBg = makeEl("div", { doc: env.doc, all: env.all, parent: li });
+  const menu = makeEl("div", { doc: env.doc, all: env.all, parent: li, style: { opacity: "0" } });
+  const btn = makeEl("button", { doc: env.doc, all: env.all, parent: menu, rect: { left: 260, top: 28, right: 332, bottom: 60, width: 72, height: 32 } });
+  dlg = makeEl("div", { doc: env.doc, all: env.all, parent: env.body, attrs: { role: "dialog", "aria-modal": "true" }, style: { position: "fixed" }, rect: { left: 0, top: 0, right: 1280, bottom: 800, width: 1280, height: 800 } });
+
+  const pr = probe(btn);
+  if (pr.shouldHover !== false || pr.hasActiveModal !== true) {
+    throw new Error("Case B modal must block hover probe, got: " + JSON.stringify(pr));
+  }
+  menu._style.opacity = "1";
+  const vr = verify(btn);
+  if (vr.ready !== false || vr.hasActiveModal !== true) {
+    throw new Error("Case B modal must block hover verify, got: " + JSON.stringify(vr));
+  }
+}
+
+// Case C: Non-row plain <div> with opacity:1 button covered by sibling <nav> -> shouldHover=false!
+{
+  let nav;
+  const env = makeEnv(() => nav);
+  const box = makeEl("div", { doc: env.doc, all: env.all, parent: env.body, rect: { left: 0, top: 0, right: 300, bottom: 60, width: 300, height: 60 } });
+  const btn = makeEl("button", { doc: env.doc, all: env.all, parent: box, rect: { left: 10, top: 10, right: 130, bottom: 50, width: 120, height: 40 } });
+  nav = makeEl("nav", { doc: env.doc, all: env.all, parent: box, style: { overflow: "hidden" }, rect: { left: 0, top: 0, right: 200, bottom: 60, width: 200, height: 60 } });
+  const pr = probe(btn);
+  if (pr.shouldHover !== false) {
+    throw new Error("Case C plain non-row overflow blocker must NOT trigger hover, got: " + JSON.stringify(pr));
+  }
+}
+
+// Case D: Table row <tr> with opacity:0 pointer-events:none actions -> shouldHover=true on tr!
+{
+  let tr;
+  const env = makeEnv(() => tr);
+  const table = makeEl("table", { doc: env.doc, all: env.all, parent: env.body });
+  tr = makeEl("tr", { doc: env.doc, all: env.all, parent: table, rect: { left: 0, top: 40, right: 500, bottom: 84, width: 500, height: 44 } });
+  const td = makeEl("td", { doc: env.doc, all: env.all, parent: tr, rect: { left: 400, top: 40, right: 500, bottom: 84, width: 100, height: 44 } });
+  const ops = makeEl("div", { doc: env.doc, all: env.all, parent: td, style: { opacity: "0", pointerEvents: "none" }, rect: { left: 420, top: 48, right: 490, bottom: 76, width: 70, height: 28 } });
+  const btn = makeEl("button", { doc: env.doc, all: env.all, parent: ops, rect: { left: 420, top: 48, right: 490, bottom: 76, width: 70, height: 28 } });
+  const pr = probe(btn);
+  if (!pr.shouldHover || pr.containerTag !== "tr") {
+    throw new Error("Case D table row hover failed: " + JSON.stringify(pr));
+  }
+}
+console.log("HOVER_REVEAL_JS_OK");
+"""
+        )
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("HOVER_REVEAL_JS_OK", proc.stdout)
+
+        # 2. Async BrowserEngine.dispatch end-to-end tests:
+        #    (a) Hover reveals button -> standard click (NEVER force=True) succeeds in ms with clickStrategy="hover_reveal"
+        #    (b) Hover fails to uncover target -> falls back to pointer_intercepted_non_modal, zero force/misclick
+        #    (c) Real <div role="dialog"> modal -> ZERO mouse.move, returns pointer_intercepted_modal
+        #    (d) control_check raises HandoffInterrupted before hover -> exitCode=125, zero mouse.move/click
+        async def scenario():
+            class _FakeMouse:
+                def __init__(self, on_move=lambda x, y: None):
+                    self.moves = []
+                    self._on_move = on_move
+
+                async def move(self, x, y):
+                    self.moves.append((x, y))
+                    self._on_move(x, y)
+
+            class _FakePage:
+                url = "https://app.example.test/list"
+                main_frame = object()
+
+                def __init__(self, on_move=lambda x, y: None):
+                    self.mouse = _FakeMouse(on_move)
+
+                def is_closed(self):
+                    return False
+
+                async def title(self):
+                    return "List"
+
+                async def evaluate(self, *_a):
+                    return None
+
+            class _FakeCtx:
+                def __init__(self, p):
+                    self.pages = [p]
+
+            class _FakeBrowser:
+                def is_connected(self):
+                    return True
+
+            # (a) Hover reveals row button -> clickStrategy="hover_reveal", zero force=True, fast (<0.5s)
+            row_state = {"hovered": False}
+
+            class _HoverRevealElem:
+                def __init__(self, *, reveal_on_hover: bool = True, has_modal: bool = False):
+                    self.reveal_on_hover = reveal_on_hover
+                    self.has_modal = has_modal
+                    self.click_calls = []
+
+                async def scroll_into_view_if_needed(self, timeout=4000):
+                    return None
+
+                async def evaluate(self, script, *_a):
+                    if script == HOVER_REVEAL_PROBE_JS:
+                        if self.has_modal:
+                            return {"shouldHover": False, "hasActiveModal": True}
+                        return {
+                            "shouldHover": True,
+                            "hoverPoint": {"x": 160, "y": 44},
+                            "targetPoint": {"x": 296, "y": 44},
+                            "hasHiddenStyle": True,
+                            "containerTag": "li",
+                        }
+                    if script == HOVER_REVEAL_VERIFY_JS:
+                        if self.has_modal:
+                            return {"ready": False, "hasActiveModal": True, "effectiveOpacity": 0}
+                        if self.reveal_on_hover and row_state["hovered"]:
+                            return {"ready": True, "hasActiveModal": False, "effectiveOpacity": 1.0, "localPoint": {"x": 296, "y": 44}}
+                        return {"ready": False, "hasActiveModal": False, "effectiveOpacity": 0}
+                    if "classifyBlocker" in str(script):
+                        if self.has_modal:
+                            return {
+                                "category": "pointer_intercepted_modal",
+                                "blockerTag": "div",
+                                "blockerRole": "dialog",
+                                "modalKind": "auth",
+                                "modalCloseable": True,
+                                "hitSelf": False,
+                                "localPoint": {"x": 296, "y": 44},
+                            }
+                        return {
+                            "category": "pointer_intercepted_non_modal",
+                            "blockerTag": "div",
+                            "blockerRole": "",
+                            "hitSelf": False,
+                            "localPoint": {"x": 296, "y": 44},
+                        }
+                    return ""
+
+                async def click(self, **kwargs):
+                    self.click_calls.append(dict(kwargs))
+                    if kwargs.get("force"):
+                        raise AssertionError("Hover-reveal MUST NEVER use force=True!")
+                    if self.reveal_on_hover and row_state["hovered"] and not self.has_modal:
+                        return None
+                    raise TimeoutError(
+                        'ElementHandle.click: Timeout 300ms exceeded. '
+                        '<div class="row-bg">Cover</div> intercepts pointer events'
+                    )
+
+                async def dispose(self):
+                    return None
+
+            page_ok = _FakePage(on_move=lambda _x, _y: row_state.update(hovered=True))
+            eng_ok = BrowserEngine()
+            eng_ok._browser = _FakeBrowser()
+            eng_ok._context = _FakeCtx(page_ok)
+            eng_ok._active_page = page_ok
+            el_ok = _HoverRevealElem(reveal_on_hover=True, has_modal=False)
+
+            async def _res_ok(_p, _a, deadline=None):
+                return el_ok, "ref:12", page_ok.main_frame
+
+            eng_ok._resolve_element_handle = _res_ok  # type: ignore[method-assign]
+            t0 = time.monotonic()
+            res_ok = await eng_ok.dispatch({"action": "click", "ref": 12, "include_context": False})
+            elapsed_ok = time.monotonic() - t0
+            self.assertEqual(res_ok["exitCode"], 0, res_ok)
+            self.assertLess(elapsed_ok, 0.5, f"Hover-reveal click should finish quickly, took {elapsed_ok:.3f}s")
+            self.assertEqual(res_ok["result"].get("clickStrategy"), "hover_reveal")
+            self.assertEqual(page_ok.mouse.moves, [(160.0, 44.0)])
+            self.assertEqual(len(el_ok.click_calls), 1)
+            self.assertNotIn("force", el_ok.click_calls[0])
+
+            # (b) Hover does NOT reveal target -> falls back to structured pointer_intercepted_non_modal
+            row_state["hovered"] = False
+            page_fail = _FakePage(on_move=lambda _x, _y: row_state.update(hovered=True))
+            eng_fail = BrowserEngine()
+            eng_fail._browser = _FakeBrowser()
+            eng_fail._context = _FakeCtx(page_fail)
+            eng_fail._active_page = page_fail
+            el_fail = _HoverRevealElem(reveal_on_hover=False, has_modal=False)
+
+            async def _res_fail(_p, _a, deadline=None):
+                return el_fail, "ref:13", page_fail.main_frame
+
+            eng_fail._resolve_element_handle = _res_fail  # type: ignore[method-assign]
+            res_fail = await eng_fail.dispatch({"action": "click", "ref": 13, "timeout_ms": 400, "include_context": False})
+            self.assertEqual(res_fail["exitCode"], 1)
+            self.assertEqual(res_fail["result"].get("errorCategory"), "pointer_intercepted_non_modal")
+            self.assertEqual(res_fail["result"].get("clickStrategy"), "standard")
+            self.assertEqual(len(page_fail.mouse.moves), 1)
+            self.assertEqual(len(el_fail.click_calls), 1)
+
+            # (c) Real modal dialog present -> ZERO mouse.move, returns pointer_intercepted_modal
+            page_modal = _FakePage()
+            eng_modal = BrowserEngine()
+            eng_modal._browser = _FakeBrowser()
+            eng_modal._context = _FakeCtx(page_modal)
+            eng_modal._active_page = page_modal
+            el_modal = _HoverRevealElem(reveal_on_hover=True, has_modal=True)
+
+            async def _res_modal(_p, _a, deadline=None):
+                return el_modal, "ref:14", page_modal.main_frame
+
+            eng_modal._resolve_element_handle = _res_modal  # type: ignore[method-assign]
+            res_modal = await eng_modal.dispatch({"action": "click", "ref": 14, "timeout_ms": 400, "include_context": False})
+            self.assertEqual(res_modal["exitCode"], 1)
+            self.assertEqual(res_modal["result"].get("errorCategory"), "pointer_intercepted_modal")
+            self.assertEqual(res_modal["result"].get("clickStrategy"), "standard")
+            self.assertEqual(len(page_modal.mouse.moves), 0, "Real modal MUST prevent any hover mouse.move")
+
+            # (d) control_check raises HandoffInterrupted -> exitCode 125, zero mouse.move / click
+            page_ho = _FakePage()
+            eng_ho = BrowserEngine()
+            eng_ho._browser = _FakeBrowser()
+            eng_ho._context = _FakeCtx(page_ho)
+            eng_ho._active_page = page_ho
+            el_ho = _HoverRevealElem(reveal_on_hover=True, has_modal=False)
+
+            async def _res_ho(_p, _a, deadline=None):
+                return el_ho, "ref:15", page_ho.main_frame
+
+            eng_ho._resolve_element_handle = _res_ho  # type: ignore[method-assign]
+
+            async def _interrupt(_rev):
+                raise HandoffInterrupted("user took control")
+
+            res_ho = await eng_ho.dispatch({"action": "click", "ref": 15, "include_context": False}, control_check=_interrupt)
+            self.assertEqual(res_ho["exitCode"], 125)
+            self.assertTrue(res_ho.get("handoff"))
+            self.assertEqual(len(page_ho.mouse.moves), 0)
+            self.assertEqual(len(el_ho.click_calls), 0)
+
+        asyncio.run(scenario())
+
+    def test_hover_reveal_unoccluded_opacity_zero_shadow_modal_and_url_env_sanitization(self):
+        """Regression audit: unoccluded opacity:0 target triggers hover-reveal, Shadow DOM modal blocks it,
+        fixed overlay outside row blocks it, CDP target URL strips user:pass@, and desktop_engine scrubs extra secrets."""
+        import subprocess
+        from runtime.automation.browser_engine import (
+            HOVER_REVEAL_PROBE_JS,
+            HOVER_REVEAL_VERIFY_JS,
+            _sanitize_cdp_target_url,
+        )
+        from runtime.automation.desktop_engine import scrubbed_desktop_env
+
+        js_harness = r"""
+const PROBE = __PROBE__;
+const VERIFY = __VERIFY__;
+
+function mkEl(opts = {}) {
+  const el = {
+    nodeType: opts.nodeType ?? 1,
+    isConnected: true,
+    tagName: (opts.tag || 'DIV').toUpperCase(),
+    className: opts.className || '',
+    id: opts.id || '',
+    attributes: opts.attrs || {},
+    styleMap: opts.style || {},
+    rect: opts.rect || { left: 10, top: 10, width: 100, height: 30, right: 110, bottom: 40 },
+    parentElement: null,
+    parentNode: null,
+    children: [],
+    shadowRoot: opts.shadowRoot || null,
+    host: opts.host || null,
+    ownerDocument: null,
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); },
+    getBoundingClientRect() { return this.rect; },
+    contains(other) {
+      let cur = other;
+      while (cur) { if (cur === this) return true; cur = cur.parentElement || cur.parentNode; }
+      return false;
+    },
+    getRootNode() {
+      let cur = this;
+      while (cur.parentElement || cur.parentNode) cur = cur.parentElement || cur.parentNode;
+      return cur;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const ch of (n.children || [])) {
+          if (matchesSimple(ch, sel)) out.push(ch);
+          walk(ch);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    matches(sel) { return matchesSimple(this, sel); },
+  };
+  return el;
+}
+function matchesSimple(el, sel) {
+  return sel.split(',').some((part) => {
+    const s = part.trim();
+    if (s === '[role="dialog"]' || s === '[role="alertdialog"]') return el.getAttribute('role') === s.slice(7, -2);
+    if (s === '[aria-modal="true"]') return el.getAttribute('aria-modal') === 'true';
+    if (s === 'dialog[open]') return el.tagName === 'DIALOG' && el.getAttribute('open') !== null;
+    if (s === '[role="row"]' || s === '[role="listitem"]' || s === '[role="option"]' || s === '[role="treeitem"]') return el.getAttribute('role') === s.slice(7, -2);
+    if (s === 'li' || s === 'tr' || s === 'article') return el.tagName === s.toUpperCase();
+    return false;
+  });
+}
+function append(parent, child) {
+  child.parentElement = parent.host ? null : parent;
+  child.parentNode = parent;
+  child.ownerDocument = globalThis.document;
+  parent.children.push(child);
+  return child;
+}
+
+globalThis.window = {
+  innerWidth: 1280,
+  innerHeight: 800,
+  getComputedStyle(el) {
+    return Object.assign({ display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto', position: 'static', zIndex: '0' }, el.styleMap || {});
+  },
+};
+globalThis.document = {
+  defaultView: globalThis.window,
+  documentElement: mkEl({ tag: 'HTML' }),
+  body: mkEl({ tag: 'BODY', rect: { left: 0, top: 0, width: 1280, height: 800, right: 1280, bottom: 800 } }),
+  querySelectorAll(sel) { return this.body.querySelectorAll(sel); },
+  elementFromPoint(x, y) { return typeof globalThis.__hitFn === 'function' ? globalThis.__hitFn(x, y) : (globalThis.__hitTarget || null); },
+};
+append(document.documentElement, document.body);
+
+// Case 1: Unoccluded opacity:0 button inside <li> (blocker === el)
+const ul = append(document.body, mkEl({ tag: 'UL', rect: { left: 0, top: 0, width: 400, height: 200, right: 400, bottom: 200 } }));
+const li = append(ul, mkEl({ tag: 'LI', rect: { left: 0, top: 0, width: 400, height: 48, right: 400, bottom: 48 } }));
+const btn = append(li, mkEl({ tag: 'BUTTON', style: { opacity: '0' }, rect: { left: 320, top: 10, width: 40, height: 28, right: 360, bottom: 38 } }));
+globalThis.__hitFn = (x) => (x >= 320 ? btn : li);
+const c1 = PROBE(btn);
+
+// Case 2: Fixed non-modal overlay OUTSIDE <li> blocking an opacity:0 button -> MUST reject (shouldHover: false)
+const fixedBar = append(document.body, mkEl({ tag: 'DIV', style: { position: 'fixed', zIndex: '50' }, rect: { left: 0, top: 0, width: 1280, height: 60, right: 1280, bottom: 60 } }));
+globalThis.__hitFn = () => fixedBar;
+const c2 = PROBE(btn);
+
+// Case 3: Modal inside ShadowRoot ancestor -> MUST detect hasActiveModal: true in both probe and verify!
+const shadowHost = append(document.body, mkEl({ tag: 'DIV', rect: { left: 0, top: 0, width: 500, height: 300, right: 500, bottom: 300 } }));
+const shadowRoot = mkEl({ tag: '#SHADOW', nodeType: 11, host: shadowHost, rect: { left: 0, top: 0, width: 500, height: 300, right: 500, bottom: 300 } });
+shadowHost.shadowRoot = shadowRoot;
+const sLi = append(shadowRoot, mkEl({ tag: 'LI', rect: { left: 10, top: 10, width: 380, height: 48, right: 390, bottom: 58 } }));
+const sBtn = append(sLi, mkEl({ tag: 'BUTTON', style: { opacity: '0' }, rect: { left: 320, top: 18, width: 40, height: 28, right: 360, bottom: 46 } }));
+const sModal = append(shadowRoot, mkEl({ tag: 'DIV', attrs: { role: 'dialog', 'aria-modal': 'true' }, style: { position: 'fixed', zIndex: '999' }, rect: { left: 50, top: 20, width: 400, height: 220, right: 450, bottom: 240 } }));
+shadowRoot.elementFromPoint = () => globalThis.__shadowHit;
+globalThis.__hitFn = () => shadowHost;
+globalThis.__shadowHit = sModal;
+const c3Probe = PROBE(sBtn);
+sBtn.styleMap.opacity = '1';
+globalThis.__shadowHit = sBtn;
+const c3Verify = VERIFY(sBtn);
+
+console.log(JSON.stringify({ c1, c2, c3Probe, c3Verify }));
+""".replace("__PROBE__", HOVER_REVEAL_PROBE_JS).replace("__VERIFY__", HOVER_REVEAL_VERIFY_JS)
+
+        proc = subprocess.run(["node", "-e", js_harness], capture_output=True, text=True, check=True, timeout=15)
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["c1"]["shouldHover"], f"Unoccluded opacity:0 target inside <li> must trigger hover-reveal: {out['c1']}")
+        self.assertTrue(out["c1"]["hasHiddenStyle"])
+        self.assertEqual(out["c1"]["containerTag"], "li")
+        self.assertFalse(out["c2"]["shouldHover"], f"Fixed overlay outside hoverContainer must NOT trigger hover-reveal: {out['c2']}")
+        self.assertTrue(out["c3Probe"]["hasActiveModal"], f"Shadow DOM modal must be detected by probe: {out['c3Probe']}")
+        self.assertFalse(out["c3Probe"]["shouldHover"])
+        self.assertTrue(out["c3Verify"]["hasActiveModal"], f"Shadow DOM modal must be detected by verify: {out['c3Verify']}")
+        self.assertFalse(out["c3Verify"]["ready"])
+
+        # CDP target URL sanitizer MUST strip user:pass@ credentials and query strings
+        san = _sanitize_cdp_target_url("https://alice:super-secret-pass@example.com:8443/app/inbox?token=xyz#frag")
+        self.assertEqual(san, "https://example.com:8443/app/inbox")
+        self.assertNotIn("super-secret-pass", san)
+        self.assertNotIn("alice", san)
+        self.assertNotIn("xyz", san)
+
+        # desktop_engine scrubbed env strips synced secrets
+        from unittest import mock as _mock
+        with _mock.patch.dict(os.environ, {
+            "TAVILY_API_KEY": "tvly-secret",
+            "VSCODE_GIT_ASKPASS_EXTRA_ARGS": "--secret",
+            "CODEBUDDY_TOKEN": "cb-secret",
+            "ACC_PRODUCT_CONFIG_KEY": "acc-secret",
+            "SAFE_VAR": "keep-me",
+        }, clear=False):
+            env = scrubbed_desktop_env(":99", Path("/workspace"))
+            for k in ("TAVILY_API_KEY", "VSCODE_GIT_ASKPASS_EXTRA_ARGS", "CODEBUDDY_TOKEN", "ACC_PRODUCT_CONFIG_KEY"):
+                self.assertNotIn(k, env, f"desktop_engine scrubbed_desktop_env must strip {k}")
+            self.assertEqual(env.get("SAFE_VAR"), "keep-me")
+
 
 if __name__ == "__main__":
     unittest.main()

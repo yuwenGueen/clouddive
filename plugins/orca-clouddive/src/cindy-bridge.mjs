@@ -422,8 +422,7 @@ export async function createCloudDiveBridge(
     }
     try {
       const result = await workerMod.handleRpcMethod(method, params, { secrets: injectedSecrets }, { fromStdio: false });
-      const isPlainObj = Boolean(result && typeof result === 'object' && !Array.isArray(result));
-      return isPlainObj ? { ok: true, ...result, result } : { ok: true, result };
+      return { ok: true, result };
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const code = err?.errorCode || err?.code || 'WORKER_ERROR';

@@ -21947,3 +21947,290 @@ test('v0.6.0 clouddive_browser compacts duplicate tabs/tabDetails/batch context 
   assert.equal(br.excerpt, 'Final Excerpt');
   assert.equal(br.elements.length, 1);
 });
+
+test('v0.6.0 Comprehensive audit regression: opUp readKvConfig + isolation guards, versioned push_model_config, unwrapNodeResult, session_context stripping, ensure_live bound profile & UI contracts', async () => {
+  const pushModelCalls = [];
+  const pushLiveCalls = [];
+  const fpsCalls = [];
+  const forwardedBrowserPayloads = [];
+  const forwardedDesktopPayloads = [];
+
+  const h = createBrainHarness({
+    fastTimers: true,
+    kvInitial: {
+      default_backend: 'cnb',
+      defaultProfileId: 'p-norm',
+      hybrid_mode_enabled: true,
+      active_ai_model_id: 'qwen-1',
+      ai_models: [
+        { id: 'qwen-1', label: '通义千问', provider: 'qwen', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', visionModel: 'qwen-vl-max', hasKey: true },
+      ],
+      live_voice: { enabled: true, provider: 'qwen', label: '千问 Qwen-Omni', model: 'qwen-omni-turbo-realtime', voice: 'Tina', reuseChatKey: true },
+      profiles: [
+        { id: 'p-norm', label: '主力机', backend: 'cnb', repo: 'acme/norm', branch: 'main', port: '18866', cpus: 4, resolution: '1920x1080', fpsMode: '30' },
+        { id: 'p-iso', label: '隔离机', backend: 'cnb', repo: 'acme/iso', branch: 'main', port: '18866', cpus: 4, resolution: '1920x1080', vaultMode: 'isolated', vaultScope: 'iso-audit-1' },
+      ],
+    },
+    secretsInitial: [
+      { key: 'cnb_token', saved: true },
+      { key: 'cnb_git_token', saved: true },
+      { key: 'clouddive_api_token', saved: true },
+    ],
+    nodeHandler: async (req) => {
+      if (req.method === 'vault/push_model_config') {
+        pushModelCalls.push(req.params);
+        return { ok: true, result: { ok: true } };
+      }
+      if (req.method === 'vault/push_live_config') {
+        pushLiveCalls.push(req.params);
+        return { ok: true, result: { ok: true } };
+      }
+      if (req.method === 'vault/list_model_keys') {
+        return { ok: true, result: { ok: true, keys: { 'qwen-1': { configured: true, mask: 'sk-****1111' } } } };
+      }
+      if (req.method === 'vault/live_key_status') {
+        return { ok: true, result: { ok: true, providers: { qwen: { configured: true, mask: 'lv-****2222' } } } };
+      }
+      if (req.method === 'vault/set_model_key') {
+        return { ok: true, result: { ok: true, mask: 'sk-****3333' } };
+      }
+      if (req.method === 'ai/test_chat') {
+        return { ok: true, result: { ok: false, errorCode: 'INVALID_API_KEY', message: 'Invalid chat key' } };
+      }
+      if (req.method === 'ai/test_live') {
+        return { ok: true, result: { ok: false, errorCode: 'INVALID_API_KEY', message: 'Invalid voice key' } };
+      }
+      if (req.method === 'vault/proxy_fetch') {
+        const u = String(req.params?.url || '');
+        if (u === 'https://api.cnb.cool/acme/iso') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ id: 'iso', path: 'acme/iso', visibility_level: 'Private', default_branch: 'main' }) } };
+        }
+        if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-iso-1', slug: 'acme/iso', branch: 'main', status: 'running', business_id: 'biz-iso-1' }] }) } };
+        }
+        if (u === 'https://biz-iso-1-18866.cnb.run/health') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true, cpus: 4, resolution: '1920x1080', resolutionSwitchable: true }) } };
+        }
+        if (u === 'https://biz-iso-1-18866.cnb.run/status') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'boot-iso-1', modeEpoch: 2 } }) } };
+        }
+        if (u === 'https://biz-iso-1-18866.cnb.run/runtime/mode') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'boot-iso-1', modeEpoch: 2 } }) } };
+        }
+        if (u === 'https://biz-iso-1-18866.cnb.run/viewer-ticket') {
+          return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ viewerPath: '/viewer/index.html?ticket=tk-iso' }) } };
+        }
+        return { ok: true, result: { ok: true, status: 200, body: JSON.stringify({ ok: true }) } };
+      }
+      return { ok: true, result: { ok: true } };
+    },
+    fetchHandler: async (req) => {
+      const u = String(req.url || '');
+      if (u === 'https://api.cnb.cool/acme/norm') {
+        return { ok: true, status: 200, body: JSON.stringify({ id: 'n1', path: 'acme/norm', visibility_level: 'Private', default_branch: 'main' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+        return { ok: true, status: 200, body: JSON.stringify({ list: [{ sn: 'sn-norm-1', slug: 'acme/norm', branch: 'main', status: 'running', business_id: 'biz-norm-1' }] }) };
+      }
+      if (u === 'https://biz-norm-1-18866.cnb.run/health') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true, cpus: 4, resolution: '1920x1080', resolutionSwitchable: true }) };
+      }
+      if (u === 'https://biz-norm-1-18866.cnb.run/status') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, cpus: 4, autoOverlay: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'boot-norm-1', modeEpoch: 3 } }) };
+      }
+      if (u === 'https://biz-norm-1-18866.cnb.run/runtime/mode') {
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, runtimeMode: { hostMode: 'hybrid', chatPersistPolicy: 'memory-only', modeBootId: 'boot-norm-1', modeEpoch: 3 } }) };
+      }
+      if (u === 'https://biz-norm-1-18866.cnb.run/viewer-ticket') {
+        return { ok: true, status: 200, body: JSON.stringify({ viewerPath: '/viewer/index.html?ticket=tk-norm' }) };
+      }
+      if (u === 'https://biz-norm-1-18866.cnb.run/fps') {
+        fpsCalls.push(JSON.parse(req.body || '{}'));
+        return { ok: true, status: 200, body: JSON.stringify({ ok: true, fps: 30 }) };
+      }
+      if (u === 'https://biz-norm-1-18866.cnb.run/browser') {
+        forwardedBrowserPayloads.push(JSON.parse(req.body || '{}'));
+        return { ok: true, status: 200, body: JSON.stringify({ exitCode: 0, result: { ok: true, action: 'url', url: 'https://example.com' } }) };
+      }
+      if (u === 'https://biz-norm-1-18866.cnb.run/desktop') {
+        forwardedDesktopPayloads.push(JSON.parse(req.body || '{}'));
+        return { ok: true, status: 200, body: JSON.stringify({ exitCode: 0, result: { ok: true, action: 'windows', windows: [] } }) };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  // 1. opUp on normal profile runs readKvConfig (not nonexistent loadConfig) -> pushes FPS, versioned Multi-AI & Live Voice!
+  const upNorm = await h.callTool('clouddive_up', { profile: 'p-norm', openViewer: false });
+  assert.equal(upNorm.resMsg.ok, true);
+  assert.equal(fpsCalls.length, 1);
+  assert.equal(fpsCalls[0].fpsMode, 30);
+  assert.equal(pushModelCalls.length, 1);
+  assert.equal(pushModelCalls[0].expectedBootId, 'boot-norm-1');
+  assert.equal(pushModelCalls[0].expectedModeEpoch, 3);
+  assert.equal(pushModelCalls[0].expectedHostMode, 'hybrid');
+  assert.equal(pushLiveCalls.length, 1);
+
+  // 2. opUp on isolated profile WITHOUT allowGlobalInherit MUST NOT push global Multi-AI or global Live Voice keys!
+  pushModelCalls.length = 0;
+  pushLiveCalls.length = 0;
+  const upIso = await h.callTool('clouddive_up', { profile: 'p-iso', openViewer: false });
+  assert.equal(upIso.resMsg.ok, true);
+  assert.equal(pushModelCalls.length, 0, 'Isolated profile must not receive global Multi-AI keys');
+  assert.equal(pushLiveCalls.length, 0, 'Isolated profile must not receive global Live Voice keys');
+
+  // 3. opBrowser & opDesktop strip session_context and cindy_ui before forwarding to gateway
+  await h.callTool('clouddive_browser', { profile: 'p-norm', action: 'url', session_context: { sid: 's1' }, cindy_ui: { tab: 1 } });
+  assert.equal(forwardedBrowserPayloads.length, 1);
+  assert.equal(forwardedBrowserPayloads[0].args.session_context, undefined);
+  assert.equal(forwardedBrowserPayloads[0].args.cindy_ui, undefined);
+
+  await h.callTool('clouddive_desktop', { profile: 'p-norm', action: 'windows', session_context: { sid: 's1' }, cindy_ui: { tab: 1 } });
+  assert.equal(forwardedDesktopPayloads.length, 1);
+  assert.equal(forwardedDesktopPayloads[0].args.session_context, undefined);
+  assert.equal(forwardedDesktopPayloads[0].args.cindy_ui, undefined);
+
+  // 4. unwrapNodeResult across ui/models_state, ui/test_chat_model, ui/test_live_voice, ui/save_chat_model
+  const rpcCall = (method, params) =>
+    new Promise((resolve) => {
+      const ch = new h.FakeBroadcastChannel('clouddive-plugin-v1');
+      const reqId = `audit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      ch.onmessage = (ev) => {
+        if (ev.data?.type === 'rpc-reply' && ev.data.reqId === reqId) {
+          ch.close();
+          resolve(ev.data);
+        }
+      };
+      ch.postMessage({ type: 'rpc-call', reqId, method, params });
+    });
+
+  const ms = await rpcCall('ui/models_state', { profile: 'p-norm' });
+  assert.equal(ms.ok, true);
+  assert.equal(ms.result.availableModels.find((m) => m.id === 'qwen-1')?.keyMask, 'sk-****1111');
+  assert.equal(ms.result.liveVoice.hasIndependentKey, true);
+  assert.equal(ms.result.liveVoice.keyMask, 'lv-****2222');
+  assert.equal(ms.result.liveVoice.reusableChatByProvider?.qwen?.id, 'qwen-1');
+
+  const tc = await rpcCall('ui/test_chat_model', { profile: 'p-norm', provider: 'qwen', apiKey: 'bad', preferCloud: false });
+  assert.equal(tc.ok, true);
+  assert.equal(tc.result.ok, false, 'Wrapped worker failure must NOT look like ok:true');
+  assert.equal(tc.result.errorCode, 'INVALID_API_KEY');
+
+  const tl = await rpcCall('ui/test_live_voice', { provider: 'qwen', apiKey: 'bad' });
+  assert.equal(tl.ok, true);
+  assert.equal(tl.result.ok, false, 'Wrapped live voice failure must NOT look like ok:true');
+  assert.equal(tl.result.errorCode, 'INVALID_API_KEY');
+
+  const sm = await rpcCall('ui/save_chat_model', {
+    profile: 'p-norm',
+    id: 'ds-audit',
+    provider: 'deepseek',
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    apiKey: 'sk-ds-audit-3333',
+    setActive: true,
+  });
+  assert.equal(sm.ok, true);
+  assert.equal(sm.result.hotPushed, true);
+  assert.equal(sm.result.ai_models.find((m) => m.id === 'ds-audit')?.keyMask, 'sk-****3333');
+  assert.equal(pushModelCalls.at(-1)?.expectedBootId, 'boot-norm-1');
+  assert.equal(pushModelCalls.at(-1)?.expectedModeEpoch, 3);
+
+  // 5. Real worker.cjs opVaultPushModelConfig & opVaultPushLiveConfig: redirect refusal, preconditions, and reuseChatKey precedence
+  const workerMod = require(path.join(PLUGIN_DIR, 'node', 'worker.cjs'));
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-audit-worker-'));
+  try {
+    await workerMod.opVaultSetModelKey(
+      { id: 'qwen-chat', provider: 'qwen', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', apiKey: 'sk-chat-reused-7777', _testPluginHome: tmpHome },
+      { isDirectCall: true },
+    );
+    await workerMod.opVaultSetLiveKey(
+      { provider: 'qwen', apiKey: 'sk-live-old-6666', _testPluginHome: tmpHome },
+      { isDirectCall: true },
+    );
+
+    // 5a. Missing version preconditions with managedByHost:true -> MODE_VERSION_REQUIRED
+    await assert.rejects(
+      () => workerMod.opVaultPushModelConfig(
+        { baseUrl: 'https://gw.cnb.run', viewerTicket: 'tk-1', provider: 'qwen', modelEntryId: 'qwen-chat', managedByHost: true },
+        { _pluginHome: tmpHome, _transportFn: async () => ({ status: 200, body: '{"ok":true}' }) },
+      ),
+      (err) => err?.code === 'MODE_VERSION_REQUIRED',
+    );
+
+    // 5b. 302 redirect on push_model_config -> PROXY_REDIRECT_FORBIDDEN
+    await assert.rejects(
+      () => workerMod.opVaultPushModelConfig(
+        { baseUrl: 'https://gw.cnb.run', viewerTicket: 'tk-1', provider: 'qwen', modelEntryId: 'qwen-chat', expectedBootId: 'b1', expectedModeEpoch: 1, expectedHostMode: 'hybrid' },
+        { _pluginHome: tmpHome, _transportFn: async () => ({ status: 302, body: '' }) },
+      ),
+      (err) => err?.code === 'PROXY_REDIRECT_FORBIDDEN',
+    );
+
+    // 5c. Valid version preconditions included in JSON body
+    let pushedModelBody = null;
+    const pmOk = await workerMod.opVaultPushModelConfig(
+      { baseUrl: 'https://gw.cnb.run', viewerTicket: 'tk-1', provider: 'qwen', modelEntryId: 'qwen-chat', expectedBootId: 'b1', expectedModeEpoch: 4, expectedHostMode: 'hybrid' },
+      {
+        _pluginHome: tmpHome,
+        _transportFn: async (opts) => {
+          pushedModelBody = JSON.parse(opts.body);
+          return { status: 200, body: JSON.stringify({ ok: true, config: { model: 'qwen-plus' } }) };
+        },
+      },
+    );
+    assert.equal(pmOk.ok, true);
+    assert.equal(pushedModelBody.managedByHost, true);
+    assert.equal(pushedModelBody.expectedBootId, 'b1');
+    assert.equal(pushedModelBody.expectedModeEpoch, 4);
+    assert.equal(pushedModelBody.expectedHostMode, 'hybrid');
+
+    // 5d. opVaultPushLiveConfig honors reuseChatKey=true precedence over old independent live key & rejects 3xx redirects
+    let pushedLiveBody = null;
+    await workerMod.opVaultPushLiveConfig(
+      { baseUrl: 'https://gw.cnb.run', viewerTicket: 'tk-1', enabled: true, provider: 'qwen', reuseChatKey: true, reuseModelEntryId: 'qwen-chat' },
+      {
+        _pluginHome: tmpHome,
+        _transportFn: async (opts) => {
+          pushedLiveBody = JSON.parse(opts.body);
+          return { status: 200, body: JSON.stringify({ ok: true }) };
+        },
+      },
+    );
+    assert.equal(pushedLiveBody.apiKey, 'sk-chat-reused-7777', 'reuseChatKey=true must prefer chat key over stale independent live key');
+
+    await assert.rejects(
+      () => workerMod.opVaultPushLiveConfig(
+        { baseUrl: 'https://gw.cnb.run', viewerTicket: 'tk-1', enabled: true, provider: 'qwen', reuseChatKey: false },
+        { _pluginHome: tmpHome, _transportFn: async () => ({ status: 301, body: '' }) },
+      ),
+      (err) => err?.code === 'PROXY_REDIRECT_FORBIDDEN',
+    );
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+
+  // 6. Structural UI, manifest & locale checks
+  const liveHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'desktop-live.html'), 'utf8');
+  assert.ok(liveHtml.includes('allow="autoplay; microphone; clipboard-read; clipboard-write; fullscreen"'));
+  assert.ok(liveHtml.includes("data?.running ? String(data?.activeProfile?.sn || '') : ''"));
+
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
+  assert.ok(panelJs.includes("saveSecretPair('github_token', 'github_sync_pat'"));
+  assert.ok(panelJs.includes('res?.needsInitConfirm'));
+  assert.ok(panelJs.includes('function localizeStaticDom()'));
+  assert.ok(panelJs.includes('preserveDraft'));
+
+  const manifest = readJson('ghost.json');
+  const zhLoc = readJson('locales/zh-CN.json');
+  const enLoc = readJson('locales/en.json');
+  assert.equal(Object.keys(zhLoc.tools).length, manifest.tools.length, 'zh-CN.json must cover all manifest tools');
+  assert.equal(Object.keys(enLoc.tools).length, manifest.tools.length, 'en.json must cover all manifest tools');
+  const brProps = manifest.tools.find((t) => t.name === 'clouddive_browser').parameters.properties;
+  for (const k of ['files', 'paths', 'op', 'cookies', 'urls', 'path', 'values', 'x', 'y', 'double', 'button', 'new_tab', 'timeout_ms']) {
+    assert.ok(brProps[k], `clouddive_browser manifest missing property ${k}`);
+  }
+  assert.ok(manifest.tools.find((t) => t.name === 'clouddive_manage').parameters.properties.fpsMode);
+  assert.ok(manifest.tools.find((t) => t.name === 'clouddive_ui_action').parameters.properties.fpsMode);
+});

@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { createLiveEngine } from "../runtime/live-engine.mjs";
+import { createLiveConfigManager } from "../runtime/live-providers.mjs";
+import { redactText } from "../runtime/live-debug.mjs";
 
 function connect(engine, id) {
   const socket = Object.assign(new EventEmitter(), {
@@ -58,5 +60,49 @@ test("explicit overrides win, blank dynamic keys preserve the base env", () => {
     connect(engine, "openai");
     engine.shutdown();
     assert.equal(auth, "Bearer " + expected);
+  }
+});
+
+test("trusted liveConfigManager applies custom provider & disabled state without redacting non-secret config words", () => {
+  const mgr = createLiveConfigManager({ env: Object.freeze({}) });
+  mgr.updateConfig({
+    enabled: true,
+    provider: "custom",
+    wsUrl: "wss://voice.example.test/v1/realtime",
+    model: "my-realtime-v1",
+    voice: "alloy",
+    apiKey: "sk-live-secret-9988",
+  });
+  let connectedUrl = "";
+  let connectedAuth = "";
+  const engine = createLiveEngine({
+    env: Object.freeze({}),
+    liveConfigManager: mgr,
+    wsConnector(url, { headers }) {
+      connectedUrl = String(url);
+      connectedAuth = headers.Authorization;
+      return Object.assign(new EventEmitter(), { close() {} });
+    },
+  });
+  try {
+    const info = engine.getProvidersInfo();
+    assert.equal(info.available, true);
+    assert.equal(info.defaultProvider, "custom");
+    connect(engine, "custom");
+    assert.match(connectedUrl, /^wss:\/\/voice\.example\.test\/v1\/realtime/);
+    assert.equal(connectedAuth, "Bearer sk-live-secret-9988");
+
+    // Non-secret config words like "custom" or "alloy" must NOT appear in getSecretValues()
+    const secrets = mgr.getSecretValues();
+    assert.ok(secrets.includes("sk-live-secret-9988"));
+    assert.equal(secrets.includes("custom"), false);
+    assert.equal(secrets.includes("alloy"), false);
+    assert.equal(redactText("custom voice alloy with sk-live-secret-9988", secrets), "custom voice alloy with [已隐藏]");
+
+    // Explicitly disabling live config must hide providers even if base env has a key
+    mgr.updateConfig({ enabled: false });
+    assert.equal(engine.getProvidersInfo().available, false);
+  } finally {
+    engine.shutdown();
   }
 });

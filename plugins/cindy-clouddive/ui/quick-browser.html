@@ -627,7 +627,7 @@
         loadingBox.hidden = true;
         errorBox.hidden = false;
         errorText.textContent = tr().connectFailed;
-        statePill.textContent = 'Offline';
+        statePill.textContent = isZh() ? '离线' : 'Offline';
       }
     }
 

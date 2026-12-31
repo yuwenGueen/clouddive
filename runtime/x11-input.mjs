@@ -310,7 +310,7 @@ export function createX11InputBridge({
     }
 
     // type
-    const text = String(payload.text ?? payload.value ?? "");
+    const text = String(payload.value ?? payload.content ?? payload.text ?? "");
     if (text.length > 0) {
       await typeUtf8Text(text);
     }

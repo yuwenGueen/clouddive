@@ -199,10 +199,15 @@ export default async function activate(orca) {
     runCommandSafely(async () => {
       const st = await bridge.callUiRpc('ui/list_statuses', {}, 15_000).catch(() => null);
       const profiles = Array.isArray(st?.profiles) ? st.profiles : [];
+      const onlineList = profiles.filter((p) => (p.runningCount || 0) > 0 || p.running === true);
       if (profiles.length === 0) {
         return tryOpenPanelWithFallback('尚未配置云主机，已在右侧边栏打开 CloudDive「连接」页。');
       }
-      await bridge.callUiRpc('ui/open_viewer', { openMode: 'window' }, 45_000);
+      if (onlineList.length === 0) {
+        return tryOpenPanelWithFallback('云主机当前处于休眠状态，已在右侧边栏打开 CloudDive 面板，点「唤醒云电脑」即可开机。');
+      }
+      const targetId = onlineList.find((p) => p.id === st.defaultProfileId)?.id || onlineList[0].id;
+      await bridge.callUiRpc('ui/open_viewer', { profile: targetId, openMode: 'window' }, 45_000);
       return '已在独立窗口打开 CloudDive 云桌面。';
     }),
   );

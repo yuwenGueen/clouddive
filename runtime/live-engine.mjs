@@ -103,6 +103,7 @@ export function validVisionFrame(data) {
 
 export function createLiveEngine({
   env = process.env,
+  liveConfigManager = null,
   getExtraEnv = null,
   overrides = {},
   executeTool,
@@ -149,10 +150,24 @@ export function createLiveEngine({
     const out = new Set(baseEnvSecrets);
     const extra = getExtraEnv?.();
     if (extra && typeof extra === "object") {
-      for (const val of Object.values(extra)) {
-        if (typeof val === "string" && val.trim()) out.add(val.trim());
+      for (const [key, val] of Object.entries(extra)) {
+        if (
+          typeof val === "string" &&
+          val.trim() &&
+          isSecretEnvKey(key) &&
+          /key|token|secret|password|credential|cookie/i.test(key)
+        ) {
+          out.add(val.trim());
+        }
       }
     }
+    try {
+      if (typeof liveConfigManager?.getSecretValues === "function") {
+        for (const val of liveConfigManager.getSecretValues() || []) {
+          if (typeof val === "string" && val.trim()) out.add(val.trim());
+        }
+      }
+    } catch {}
     if (typeof extraKey === "string" && extraKey.trim()) out.add(extraKey.trim());
     return [...out];
   };
@@ -161,13 +176,40 @@ export function createLiveEngine({
     secrets: baseEnvSecrets,
   });
 
+  const TRUSTED_LIVE_CONFIG_KEYS = [
+    "DASHSCOPE_API_KEY",
+    "ZHIPU_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "CLOUDDIVE_LIVE_API_KEY",
+    "CLOUDDIVE_LIVE_WS_URL",
+    "CLOUDDIVE_LIVE_PROVIDER",
+    "CLOUDDIVE_LIVE_MODEL",
+    "CLOUDDIVE_LIVE_VOICE",
+    "CLOUDDIVE_LIVE_LANG",
+    "DASHSCOPE_REALTIME_URL",
+    "GLM_REALTIME_URL",
+    "GEMINI_REALTIME_URL",
+    "OPENAI_REALTIME_URL",
+  ];
+  const DYNAMIC_KEY_ONLY_ALLOWLIST = [
+    "DASHSCOPE_API_KEY",
+    "ZHIPU_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "CLOUDDIVE_LIVE_API_KEY",
+  ];
+
   function getConfig() {
-    const extra = getExtraEnv?.();
-    if (!extra) return resolveLiveProviderConfig(env, overrides);
-    // Explicit live overrides > current Viewer credentials > startup env.
-    // Only accept provider keys, never endpoints or public model metadata.
+    if (typeof liveConfigManager?.isDisabled === "function" && liveConfigManager.isDisabled()) {
+      return resolveLiveProviderConfig({}, overrides);
+    }
+    const extra = typeof liveConfigManager?.getExtraEnv === "function" ? liveConfigManager.getExtraEnv() : getExtraEnv?.();
+    if (!extra || typeof extra !== "object") return resolveLiveProviderConfig(env, overrides);
+    // Explicit live overrides > validated liveConfigManager / dynamic provider keys > startup env.
     const merged = { ...env };
-    for (const key of ["DASHSCOPE_API_KEY", "ZHIPU_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]) {
+    const allowlist = liveConfigManager ? TRUSTED_LIVE_CONFIG_KEYS : DYNAMIC_KEY_ONLY_ALLOWLIST;
+    for (const key of allowlist) {
       const value = extra[key];
       if (typeof value === "string" && value.trim()) merged[key] = value.trim();
     }

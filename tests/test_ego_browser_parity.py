@@ -358,6 +358,72 @@ class BrowserParity(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(m_res["result"].get("modalKind"), "auth")
             self.assertEqual(await self.page.eval_on_selector("#blocked-input", "el => el.value"), "")
 
+        # Hover-reveal row action button: li > .row-menu { opacity: 0 } revealed on li:hover!
+        # Click auto-hovers the owning <li> in ms and clicks cleanly with clickStrategy="hover_reveal".
+        await self.page.set_content("""
+          <style>
+            ul { list-style: none; padding: 0; margin: 0; }
+            li.item-row { position: relative; width: 320px; height: 48px; }
+            li.item-row .row-bg { position: absolute; inset: 0; z-index: 2; background: #eee; }
+            li.item-row .row-menu { position: absolute; right: 8px; top: 8px; opacity: 0; z-index: 1; }
+            li.item-row:hover .row-menu { opacity: 1; z-index: 5; }
+          </style>
+          <ul>
+            <li class="item-row">
+              <div class="row-bg">List Entry</div>
+              <div class="row-menu">
+                <button id="hover-act" style="width:60px;height:32px" onclick="window.__hoverHits=(window.__hoverHits||0)+1">Play</button>
+              </div>
+            </li>
+          </ul>
+        """)
+        hr_start = time.monotonic()
+        hr_res = await self.engine.dispatch({"action": "click", "target": "#hover-act"})
+        self.assertEqual(hr_res["exitCode"], 0, hr_res)
+        self.assertLess(time.monotonic() - hr_start, 1.2)
+        self.assertEqual(hr_res["result"].get("clickStrategy"), "hover_reveal")
+        self.assertEqual(await self.page.evaluate("window.__hoverHits || 0"), 1)
+
+        # Same hover-reveal row blocked by a real <div role="dialog"> modal: MUST NEVER hover bypass!
+        await self.page.set_content("""
+          <style>
+            ul { list-style: none; padding: 0; margin: 0; }
+            li.item-row { position: relative; width: 320px; height: 48px; }
+            li.item-row .row-bg { position: absolute; inset: 0; z-index: 2; }
+            li.item-row .row-menu { position: absolute; right: 8px; top: 8px; opacity: 0; z-index: 1; }
+            li.item-row:hover .row-menu { opacity: 1; z-index: 5; }
+          </style>
+          <ul>
+            <li class="item-row">
+              <div class="row-bg">List Entry</div>
+              <div class="row-menu">
+                <button id="hover-modal-act" style="width:60px;height:32px" onclick="window.__modalHoverHits=(window.__modalHoverHits||0)+1">Play</button>
+              </div>
+            </li>
+          </ul>
+          <div role="dialog" aria-modal="true" style="position:fixed;inset:0;z-index:50;background:#fff">Sign in required</div>
+        """)
+        hm_res = await self.engine.dispatch({"action": "click", "target": "#hover-modal-act", "timeout_ms": 300})
+        self.assertEqual(hm_res["exitCode"], 1)
+        self.assertEqual(hm_res["result"].get("errorCategory"), "pointer_intercepted_modal")
+        self.assertEqual(hm_res["result"].get("clickStrategy"), "standard")
+        self.assertEqual(await self.page.evaluate("window.__modalHoverHits || 0"), 0)
+
+        # Non-hover-reveal permanent blocker inside <li>: returns pointer_intercepted_non_modal, never misclicks!
+        await self.page.set_content("""
+          <ul>
+            <li style="position:relative;width:320px;height:48px">
+              <button id="perm-blocked" style="position:absolute;right:8px;top:8px;width:60px;height:32px"
+                      onclick="window.__permHits=(window.__permHits||0)+1">Play</button>
+              <div style="position:absolute;inset:0;z-index:5;overflow:hidden">Permanent Cover</div>
+            </li>
+          </ul>
+        """)
+        pb_res = await self.engine.dispatch({"action": "click", "target": "#perm-blocked", "timeout_ms": 350})
+        self.assertEqual(pb_res["exitCode"], 1)
+        self.assertEqual(pb_res["result"].get("errorCategory"), "pointer_intercepted_non_modal")
+        self.assertEqual(await self.page.evaluate("window.__permHits || 0"), 0)
+
     async def test_upload_input_chooser_and_download(self):
         await self.page.set_content("""
           <input type=file hidden id=file>

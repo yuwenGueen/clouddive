@@ -6136,6 +6136,84 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertEqual(captured[-1]["action"], "fetch")
         self.assertEqual(captured[-1]["url"], "/api/me")
 
+    def test_cli_flag_precedence_browser_locators_and_mcp_schema_audit(self):
+        """Regression audit: subcommand --backend / root --repo precedence, browser locators & flags,
+        plain-text audio status, and MCP schema alignment."""
+        parser = self.cli.build_parser()
+
+        # 1. Subcommand --backend github works on up/down/status (no longer overwritten by root default)
+        for subcmd in ("up", "down", "status"):
+            parsed = parser.parse_args([subcmd, "--backend", "github"])
+            self.assertEqual(getattr(parsed, "backend", None), "github", f"`clouddive {subcmd} --backend github` must preserve backend=github")
+
+        # 2. Root --repo before `init` is not clobbered by p_init default
+        p_init_args = parser.parse_args(["--repo", "org/my-box", "init"])
+        self.assertEqual(getattr(p_init_args, "repo", None), "org/my-box")
+
+        # 3. Browser locator + new flags (`press --ref`, `open --screenshot --full-page`, `evaluate`, `click --button`, `fill --no-clear`, `focus_tab`)
+        captured = []
+
+        def _fake_op_browser(_cfg, payload, out_path=None):
+            captured.append(payload)
+            return {"exitCode": 0, "result": {"ok": True, "action": payload["action"]}}
+
+        cases = [
+            (["browser", "press", "Enter", "--ref", "5"], {"action": "press", "key": "Enter", "ref": 5}),
+            (["browser", "open", "https://example.com", "--screenshot", "--full-page"], {"action": "open", "url": "https://example.com", "screenshot": True, "full_page": True}),
+            (["browser", "evaluate", "1+1"], {"action": "evaluate", "script": "1+1"}),
+            (["browser", "click", "--ref", "2", "--button", "right"], {"action": "click", "ref": 2, "button": "right"}),
+            (["browser", "fill", "hi", "--ref", "3", "--no-clear"], {"action": "fill", "ref": 3, "value": "hi", "clear": False}),
+            (["browser", "focus_tab", "--index", "1"], {"action": "focus_tab", "index": 1}),
+        ]
+        for argv, expected_subset in cases:
+            ns = parser.parse_args(argv)
+            with mock.patch.object(self.cli, "op_browser", side_effect=_fake_op_browser), mock.patch("sys.stdout", io.StringIO()):
+                self.cli.cmd_browser({}, ns)
+            for k, v in expected_subset.items():
+                self.assertEqual(captured[-1].get(k), v, f"argv={argv} expected {k}={v!r}, got {captured[-1]!r}")
+
+        # 4. MCP schemas match backend capabilities cleanly
+        tools = {t["name"]: t for t in self.cli.MCP_TOOLS}
+        desk_props = tools["clouddive_desktop"]["inputSchema"]["properties"]
+        self.assertNotIn("include_context", desk_props, "clouddive_desktop must not expose unused include_context")
+        br_schema = tools["clouddive_browser"]["inputSchema"]["properties"]
+        self.assertIn("focus_tab", br_schema["action"]["enum"])
+        for prop in ("button", "observe_current", "max_chars", "max_elements", "wait_until"):
+            self.assertIn(prop, br_schema, f"clouddive_browser schema missing '{prop}'")
+        self.assertIn("quiet", tools["clouddive_web_search"]["inputSchema"]["properties"])
+        viewer_props = tools["clouddive_viewer"]["inputSchema"]["properties"]
+        self.assertIn("embed", viewer_props)
+        self.assertIn("mode", viewer_props)
+
+        # 5. Plain-text `cmd_status` renders audio=playing / audio=ready / audio=off
+        for gs_audio, expect_token in [
+            ({"audioEnabled": True, "audioAvailable": True, "audioPlaying": True}, "audio=playing"),
+            ({"audioEnabled": True, "audioAvailable": True, "audioPlaying": False}, "audio=ready"),
+            ({"audioEnabled": False, "audioAvailable": False, "audioPlaying": False}, "audio=off"),
+        ]:
+            buf = io.StringIO()
+            fake_status = {
+                "backend": "cnb",
+                "repo": "org/box",
+                "runningCount": 1,
+                "workspaces": [
+                    {
+                        "sn": "sn-1",
+                        "baseUrl": "https://gw.cnb.run",
+                        "gatewayStatus": {
+                            "ready": True,
+                            "chrome": True,
+                            "viewer": True,
+                            "resolution": "1920x1080",
+                            **gs_audio,
+                        },
+                    }
+                ],
+            }
+            with mock.patch.object(self.cli, "op_status", return_value=fake_status), mock.patch("sys.stdout", buf):
+                self.cli.cmd_status({}, parser.parse_args(["status"]))
+            self.assertIn(expect_token, buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

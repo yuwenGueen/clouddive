@@ -1361,6 +1361,11 @@ details.cd-fold .cd-fold-body {
   flex-direction: column;
   gap: 10px;
 }
+.cd-guide-img-wrap {
+  overflow: auto;
+  max-height: 60vh;
+  border-radius: 10px;
+}
 .cd-guide-img-wrap img {
   width: 100%;
   border-radius: 10px;

@@ -1761,4 +1761,97 @@ engine.shutdown();
   assert.ok(countTreeNodes(cleanNestedTwo) <= 10_000);
   assert.equal(cleanNestedTwo[1], "[truncated]");
 }
+
+// ---------------------------------------------------------------------------
+// 7. Audit regression: probeLiveProviderConnection WS close object destructuring,
+//    live-tasks observe_current exclusion for tabs/url/title, and batch modalKind scrubbing
+// ---------------------------------------------------------------------------
+{
+  const { probeLiveProviderConnection } = await import("../runtime/live-providers.mjs");
+  const probeRes = await probeLiveProviderConnection({
+    provider: "openai",
+    apiKey: "sk-probe-secret-1234",
+    wsUrl: "wss://api.openai.com/v1/realtime",
+    timeoutMs: 1000,
+    wsConnector: () => {
+      const ws = new EventEmitter();
+      ws.close = () => {};
+      setTimeout(() => ws.emit("close", { code: 4001, reason: "bad_auth_sk-probe-secret-1234" }), 10);
+      return ws;
+    },
+  });
+  assert.equal(probeRes.ok, false);
+  assert.match(String(probeRes.message || ""), /bad_auth_\[REDACTED\]/);
+  assert.equal(String(probeRes.message || "").includes("sk-probe-secret-1234"), false, "Probe message must redact API key");
+
+  const probeCodeOnly = await probeLiveProviderConnection({
+    provider: "openai",
+    apiKey: "sk-probe-secret-1234",
+    wsUrl: "wss://api.openai.com/v1/realtime",
+    timeoutMs: 1000,
+    wsConnector: () => {
+      const ws = new EventEmitter();
+      ws.close = () => {};
+      setTimeout(() => ws.emit("close", { code: 4001, reason: "" }), 10);
+      return ws;
+    },
+  });
+  assert.equal(probeCodeOnly.ok, false);
+  assert.match(String(probeCodeOnly.message || ""), /4001/);
+
+  // tabs/url/title MUST NOT get observe_current: true injected
+  const receivedArgs = [];
+  const tasksObs = createLiveTasks({
+    executeTool: async (_name, args) => {
+      receivedArgs.push({ ...args });
+      return { exitCode: 0, result: { ok: true, action: args.action } };
+    },
+    emit: () => {},
+    current: () => true,
+    respond: async () => {},
+    log: () => {},
+  });
+  tasksObs.begin("obs-check");
+  for (const act of ["tabs", "url", "title", "snapshot"]) {
+    await tasksObs.enqueue({ id: `lt_${act}`, name: "browser", args: { action: act } });
+  }
+  const byAct = Object.fromEntries(receivedArgs.map((a) => [a.action, a]));
+  assert.equal(byAct.tabs.observe_current, undefined, "tabs must not force observe_current=true");
+  assert.equal(byAct.url.observe_current, undefined, "url must not force observe_current=true");
+  assert.equal(byAct.title.observe_current, undefined, "title must not force observe_current=true");
+  assert.equal(byAct.snapshot.observe_current, true, "snapshot should still get observe_current=true");
+
+  // Sensitive batch sub-step must strip modalKind and modalCloseable
+  const scrubbedBatchResponses = [];
+  const tasksScrub = createLiveTasks({
+    executeTool: async () => ({
+      exitCode: 1,
+      result: {
+        action: "batch",
+        results: [
+          {
+            step: 1,
+            action: "click",
+            ok: false,
+            errorCategory: "pointer_intercepted_modal",
+            modalKind: "payment",
+            modalCloseable: false,
+            errorSensitive: true,
+            error: "blocked by sensitive modal",
+          },
+        ],
+      },
+    }),
+    emit: () => {},
+    current: () => true,
+    respond: async (_ev, output) => scrubbedBatchResponses.push(output),
+    log: () => {},
+  });
+  tasksScrub.begin("scrub-modal");
+  await tasksScrub.enqueue({ id: "lt_sm", name: "browser", args: { action: "batch", steps: [{ action: "click", ref: 1 }] } });
+  assert.equal(scrubbedBatchResponses.length, 1);
+  const sub = scrubbedBatchResponses[0].results[0];
+  assert.equal(sub.modalKind, undefined, "Sensitive batch sub-step must scrub modalKind");
+  assert.equal(sub.modalCloseable, undefined, "Sensitive batch sub-step must scrub modalCloseable");
+}
 console.log("PASS test_live_reliability.mjs");

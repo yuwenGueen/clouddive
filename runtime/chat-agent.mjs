@@ -489,8 +489,9 @@ export function summarizeToolArgs(name, args = {}, secrets = []) {
     }
     if (act === "upload") {
       const files = args.files ?? args.paths;
+      const count = Array.isArray(files) ? files.length : (args.path ? 1 : 0);
       const target = args.target ?? (args.ref != null ? `ref #${args.ref}` : args.selector);
-      return clean(`上传 ${Array.isArray(files) ? files.length : 0} 个文件 ${target || ""}`, 100);
+      return clean(`上传 ${count} 个文件 ${target || ""}`, 100);
     }
     if (act === "press") {
       const key = args.key || args.keys || "press";
@@ -933,8 +934,22 @@ function serializeReceiptForModel(toolReceipt) {
   const raw = JSON.stringify(sanitized);
   if (raw.length <= MAX_TOOL_CONTENT_CHARS) return raw;
   if (sanitized.imageVisibleToModel === false || sanitized.loopWarning) {
-    const { ok, handoff, warning, imageVisibleToModel, loopWarning, error, errorCategory, modalKind, failedStep } = sanitized;
-    return JSON.stringify({ ok, handoff, warning, imageVisibleToModel, loopWarning, error, errorCategory, modalKind, failedStep, truncated: true });
+    const { ok, handoff, warning, imageVisibleToModel, loopWarning, error, errorCategory, modalKind, modalCloseable, failedStep, clickStrategy, focusStrategy } = sanitized;
+    return JSON.stringify({
+      ok,
+      handoff,
+      warning,
+      imageVisibleToModel,
+      loopWarning,
+      error,
+      errorCategory,
+      modalKind,
+      ...(typeof modalCloseable === "boolean" ? { modalCloseable } : {}),
+      failedStep,
+      ...(clickStrategy ? { clickStrategy } : {}),
+      ...(focusStrategy ? { focusStrategy } : {}),
+      truncated: true,
+    });
   }
   return truncateUrlSafe(raw, MAX_TOOL_CONTENT_CHARS);
 }
@@ -1197,7 +1212,7 @@ export function createChatAgent({
         return `${idx + 1}. ${att.name} -> ${att.path} (${meta})`;
       });
       attBlock =
-        "[用户已上传以下附件到云桌面工作区，可直接用 browser(action='upload', path='...') 或 exec 读取处理]\n" +
+        "[用户已上传以下附件到云桌面工作区，可直接用 browser(action='upload', files=['...']) 或 exec 读取处理]\n" +
         lines.join("\n") +
         (textOnlyAttachmentNotice ? `\n[注意：${textOnlyAttachmentNotice} 严禁猜测图片内容。]` : "");
     }
@@ -1854,6 +1869,8 @@ export function createChatAgent({
               const copy = { ...sub, error: "[已隐藏]" };
               delete copy.timeoutMs;
               delete copy.errorSensitive;
+              delete copy.modalKind;
+              delete copy.modalCloseable;
               return copy;
             });
           }
@@ -2041,6 +2058,8 @@ export function createChatAgent({
             ...(cleanedReceipt.errorCategory ? { errorCategory: cleanedReceipt.errorCategory } : {}),
             ...(cleanedReceipt.clickStrategy ? { clickStrategy: cleanedReceipt.clickStrategy } : {}),
             ...(cleanedReceipt.focusStrategy ? { focusStrategy: cleanedReceipt.focusStrategy } : {}),
+            ...(!errorSensitive && cleanedReceipt.modalKind ? { modalKind: cleanedReceipt.modalKind } : {}),
+            ...(!errorSensitive && typeof cleanedReceipt.modalCloseable === "boolean" ? { modalCloseable: cleanedReceipt.modalCloseable } : {}),
             exitCode: Number.isInteger(cleanedReceipt.exitCode) ? cleanedReceipt.exitCode : undefined,
             error: safeError,
             url: safeUrl,

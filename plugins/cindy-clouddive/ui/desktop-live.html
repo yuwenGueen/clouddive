@@ -228,7 +228,7 @@
     id="frame"
     hidden
     title="CloudDive 云桌面"
-    allow="fullscreen"
+    allow="autoplay; microphone; clipboard-read; clipboard-write; fullscreen"
     allowfullscreen
   ></iframe>
 
@@ -505,7 +505,7 @@
         if (disposed) return;
         const data = parseToolPayload(res);
         if (!res?.isError && data?.ok !== false) {
-          const liveSn = String(data?.running?.sn || '');
+          const liveSn = data?.running ? String(data?.activeProfile?.sn || '') : '';
           if (!liveSn || liveSn !== activeSn) {
             void ensureDesktop({ forceReload: true });
           }

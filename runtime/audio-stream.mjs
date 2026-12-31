@@ -9,7 +9,7 @@
 //   [5..12]  float64be server timestamp (Date.now())
 //   [13..N]  interleaved s16le PCM bytes (aligned to channels * 2 bytes)
 
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
@@ -27,6 +27,8 @@ export const MAX_AUDIO_FRAGMENT_MS = 500;
 export const AUDIO_IDLE_STOP_MS = 2000;
 export const AUDIO_SELF_HEAL_COOLDOWN_MS = 5000;
 export const AUDIO_RETRY_DELAY_MS = 500;
+export const AUDIO_PLAYING_PROBE_INTERVAL_MS = 2500;
+export const AUDIO_PLAYING_PROBE_TIMEOUT_MS = 1500;
 export const MAX_AUDIO_SOCKET_BACKLOG = 256 * 1024;
 export const DEFAULT_PULSE_SINK = "clouddive_sink";
 
@@ -146,6 +148,130 @@ export function detectFfmpegPulseSupport() {
   return { hasFfmpeg: true, hasPulse };
 }
 
+export function parsePulseSinksShort(stdout, sinkName = DEFAULT_PULSE_SINK) {
+  const targetSink = String(sinkName || DEFAULT_PULSE_SINK).trim() || DEFAULT_PULSE_SINK;
+  const text = String(stdout || "");
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    let index = "";
+    let name = "";
+    let state = "";
+    if (line.includes("\t")) {
+      const cols = line.split("\t").map((c) => c.trim());
+      index = cols[0] || "";
+      name = cols[1] || "";
+      state = (cols[cols.length - 1] || "").toUpperCase();
+    } else {
+      const m = /^(\d+)\s+(\S+)\s+.*?\s+(RUNNING|IDLE|SUSPENDED|INIT|UNLINKED)$/i.exec(line);
+      if (m) {
+        index = m[1];
+        name = m[2];
+        state = m[3].toUpperCase();
+      }
+    }
+    if (name === targetSink) {
+      return {
+        found: true,
+        index: index || null,
+        name,
+        state,
+        running: state === "RUNNING",
+      };
+    }
+  }
+  return { found: false, index: null, name: targetSink, state: "", running: false };
+}
+
+export function parsePulseSinkInputs(stdout, { sinkIndex = null } = {}) {
+  const text = String(stdout || "");
+  if (!text.trim()) return [];
+  const wantSink =
+    sinkIndex === null || sinkIndex === undefined || String(sinkIndex).trim() === ""
+      ? null
+      : String(sinkIndex).trim();
+  const items = [];
+  let cur = null;
+  let inProperties = false;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const headerMatch = /^\s*Sink Input #(\d+)\s*$/i.exec(rawLine);
+    if (headerMatch) {
+      if (cur) items.push(cur);
+      cur = { id: headerMatch[1], sink: "", corked: false, muted: false, state: "" };
+      inProperties = false;
+      continue;
+    }
+    if (!cur) continue;
+    if (/^\s*Properties:\s*$/i.test(rawLine)) {
+      inProperties = true;
+      continue;
+    }
+    if (inProperties) continue;
+    const kv = /^\s*([A-Za-z][A-Za-z0-9 _-]*?):\s*(.*)$/.exec(rawLine);
+    if (!kv) continue;
+    const key = kv[1].trim().toLowerCase();
+    const val = kv[2].trim();
+    if (key === "sink") {
+      cur.sink = val.split(/\s+/)[0] || "";
+    } else if (key === "corked") {
+      const low = val.toLowerCase();
+      cur.corked = low === "yes" || low === "true" || low === "1";
+    } else if (key === "mute") {
+      const low = val.toLowerCase();
+      cur.muted = low === "yes" || low === "true" || low === "1";
+    } else if (key === "state") {
+      cur.state = val.toUpperCase();
+    }
+  }
+  if (cur) items.push(cur);
+
+  return items.map((item) => {
+    const sinkMatches = wantSink === null || item.sink === wantSink;
+    const stateOk = !item.state || item.state === "RUNNING";
+    return {
+      ...item,
+      active: Boolean(sinkMatches && !item.corked && !item.muted && stateOk),
+    };
+  });
+}
+
+export function isPulseAudioPlaying(sinksStdout, sinkInputsStdout, sinkName = DEFAULT_PULSE_SINK) {
+  const sink = parsePulseSinksShort(sinksStdout, sinkName);
+  if (!sink.found || !sink.running) return false;
+  const inputs = parsePulseSinkInputs(sinkInputsStdout, { sinkIndex: sink.index });
+  return inputs.some((item) => item.active);
+}
+
+function runPactlAsync(args, { env = process.env, privilegeDrop = null, timeoutMs = AUDIO_PLAYING_PROBE_TIMEOUT_MS } = {}) {
+  return new Promise((resolve) => {
+    const wrapped = buildPrivilegeDropCommand("pactl", args, privilegeDrop);
+    const mergedEnv = {
+      ...env,
+      ...wrapped.envOverrides,
+      LC_ALL: "C",
+      LANG: "C",
+    };
+    execFile(
+      wrapped.command,
+      wrapped.args,
+      {
+        env: mergedEnv,
+        timeout: Math.max(200, Math.min(5000, Math.round(Number(timeoutMs) || AUDIO_PLAYING_PROBE_TIMEOUT_MS))),
+        maxBuffer: 512 * 1024,
+        encoding: "utf8",
+      },
+      (err, stdout) => {
+        if (err) {
+          resolve({ ok: false, stdout: "" });
+          return;
+        }
+        resolve({ ok: true, stdout: String(stdout || "") });
+      },
+    );
+  });
+}
+
 function pulseSocketPathFromServer(pulseServer) {
   const s = String(pulseServer || "").trim();
   if (!s) return "";
@@ -165,12 +291,16 @@ export function createAudioStreamHub({
   idleStopMs = AUDIO_IDLE_STOP_MS,
   selfHealCooldownMs = AUDIO_SELF_HEAL_COOLDOWN_MS,
   retryDelayMs = AUDIO_RETRY_DELAY_MS,
+  playingProbeIntervalMs = AUDIO_PLAYING_PROBE_INTERVAL_MS,
+  playingProbeTimeoutMs = AUDIO_PLAYING_PROBE_TIMEOUT_MS,
   maxSocketBacklog = MAX_AUDIO_SOCKET_BACKLOG,
   childEnv = process.env,
   privilegeDrop = null,
   ensureAudioReady = async () => {},
   capabilitiesOverride = null,
   checkPulseAvailable = null,
+  probePlayingFn = null,
+  onPlayingChange = null,
   customProducerFactory = null,
 } = {}) {
   const rate = Math.max(8000, Math.min(48000, Math.round(Number(sampleRate) || AUDIO_SAMPLE_RATE)));
@@ -183,6 +313,8 @@ export function createAudioStreamHub({
   const stopDelayMs = Math.max(50, Math.floor(Number(idleStopMs) || AUDIO_IDLE_STOP_MS));
   const healCooldownMs = Math.max(0, Math.floor(Number(selfHealCooldownMs ?? AUDIO_SELF_HEAL_COOLDOWN_MS)));
   const restartDelayMs = Math.max(20, Math.floor(Number(retryDelayMs ?? AUDIO_RETRY_DELAY_MS)));
+  const probeIntervalMs = Math.max(100, Math.floor(Number(playingProbeIntervalMs ?? AUDIO_PLAYING_PROBE_INTERVAL_MS)));
+  const probeTimeoutMs = Math.max(200, Math.floor(Number(playingProbeTimeoutMs ?? AUDIO_PLAYING_PROBE_TIMEOUT_MS)));
   const backlogLimit = Math.max(4096, Math.floor(Number(maxSocketBacklog) || MAX_AUDIO_SOCKET_BACKLOG));
 
   let cachedCaps = capabilitiesOverride
@@ -223,6 +355,102 @@ export function createAudioStreamHub({
   let selfHealPromise = null;
   let selfHealCount = 0;
   let lastSelfHealError = "";
+  let cachedPlaying = false;
+  let lastPlayingProbeAt = 0;
+  let playingProbeInFlight = null;
+  let playingWatchTimer = null;
+  let playingWatchActive = false;
+
+  function updateCachedPlaying(nextVal, { emit = true } = {}) {
+    const next = Boolean(nextVal);
+    if (next === cachedPlaying) return;
+    cachedPlaying = next;
+    if (emit && !closedAll && typeof onPlayingChange === "function") {
+      try {
+        onPlayingChange(cachedPlaying, { available: isAvailable(), playing: cachedPlaying });
+      } catch {}
+    }
+  }
+
+  function isPlaying() {
+    if (closedAll || !enabled || !isAvailable()) return false;
+    return Boolean(cachedPlaying);
+  }
+
+  async function probePlaying({ force = false } = {}) {
+    if (closedAll || !enabled || !isAvailable()) {
+      updateCachedPlaying(false);
+      return false;
+    }
+    const now = Date.now();
+    if (!force && lastPlayingProbeAt > 0 && now - lastPlayingProbeAt < probeIntervalMs) {
+      return cachedPlaying;
+    }
+    if (playingProbeInFlight) {
+      return playingProbeInFlight;
+    }
+    playingProbeInFlight = (async () => {
+      let nextPlaying = false;
+      try {
+        if (typeof probePlayingFn === "function") {
+          nextPlaying = Boolean(await probePlayingFn({ sinkName, pulseServer }));
+        } else {
+          const probeEnv = {
+            ...childEnv,
+            ...(pulseServer ? { PULSE_SERVER: pulseServer } : {}),
+            PULSE_SINK: sinkName,
+          };
+          const sinksRes = await runPactlAsync(["list", "short", "sinks"], {
+            env: probeEnv,
+            privilegeDrop,
+            timeoutMs: probeTimeoutMs,
+          });
+          if (sinksRes.ok) {
+            const sink = parsePulseSinksShort(sinksRes.stdout, sinkName);
+            if (sink.found && sink.running) {
+              const inputsRes = await runPactlAsync(["list", "sink-inputs"], {
+                env: probeEnv,
+                privilegeDrop,
+                timeoutMs: probeTimeoutMs,
+              });
+              if (inputsRes.ok) {
+                nextPlaying = isPulseAudioPlaying(sinksRes.stdout, inputsRes.stdout, sinkName);
+              }
+            }
+          }
+        }
+      } catch {
+        nextPlaying = false;
+      }
+      lastPlayingProbeAt = Date.now();
+      if (closedAll || !enabled || !isAvailable()) {
+        updateCachedPlaying(false, { emit: false });
+        return false;
+      }
+      updateCachedPlaying(nextPlaying);
+      return cachedPlaying;
+    })().finally(() => {
+      playingProbeInFlight = null;
+    });
+    return playingProbeInFlight;
+  }
+
+  function setPlayingWatchActive(active) {
+    const want = Boolean(active) && !closedAll && Boolean(enabled);
+    if (want === playingWatchActive) return;
+    playingWatchActive = want;
+    if (playingWatchTimer) {
+      clearInterval(playingWatchTimer);
+      playingWatchTimer = null;
+    }
+    if (playingWatchActive) {
+      void probePlaying({ force: true });
+      playingWatchTimer = setInterval(() => {
+        void probePlaying({ force: true });
+      }, probeIntervalMs);
+      playingWatchTimer.unref?.();
+    }
+  }
 
   async function triggerSelfHeal(reason = "connect") {
     if (closedAll || !enabled || typeof ensureAudioReady !== "function") return false;
@@ -454,7 +682,17 @@ export function createAudioStreamHub({
       return;
     }
     if (!isAvailable()) {
-      await triggerSelfHeal("upgrade");
+      const preHealErr = () => {};
+      socket.on("error", preHealErr);
+      try {
+        await triggerSelfHeal("upgrade");
+      } finally {
+        socket.off?.("error", preHealErr);
+      }
+    }
+    if (closedAll || socket.destroyed || socket.writableEnded) {
+      try { socket.destroy(); } catch {}
+      return;
     }
     if (!isAvailable()) {
       socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
@@ -515,6 +753,12 @@ export function createAudioStreamHub({
 
   function shutdown() {
     closedAll = true;
+    playingWatchActive = false;
+    cachedPlaying = false;
+    if (playingWatchTimer) {
+      clearInterval(playingWatchTimer);
+      playingWatchTimer = null;
+    }
     if (stopTimer) {
       clearTimeout(stopTimer);
       stopTimer = null;
@@ -528,9 +772,11 @@ export function createAudioStreamHub({
   }
 
   function stats() {
+    const avail = isAvailable();
     return {
       enabled: Boolean(enabled),
-      available: isAvailable(),
+      available: avail,
+      playing: avail ? Boolean(cachedPlaying) : false,
       running: Boolean(audioProc),
       clients: clients.size,
       sampleRate: rate,
@@ -548,6 +794,9 @@ export function createAudioStreamHub({
   return {
     handleUpgrade,
     isAvailable,
+    isPlaying,
+    probePlaying,
+    setPlayingWatchActive,
     ensureAudio: () => triggerSelfHeal("manual"),
     shutdown,
     stats,

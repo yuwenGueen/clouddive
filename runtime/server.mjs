@@ -207,6 +207,7 @@ const BATCH_ALLOWED_ACTIONS = new Set([
   "read",
   "snapshot",
   "screenshot",
+  "tabs",
   "url",
   "title",
   "evaluate",
@@ -594,13 +595,18 @@ function escapeHtml(raw) {
 const UNLOCK_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'";
 
+function normalizeUiLang(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "zh" || s.startsWith("zh-") || s.startsWith("zh_")) return "zh";
+  if (s === "en" || s.startsWith("en-") || s.startsWith("en_")) return "en";
+  return "";
+}
+
 function detectRequestUiLang(req, url = null, fallback = "zh") {
-  const q = String(url?.searchParams?.get?.("lang") || "").trim().toLowerCase();
-  if (q === "zh" || q.startsWith("zh-") || q.startsWith("zh_")) return "zh";
-  if (q === "en" || q.startsWith("en-") || q.startsWith("en_")) return "en";
-  const hdr = String(req?.headers?.["x-clouddive-lang"] || "").trim().toLowerCase();
-  if (hdr === "zh" || hdr.startsWith("zh-") || hdr.startsWith("zh_")) return "zh";
-  if (hdr === "en" || hdr.startsWith("en-") || hdr.startsWith("en_")) return "en";
+  const q = normalizeUiLang(url?.searchParams?.get?.("lang"));
+  if (q) return q;
+  const hdr = normalizeUiLang(req?.headers?.["x-clouddive-lang"]);
+  if (hdr) return hdr;
   const acc = String(req?.headers?.["accept-language"] || "").trim().toLowerCase();
   if (acc) {
     const primary = acc.split(",")[0]?.split(";")[0]?.trim() || "";
@@ -938,6 +944,8 @@ ${noscriptFallback}
           if (resp.status === 429) {
             var sec = Number(data && data.retryAfter) || Number(resp.headers.get("retry-after")) || 60;
             setErr(COPY[lang].rateLimitPrefix + sec + COPY[lang].rateLimitSuffix);
+          } else if (resp.status === 401) {
+            setErr(COPY[lang].badToken);
           } else {
             setErr((data && data.error) || COPY[lang].badToken);
           }
@@ -1015,18 +1023,26 @@ function readJsonFile(path) {
   }
 }
 
+function removeViewerEventClient(client) {
+  if (!viewerEventClients.delete(client)) return;
+  if (viewerEventClients.size === 0) {
+    try { clipboardWatcher?.setActive?.(false); } catch {}
+    try { audioHub?.setPlayingWatchActive?.(false); } catch {}
+  }
+}
+
 function broadcastViewerEvent(eventName, payload) {
   if (viewerEventClients.size === 0) return;
   const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const client of [...viewerEventClients]) {
     if (client.writableEnded || client.destroyed) {
-      viewerEventClients.delete(client);
+      removeViewerEventClient(client);
       continue;
     }
     try {
       client.write(frame);
     } catch {
-      viewerEventClients.delete(client);
+      removeViewerEventClient(client);
     }
   }
 }
@@ -1708,13 +1724,13 @@ overlayGcTimer.unref();
 const sseKeepaliveTimer = setInterval(() => {
   for (const client of [...viewerEventClients]) {
     if (client.writableEnded || client.destroyed) {
-      viewerEventClients.delete(client);
+      removeViewerEventClient(client);
       continue;
     }
     try {
       client.write(": ping\n\n");
     } catch {
-      viewerEventClients.delete(client);
+      removeViewerEventClient(client);
     }
   }
 }, 15_000);
@@ -2152,6 +2168,13 @@ function getAllRuntimeSecrets() {
   try {
     if (typeof chatSecrets?.getSecretValues === "function") {
       for (const s of chatSecrets.getSecretValues() || []) {
+        if (typeof s === "string" && s.length >= 4) out.add(s);
+      }
+    }
+  } catch {}
+  try {
+    if (typeof liveConfigManager?.getSecretValues === "function") {
+      for (const s of liveConfigManager.getSecretValues() || []) {
         if (typeof s === "string" && s.length >= 4) out.add(s);
       }
     }
@@ -2800,6 +2823,13 @@ const audioHub = createAudioStreamHub({
   privilegeDrop,
   ensureAudioReady: async () => {
     await ensureAudioServices();
+  },
+  onPlayingChange: (playing, info) => {
+    broadcastViewerEvent("audio_state", {
+      audioAvailable: Boolean(info?.available ?? audioHub.isAvailable()),
+      audioPlaying: Boolean(playing),
+      audio: audioHub.stats(),
+    });
   },
 });
 
@@ -3846,6 +3876,7 @@ const liveConfigManager = createLiveConfigManager({
 
 const liveEngine = createLiveEngine({
   env: process.env,
+  liveConfigManager,
   getExtraEnv: () => liveConfigManager.getExtraEnv(),
   executeTool: executeLiveTool,
   controlHub,
@@ -4603,6 +4634,7 @@ async function handle(req, res) {
       portOpen(CDP_PORT),
       portOpen(NOVNC_WS_PORT),
       automationClient.ping(500),
+      audioHub.probePlaying(),
     ]);
     const viewer = displaySocketExists() || novnc;
     const stStats = streamHub.stats();
@@ -4617,6 +4649,7 @@ async function handle(req, res) {
       desktopUser: String(privilegeDrop?.desktopUser || "root"),
       audioEnabled: AUDIO_ENABLED,
       audioAvailable: audioHub.isAvailable(),
+      audioPlaying: audioHub.isPlaying(),
       restoreFailed: existsSync(RESTORE_FAILED_FILE),
       chrome,
       viewer,
@@ -4643,8 +4676,10 @@ async function handle(req, res) {
     if (ticketParam && verifyTicket(ticketParam)) {
       const session = mintViewerSession();
       const cookieHeader = buildViewerCookieHeader(req, session.ticket, session.ttlMs);
+      const langParam = normalizeUiLang(url.searchParams.get("lang"));
+      const nextLoc = langParam ? `/viewer/index.html?lang=${langParam}` : "/viewer/index.html";
       res.writeHead(302, {
-        location: "/viewer/index.html",
+        location: nextLoc,
         "set-cookie": cookieHeader,
         "cache-control": "no-store",
       });
@@ -4808,6 +4843,8 @@ async function handle(req, res) {
       }
       const nextParams = new URLSearchParams();
       if (isEmbed) nextParams.set("embed", "1");
+      const langParam = normalizeUiLang(url.searchParams.get("lang"));
+      if (langParam) nextParams.set("lang", langParam);
       if (modeParam && ["auto", "h264", "jpeg", "novnc"].includes(modeParam)) nextParams.set("mode", modeParam);
       if (qualityParam && ["sd", "hd", "ultra"].includes(qualityParam.toLowerCase())) nextParams.set("quality", qualityParam.toLowerCase());
       if (overlayParsed !== null) nextParams.set("overlay", overlayParsed ? "1" : "0");
@@ -5218,6 +5255,7 @@ async function handle(req, res) {
       portOpen(CDP_PORT),
       portOpen(NOVNC_WS_PORT),
       automationClient.ping(250),
+      audioHub.probePlaying(),
     ]);
     const viewer = displaySocketExists() || novnc;
     return json(res, 200, {
@@ -5233,6 +5271,7 @@ async function handle(req, res) {
       audio: audioHub.stats(),
       audioEnabled: AUDIO_ENABLED,
       audioAvailable: audioHub.isAvailable(),
+      audioPlaying: audioHub.isPlaying(),
       live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
       chat: (() => {
         const c = chatSecrets.getPublicConfig();
@@ -5524,6 +5563,7 @@ async function handle(req, res) {
     res.flushHeaders?.();
     viewerEventClients.add(res);
     clipboardWatcher.setActive(true);
+    audioHub.setPlayingWatchActive(true);
     const curAutoReturnMs = controlHub.getAutoReturnMs();
     const curModeSnapshot = getRuntimeModeSnapshot();
     res.write(`event: control\ndata: ${JSON.stringify(controlHub.getFullSnapshot())}\n\n`);
@@ -5538,11 +5578,15 @@ async function handle(req, res) {
       })}\n\n`,
     );
     res.write(`event: runtime_mode\ndata: ${JSON.stringify(curModeSnapshot)}\n\n`);
+    res.write(
+      `event: audio_state\ndata: ${JSON.stringify({
+        audioAvailable: audioHub.isAvailable(),
+        audioPlaying: audioHub.isPlaying(),
+        audio: audioHub.stats(),
+      })}\n\n`,
+    );
     res.on("close", () => {
-      viewerEventClients.delete(res);
-      if (viewerEventClients.size === 0) {
-        clipboardWatcher.setActive(false);
-      }
+      removeViewerEventClient(res);
     });
     return;
   }
@@ -5698,6 +5742,7 @@ async function handle(req, res) {
       portOpen(CDP_PORT),
       portOpen(NOVNC_WS_PORT),
       automationClient.ping(500),
+      audioHub.probePlaying(),
     ]);
     const viewer = displaySocketExists() || novnc;
     const backend = detectRuntimeBackend(process.env);
@@ -5723,6 +5768,7 @@ async function handle(req, res) {
       audio: audioHub.stats(),
       audioEnabled: AUDIO_ENABLED,
       audioAvailable: audioHub.isAvailable(),
+      audioPlaying: audioHub.isPlaying(),
       live: { ...liveEngine.getProvidersInfo(), activeSessions: liveEngine.activeCount() },
       chat: (() => {
         const c = chatSecrets.getPublicConfig();

@@ -11302,6 +11302,7 @@ MCP_TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Search query or keywords."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Max results (1..10, default 6)."},
+                "quiet": {"type": "boolean", "description": "Skip automatic Skydive overlay callout for this search."},
             },
             "required": ["query"],
             "additionalProperties": False,
@@ -11312,12 +11313,14 @@ MCP_TOOLS = [
         "description": (
             "Control the persistent headed Chrome browser inside CloudDive via Playwright/CDP. "
             "Supports open, snapshot (scope='full_page'|'full'|'viewport'|'subtree'), read, click, fill, type, press, scroll, "
-            "eval, screenshot, tabs, switch_tab, close_tab, back, forward, reload, wait (state='visible'|'hidden', "
+            "eval, evaluate, screenshot, tabs, switch_tab, focus_tab, close_tab, back, forward, reload, wait (state='visible'|'hidden', "
             "url, condition, target, selector, text, ref, role), dialog (accept/dismiss alert/confirm/prompt without deadlocks), "
             "fetch (in-page window.fetch reusing active login cookies), hover, select, upload, pdf, and batch "
             "(run up to 40 consecutive browser steps locally in one call with live cursor overlays and "
             "per-step 409/125 human-takeover preemption). "
-            "Supports ARIA role+name locators with cross-iframe fallback. "
+            "Supports ARIA role+name locators with cross-iframe fallback, automatic non-modal hover-reveal adaptation "
+            "(clickStrategy='hover_reveal', never force-clicks past modals), benign input placeholder focus fallback "
+            "(focusStrategy), and structured pointer interception diagnostics (errorCategory, modalKind, modalCloseable). "
             "Page actions (open/new_tab/click/fill/type/press/switch_tab/back/forward/reload/dialog) "
             "automatically return a compact page text excerpt and viewport-prioritized interactive "
             "element refs (pass include_context=false to omit)."
@@ -11329,7 +11332,7 @@ MCP_TOOLS = [
                     "type": "string",
                     "enum": [
                         "open", "goto", "snapshot", "read", "click", "fill", "type", "press", "scroll",
-                        "eval", "evaluate", "screenshot", "tabs", "switch_tab", "new_tab", "close_tab",
+                        "eval", "evaluate", "screenshot", "tabs", "switch_tab", "focus_tab", "new_tab", "close_tab",
                         "cookies", "back", "forward", "reload", "wait", "dialog", "fetch", "hover",
                         "select", "upload", "pdf", "url", "title", "batch",
                     ],
@@ -11345,6 +11348,7 @@ MCP_TOOLS = [
                     "description": "For action='batch', continue executing remaining steps if a step fails (default false).",
                 },
                 "url": {"type": "string", "description": "Target URL for action=open/fetch (relative /path or http(s)://), or URL substring/prefix for action=wait."},
+                "wait_until": {"type": "string", "enum": ["domcontentloaded", "load", "networkidle", "commit"], "description": "Navigation wait condition for action=open/new_tab (default domcontentloaded)."},
                 "ref": {"type": "integer", "description": "Element reference number from the latest snapshot."},
                 "target": {"type": "string", "description": "Element locator: @21, ref=21, text=partial, text=\"exact\", loc=role:button[name='Save'], loc=href:..., css=..., :has-text(...) or >> nth=N."},
                 "selector": {"type": "string", "description": "CSS selector for click/type/hover/select/upload/wait."},
@@ -11353,6 +11357,9 @@ MCP_TOOLS = [
                 "exact": {"type": "boolean", "description": "Require exact accessible name match when using role+name (default false)."},
                 "scope": {"type": "string", "enum": ["full_page", "full", "viewport", "subtree"], "description": "Snapshot full page, visible viewport or subtree under root."},
                 "root": {"type": "string", "description": "Subtree or iframe root ref (e.g. @12) or selector."},
+                "max_elements": {"type": "integer", "minimum": 1, "maximum": 400, "description": "Maximum interactive elements returned by action=snapshot."},
+                "max_chars": {"type": "integer", "minimum": 100, "maximum": 200000, "description": "Maximum text characters returned by action=read."},
+                "observe_current": {"type": "boolean", "description": "Strictly read-only probe of current foreground page (url/title/tabs) without waking or switching tabs."},
                 "condition": {"type": "string", "description": "JavaScript expression that must become truthy for wait."},
                 "follow_popup": {"type": "boolean", "description": "Switch to a tab opened by click, press or batch."},
                 "label": {"type": "string", "description": "Short 3–6 word cursor action label, compatible with intent."},
@@ -11365,14 +11372,15 @@ MCP_TOOLS = [
                 "script": {"type": "string", "description": "JavaScript expression/function for action=eval/evaluate."},
                 "x": {"type": "number", "description": "Viewport X coordinate for click/hover."},
                 "y": {"type": "number", "description": "Viewport Y coordinate for click/hover."},
+                "button": {"type": "string", "enum": ["left", "middle", "right"], "description": "Mouse button when action=click (default left)."},
                 "double": {"type": "boolean", "description": "Double-click when action=click."},
                 "submit": {"type": "boolean", "description": "Press Enter after typing."},
-                "clear": {"type": "boolean", "description": "Clear input field before typing (default true)."},
+                "clear": {"type": "boolean", "description": "Clear input field before typing (defaults to true when targeting an element, false when typing into active focus)."},
                 "new_tab": {"type": "boolean", "description": "Open URL in a new tab."},
                 "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "Scroll direction."},
                 "amount": {"type": "integer", "description": "Scroll pixels (default 600)."},
                 "seconds": {"type": "number", "description": "Seconds to wait for action=wait."},
-                "timeout_seconds": {"type": "number", "description": "Timeout in seconds for conditional action=wait or action=dialog (max 30s)."},
+                "timeout_seconds": {"type": "number", "description": "Timeout in seconds for conditional action=wait (max 30s) or action=dialog (max 10s)."},
                 "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds for action=fetch (default 10000) or element lookup."},
                 "accept": {"type": "boolean", "description": "For action=dialog: true to accept alert/confirm/prompt (default), false to dismiss."},
                 "prompt_text": {"type": "string", "description": "For action=dialog: optional input text for window.prompt()."},
@@ -11387,9 +11395,12 @@ MCP_TOOLS = [
                 "urls": {"type": "array", "items": {"type": "string"}, "description": "Optional URL filter for action=cookies op=get."},
                 "screenshot": {"type": "boolean", "description": "Also capture a JPEG screenshot after the action."},
                 "full_page": {"type": "boolean", "description": "Capture full scrollable page when screenshotting."},
+                "include_context": {
+                    "type": "boolean",
+                    "description": "Automatically include compact page excerpt and viewport-prioritized interactive element refs on page actions (default true).",
+                },
                 "intent": {"type": "string", "description": "Short step description displayed on the Skydive overlay."},
                 "quiet": {"type": "boolean", "description": "Skip automatic Skydive overlay callout and cursor for this action."},
-                "include_context": {"type": "boolean", "description": "Auto-return compact visible excerpt and interactive element refs after page actions (default true; pass false to omit)."},
                 "out_path": {"type": "string", "description": "Optional local path to download the screenshot (defaults to a unique per-identity temp file when omitted)."},
             },
             "required": ["action"],
@@ -11432,7 +11443,6 @@ MCP_TOOLS = [
                 "grid": {"type": "boolean", "description": "Draw a 100px coordinate grid onto the screenshot."},
                 "intent": {"type": "string", "description": "Short step description displayed on the Skydive overlay."},
                 "quiet": {"type": "boolean", "description": "Skip automatic Skydive overlay callout and cursor for this action."},
-                "include_context": {"type": "boolean", "description": "Auto-return compact visible excerpt and interactive element refs after page actions (default true; pass false to omit)."},
                 "out_path": {"type": "string", "description": "Optional local path to download the screenshot (defaults to a unique per-identity temp file when omitted)."},
             },
             "required": ["action"],
@@ -11509,7 +11519,10 @@ MCP_TOOLS = [
         "description": "Mint a fresh 30-minute authenticated Live Viewer URL for real-time browser viewing and human takeover.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "embed": {"type": "boolean", "description": "Append embed=1 (chromeless canvas + postMessage bridge)."},
+                "mode": {"type": "string", "enum": ["auto", "h264", "jpeg", "novnc"], "description": "Preferred video stream mode."},
+            },
             "additionalProperties": False,
         },
     },
@@ -11704,6 +11717,7 @@ def dispatch_mcp_tool(cfg, name, arguments):
             cfg,
             query=args.get("query", ""),
             limit=int(args.get("limit", 6)),
+            quiet=bool(args.get("quiet", False)),
         )
     if name == "clouddive_browser":
         action = args.get("action")
@@ -11732,7 +11746,11 @@ def dispatch_mcp_tool(cfg, name, arguments):
     if name == "clouddive_download":
         return op_download(cfg, remote_path=args.get("remote_path", ""), local_path=args.get("local_path", ""))
     if name == "clouddive_viewer":
-        return op_viewer(cfg)
+        return op_viewer(
+            cfg,
+            embed=bool(args.get("embed", False)),
+            mode=args.get("mode"),
+        )
     if name == "clouddive_control":
         return op_control(cfg, args.get("owner", ""))
     if name == "clouddive_handoff":
@@ -12330,9 +12348,16 @@ def cmd_status(cfg, args):
                 ver_txt = f" version={ver_val}{'@' + sha_val if sha_val else ''}"
             elif e.get("versionDrift"):
                 ver_txt = " version=legacy"
+            audio_txt = ""
+            if gs.get("audioEnabled") is False:
+                audio_txt = " audio=off"
+            elif gs.get("audioPlaying") or (isinstance(gs.get("audio"), dict) and gs["audio"].get("playing")):
+                audio_txt = " audio=playing"
+            elif gs.get("audioAvailable"):
+                audio_txt = " audio=ready"
             print(
                 f"  - sn={e['sn']} host={e['baseUrl']} ready={gs.get('ready')} "
-                f"chrome={gs.get('chrome')} viewer={gs.get('viewer')}{res_txt}{cpu_txt}{ver_txt} "
+                f"chrome={gs.get('chrome')} viewer={gs.get('viewer')}{audio_txt}{res_txt}{cpu_txt}{ver_txt} "
                 f"idleMs={gs.get('idleMs')} idleTimeoutMs={gs.get('idleTimeoutMs')} "
                 f"restoreFailed={gs.get('restoreFailed')}"
             )
@@ -12403,6 +12428,20 @@ def cmd_browser(cfg, args):
         if getattr(args, "no_context", False) and isinstance(payload, dict):
             payload["include_context"] = False
     else:
+        def _attach_locators(dst, *, include_text=True):
+            if args.ref is not None:
+                dst["ref"] = args.ref
+            if args.selector:
+                dst["selector"] = args.selector
+            if getattr(args, "role", None):
+                dst["role"] = args.role
+            if getattr(args, "name", None) is not None:
+                dst["name"] = args.name
+            if getattr(args, "exact", False):
+                dst["exact"] = True
+            if include_text and args.text:
+                dst["text"] = args.text
+
         payload = {"action": action}
         if action in ("open", "goto"):
             if not args.target:
@@ -12410,48 +12449,39 @@ def cmd_browser(cfg, args):
             payload["url"] = args.target
             if args.new_tab:
                 payload["new_tab"] = True
+            if getattr(args, "wait_until", None):
+                payload["wait_until"] = args.wait_until
         elif action == "new_tab":
             if args.target:
                 payload["url"] = args.target
+            if getattr(args, "wait_until", None):
+                payload["wait_until"] = args.wait_until
         elif action == "snapshot":
             if getattr(args, "scope", None):
                 payload["scope"] = args.scope
             if getattr(args, "root", None):
                 payload["root"] = args.root
+            if getattr(args, "max_elements", None) is not None:
+                payload["max_elements"] = args.max_elements
+        elif action == "read":
+            if getattr(args, "max_chars", None) is not None:
+                payload["max_chars"] = args.max_chars
         elif action == "click":
-            if args.ref is not None:
-                payload["ref"] = args.ref
-            if args.selector:
-                payload["selector"] = args.selector
-            if getattr(args, "role", None):
-                payload["role"] = args.role
-            if getattr(args, "name", None) is not None:
-                payload["name"] = args.name
-            if getattr(args, "exact", False):
-                payload["exact"] = True
-            if args.text:
-                payload["text"] = args.text
+            _attach_locators(payload, include_text=True)
             if args.x is not None and args.y is not None:
                 payload["x"] = args.x
                 payload["y"] = args.y
+            if getattr(args, "button", None):
+                payload["button"] = args.button
             if args.double:
                 payload["double"] = True
         elif action in ("fill", "type"):
             if args.target is None:
                 raise CloudDiveError(f"browser {action} requires text")
             payload["value"] = args.target
-            if getattr(args, "clear", False):
-                payload["clear"] = True
-            if args.ref is not None:
-                payload["ref"] = args.ref
-            if args.selector:
-                payload["selector"] = args.selector
-            if getattr(args, "role", None):
-                payload["role"] = args.role
-            if getattr(args, "name", None) is not None:
-                payload["name"] = args.name
-            if getattr(args, "exact", False):
-                payload["exact"] = True
+            if getattr(args, "clear", None) is not None:
+                payload["clear"] = bool(args.clear)
+            _attach_locators(payload, include_text=True)
             if args.submit:
                 payload["submit"] = True
         elif action == "cookies":
@@ -12461,20 +12491,12 @@ def cmd_browser(cfg, args):
             if not args.target:
                 raise CloudDiveError("browser press requires a key name (e.g. Enter)")
             payload["key"] = args.target
+            _attach_locators(payload, include_text=True)
         elif action == "scroll":
             payload["direction"] = args.direction
             payload["amount"] = args.amount
-            if args.ref is not None:
-                payload["ref"] = args.ref
-            if args.selector:
-                payload["selector"] = args.selector
-            if getattr(args, "role", None):
-                payload["role"] = args.role
-            if getattr(args, "name", None) is not None:
-                payload["name"] = args.name
-            if getattr(args, "exact", False):
-                payload["exact"] = True
-        elif action == "eval":
+            _attach_locators(payload, include_text=True)
+        elif action in ("eval", "evaluate"):
             if not args.target:
                 raise CloudDiveError("browser eval requires a JS expression/function")
             payload["action"] = "evaluate"
@@ -12482,18 +12504,7 @@ def cmd_browser(cfg, args):
         elif action == "wait":
             if getattr(args, "condition", None):
                 payload["condition"] = args.condition
-            if args.ref is not None:
-                payload["ref"] = args.ref
-            if args.selector:
-                payload["selector"] = args.selector
-            if getattr(args, "role", None):
-                payload["role"] = args.role
-            if getattr(args, "name", None) is not None:
-                payload["name"] = args.name
-            if getattr(args, "exact", False):
-                payload["exact"] = True
-            if args.text:
-                payload["text"] = args.text
+            _attach_locators(payload, include_text=True)
             if getattr(args, "state", None):
                 payload["state"] = args.state
             if getattr(args, "url_wait", None):
@@ -12538,50 +12549,21 @@ def cmd_browser(cfg, args):
             if getattr(args, "timeout_ms", None) is not None:
                 payload["timeout_ms"] = args.timeout_ms
         elif action == "hover":
-            if args.ref is not None:
-                payload["ref"] = args.ref
-            if args.selector:
-                payload["selector"] = args.selector
-            if getattr(args, "role", None):
-                payload["role"] = args.role
-            if getattr(args, "name", None) is not None:
-                payload["name"] = args.name
-            if getattr(args, "exact", False):
-                payload["exact"] = True
-            if args.text:
-                payload["text"] = args.text
+            _attach_locators(payload, include_text=True)
             if args.x is not None and args.y is not None:
                 payload["x"] = args.x
                 payload["y"] = args.y
         elif action == "select":
-            if args.ref is not None:
-                payload["ref"] = args.ref
-            if args.selector:
-                payload["selector"] = args.selector
-            if getattr(args, "role", None):
-                payload["role"] = args.role
-            if getattr(args, "name", None) is not None:
-                payload["name"] = args.name
-            if getattr(args, "exact", False):
-                payload["exact"] = True
+            _attach_locators(payload, include_text=True)
             if args.target is not None:
                 payload["value"] = args.target
         elif action == "upload":
-            if args.ref is not None:
-                payload["ref"] = args.ref
-            if args.selector:
-                payload["selector"] = args.selector
-            if getattr(args, "role", None):
-                payload["role"] = args.role
-            if getattr(args, "name", None) is not None:
-                payload["name"] = args.name
-            if getattr(args, "exact", False):
-                payload["exact"] = True
+            _attach_locators(payload, include_text=True)
             if getattr(args, "files", None):
                 payload["files"] = args.files
             elif args.target:
                 payload["paths"] = [p.strip() for p in args.target.split(",") if p.strip()]
-        elif action == "switch_tab":
+        elif action in ("switch_tab", "focus_tab"):
             if args.index is not None:
                 payload["index"] = int(args.index)
             elif args.target is not None:
@@ -12629,6 +12611,8 @@ def cmd_browser(cfg, args):
             payload["observe_current"] = True
         if args.screenshot:
             payload["screenshot"] = True
+        if args.full_page and (action in ("screenshot", "batch") or args.screenshot):
+            payload["full_page"] = True
         if args.intent:
             payload["intent"] = args.intent
         if getattr(args, "quiet", False):
@@ -13950,8 +13934,15 @@ def build_parser():
             help="Service/app project namespace (e.g. orca, cindy, codex; overrides CLOUDDIVE_PROJECT)",
         )
 
-    def add_profile_args(subparser, *, include_mode=True):
+    def add_profile_args(subparser, *, include_mode=True, include_backend=True):
         add_project_arg(subparser)
+        if include_backend:
+            subparser.add_argument(
+                "--backend",
+                choices=["cnb", "github"],
+                default=argparse.SUPPRESS,
+                help="Cloud backend to use (cnb or github; defaults to config or cnb)",
+            )
         subparser.add_argument(
             "--profile",
             default=argparse.SUPPRESS,
@@ -13967,9 +13958,9 @@ def build_parser():
             )
 
     p_init = sub.add_parser("init", help="Initialize ~/.config/clouddive/config.env and secrets.env (0600) via 3-step wizard or flags")
-    add_profile_args(p_init)
+    add_profile_args(p_init, include_backend=False)
     p_init.add_argument("--backend", dest="init_backend", choices=["cnb", "github"], default=None, help="Target backend (cnb or github)")
-    p_init.add_argument("--repo", dest="repo", default=None, help="Private repository slug (e.g. your-org/my-clouddive or your-user/my-clouddive)")
+    p_init.add_argument("--repo", dest="repo", default=argparse.SUPPRESS, help="Private repository slug (e.g. your-org/my-clouddive or your-user/my-clouddive)")
     p_init.add_argument("--create-repo", dest="create_repo", action="store_true", help="Automatically verify/create a remote PRIVATE repo, push bootstrap config (.cnb.yml / .devcontainer/devcontainer.json), and sync CNB or GitHub Codespaces secrets when available")
     p_init.add_argument("--bot", "--name", dest="bot_name", default=None, help="Bot name used to derive the private repository slug (<owner>/clouddive-[<project>-]<bot>) with --create-repo")
     p_init.add_argument("--owner", dest="owner", default=None, help="Owner / CNB organization slug used to derive the private repo name with --create-repo (defaults to existing config or authenticated user)")
@@ -14168,7 +14159,7 @@ def build_parser():
         "action",
         choices=[
             "open", "goto", "snapshot", "read", "click", "fill", "type", "press", "scroll",
-            "eval", "screenshot", "tabs", "switch_tab", "new_tab", "close_tab",
+            "eval", "evaluate", "screenshot", "tabs", "switch_tab", "focus_tab", "new_tab", "close_tab",
             "cookies", "back", "forward", "reload", "wait", "dialog", "fetch", "hover",
             "select", "upload", "pdf", "url", "title", "batch", "json",
         ],
@@ -14178,7 +14169,9 @@ def build_parser():
     p_br.add_argument("--label", help="Short 3–6 word cursor action label")
     p_br.add_argument("--follow-popup", action="store_true", help="Switch to the tab opened by click, press or batch")
     p_br.add_argument("--files", nargs="+", action="extend", help="Upload container files under /workspace or /tmp")
-    p_br.add_argument("--clear", action="store_true", help="Clear the field before typing")
+    clear_group = p_br.add_mutually_exclusive_group()
+    clear_group.add_argument("--clear", dest="clear", action="store_true", default=None, help="Clear the field before typing")
+    clear_group.add_argument("--no-clear", dest="clear", action="store_false", help="Do not clear the field before typing")
     p_br.add_argument("--payload", default="{}")
     p_br.add_argument("--steps", default=None, help="JSON array of step objects (max 40) for action=batch")
     p_br.add_argument("--continue-on-error", dest="continue_on_error", action="store_true", help="Continue executing remaining steps in action=batch if one fails")
@@ -14190,6 +14183,9 @@ def build_parser():
     p_br.add_argument("--exact", action="store_true", help="Exact accessible name match with --role --name")
     p_br.add_argument("--scope", choices=["full_page", "full", "viewport", "subtree"], default=None, help="Snapshot full page, viewport or subtree")
     p_br.add_argument("--root", help="Subtree or iframe root ref or selector for snapshot")
+    p_br.add_argument("--max-elements", dest="max_elements", type=int, default=None, help="Maximum interactive elements returned by action=snapshot")
+    p_br.add_argument("--max-chars", dest="max_chars", type=int, default=None, help="Maximum characters returned by action=read")
+    p_br.add_argument("--wait-until", dest="wait_until", choices=["domcontentloaded", "load", "networkidle", "commit"], default=None, help="Navigation wait condition for action=open/new_tab")
     p_br.add_argument("--condition", help="JavaScript expression to wait for a truthy result")
     p_br.add_argument("--state", choices=["visible", "hidden"], default=None, help="Wait state for action=wait (visible or hidden)")
     p_br.add_argument("--url-wait", dest="url_wait", default=None, help="URL substring/prefix to wait for when action=wait")
@@ -14197,13 +14193,14 @@ def build_parser():
     p_br.add_argument("--observe-current", dest="observe_current", action="store_true")
     p_br.add_argument("--x", type=float, default=None)
     p_br.add_argument("--y", type=float, default=None)
+    p_br.add_argument("--button", choices=["left", "middle", "right"], default=None, help="Mouse button for action=click (default left)")
     p_br.add_argument("--double", action="store_true")
     p_br.add_argument("--submit", action="store_true")
     p_br.add_argument("--new-tab", action="store_true")
     p_br.add_argument("--direction", default="down")
     p_br.add_argument("--amount", type=int, default=600)
     p_br.add_argument("--seconds", type=float, default=None)
-    p_br.add_argument("--timeout-seconds", dest="timeout_seconds", type=float, default=None, help="Timeout in seconds for action=wait or action=dialog (max 30s)")
+    p_br.add_argument("--timeout-seconds", dest="timeout_seconds", type=float, default=None, help="Timeout in seconds for action=wait (max 30s) or action=dialog (max 10s)")
     p_br.add_argument("--timeout-ms", dest="timeout_ms", type=int, default=None, help="Timeout in ms for action=fetch (default 10000) or element lookup")
     dlg_group = p_br.add_mutually_exclusive_group()
     dlg_group.add_argument("--accept", dest="accept", action="store_true", default=None, help="Accept JS alert/confirm/prompt when action=dialog")
@@ -14264,6 +14261,7 @@ def build_parser():
     p_ov_box.add_argument("--color", default=None)
     p_ov_box.add_argument("--no-pulse", dest="no_pulse", action="store_true")
     p_ov_box.add_argument("--ttl", dest="ttlMs", type=int, default=None)
+    p_ov_box.add_argument("--json", action="store_true")
     p_ov_box.set_defaults(func=cmd_overlay)
 
     p_ov_cur = ov_sub.add_parser("cursor", help="Move AI virtual cursor (with optional click ripple)")
@@ -14274,6 +14272,7 @@ def build_parser():
     p_ov_cur.add_argument("--click", action="store_true")
     p_ov_cur.add_argument("--label", default=None)
     p_ov_cur.add_argument("--ttl", dest="ttlMs", type=int, default=None)
+    p_ov_cur.add_argument("--json", action="store_true")
     p_ov_cur.set_defaults(func=cmd_overlay)
 
     p_ov_arr = ov_sub.add_parser("arrow", help="Draw a directional arrow")
@@ -14286,6 +14285,7 @@ def build_parser():
     p_ov_arr.add_argument("--label", default=None)
     p_ov_arr.add_argument("--color", default=None)
     p_ov_arr.add_argument("--ttl", dest="ttlMs", type=int, default=None)
+    p_ov_arr.add_argument("--json", action="store_true")
     p_ov_arr.set_defaults(func=cmd_overlay)
 
     p_ov_cal = ov_sub.add_parser("callout", help="Show a step or status callout banner")
@@ -14300,15 +14300,18 @@ def build_parser():
     p_ov_cal.add_argument("--step", type=int, default=None)
     p_ov_cal.add_argument("--total-steps", dest="total_steps", type=int, default=None)
     p_ov_cal.add_argument("--ttl", dest="ttlMs", type=int, default=None)
+    p_ov_cal.add_argument("--json", action="store_true")
     p_ov_cal.set_defaults(func=cmd_overlay)
 
     p_ov_ls = ov_sub.add_parser("list", help="List active overlays")
     add_profile_args(p_ov_ls)
+    p_ov_ls.add_argument("--json", action="store_true")
     p_ov_ls.set_defaults(func=cmd_overlay)
 
     p_ov_cl = ov_sub.add_parser("clear", help="Clear all overlays or one overlay by --id")
     add_profile_args(p_ov_cl)
     p_ov_cl.add_argument("--id", default=None)
+    p_ov_cl.add_argument("--json", action="store_true")
     p_ov_cl.set_defaults(func=cmd_overlay)
 
     p_ho = sub.add_parser("handoff", help="One-call fast human handoff: up -> open URL -> warning callout -> control user -> open/reuse viewer -> wait -> clear overlay")
@@ -14330,10 +14333,12 @@ def build_parser():
 
     p_ct_u = ct_sub.add_parser("user", help="Hand interactive control to the human viewer")
     add_profile_args(p_ct_u)
+    p_ct_u.add_argument("--json", action="store_true")
     p_ct_u.set_defaults(func=cmd_control, owner="user")
 
     p_ct_a = ct_sub.add_parser("agent", help="Return control to the AI agent")
     add_profile_args(p_ct_a)
+    p_ct_a.add_argument("--json", action="store_true")
     p_ct_a.set_defaults(func=cmd_control, owner="agent")
 
     p_ct_w = ct_sub.add_parser("wait", help="Block until control switches to agent or user (long-poll)")
@@ -14374,7 +14379,6 @@ def build_parser():
     lv_sub = p_lv.add_subparsers(dest="live_cmd", required=False)
     p_lv_setup = lv_sub.add_parser("setup", help="Interactive 3-step or scripted setup wizard for optional Real-Time Voice Copilot (local & cloud built-in)")
     add_profile_args(p_lv_setup)
-    p_lv_setup.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend for cloud voice guidance (cnb or github)")
     p_lv_setup.add_argument("--provider", choices=list(LIVE_PROVIDER_ORDER), default=None, help="Realtime voice provider (qwen, glm, gemini, openai, custom)")
     p_lv_setup.add_argument("--voice", default=None, help="Preset voice name (defaults to provider recommended voice)")
     p_lv_setup.add_argument("--model", default=None, help="Override realtime model name (defaults to provider recommended model)")
@@ -14411,7 +14415,6 @@ def build_parser():
 
     p_ch_setup = ch_sub.add_parser("setup", help="Configure AI Chat provider/model/key with independent/shared/local secret persistence and optional live hot-push")
     add_profile_args(p_ch_setup)
-    p_ch_setup.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend (cnb or github)")
     p_ch_setup.add_argument("--provider", choices=list(CHAT_PROVIDER_ORDER), default=None, help="AI Chat provider (qwen, deepseek, ark, zhipu, openai, gemini, openrouter, cnb, custom)")
     p_ch_setup.add_argument("--base-url", dest="base_url", default=None, help="OpenAI-compatible Base URL (optional for built-in providers; required for custom)")
     p_ch_setup.add_argument("--model", default=None, help="Chat model name or Ark endpoint ID (e.g. qwen-plus, deepseek-chat, ep-...)")
@@ -14429,7 +14432,6 @@ def build_parser():
 
     p_ch_status = ch_sub.add_parser("status", help="Inspect local and running cloud AI Chat configuration (strictly masked)")
     add_profile_args(p_ch_status)
-    p_ch_status.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend (cnb or github)")
     p_ch_status.add_argument("--json", action="store_true", help="Output structured JSON (strictly masked)")
     p_ch_status.set_defaults(func=cmd_chat_status)
 
@@ -14439,7 +14441,6 @@ def build_parser():
         help="Inspect bounded in-memory redacted AI Chat timeline, tool steps, and flags from the running cloud desktop",
     )
     add_profile_args(p_ch_logs)
-    p_ch_logs.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override backend (cnb or github)")
     p_ch_logs.add_argument("--limit", type=int, default=20, help="Maximum number of recent chat messages to show (1..200; default: 20)")
     p_ch_logs.add_argument("--json", action="store_true", help="Output structured JSON from GET /chat/history")
     p_ch_logs.set_defaults(func=cmd_chat_logs)
@@ -14456,19 +14457,23 @@ def build_parser():
     pk_sub = p_pk.add_subparsers(dest="packages_cmd", required=True)
     p_pk_ls = pk_sub.add_parser("list", help="List persisted packages and sync status")
     add_profile_args(p_pk_ls)
+    p_pk_ls.add_argument("--json", action="store_true")
     p_pk_ls.set_defaults(func=cmd_packages)
     p_pk_in = pk_sub.add_parser("install", help="Install and persist packages")
     add_profile_args(p_pk_in)
     p_pk_in.add_argument("specs", nargs="+")
     p_pk_in.add_argument("--no-persist", dest="no_persist", action="store_true")
+    p_pk_in.add_argument("--json", action="store_true")
     p_pk_in.set_defaults(func=cmd_packages)
     p_pk_rm = pk_sub.add_parser("remove", help="Remove package specs from packages.txt")
     add_profile_args(p_pk_rm)
     p_pk_rm.add_argument("specs", nargs="+")
     p_pk_rm.add_argument("--uninstall", action="store_true", help="Also uninstall from the running container")
+    p_pk_rm.add_argument("--json", action="store_true")
     p_pk_rm.set_defaults(func=cmd_packages)
     p_pk_sy = pk_sub.add_parser("sync", help="Trigger idempotent restore of packages.txt")
     add_profile_args(p_pk_sy)
+    p_pk_sy.add_argument("--json", action="store_true")
     p_pk_sy.set_defaults(func=cmd_packages)
 
     p_sv = sub.add_parser("save", help="Save encrypted Chrome profile, user toolchain, desktop config & /workspace snapshot")
@@ -14499,6 +14504,7 @@ def build_parser():
                       help="Cloud voice diagnostics. Capture the current or next session for up to 30 minutes.")
     p_lg.add_argument("--session", default="", help="Filter --voice show by session ID")
     p_lg.add_argument("--limit", type=int, default=100, help="Number of voice events to show (max 600)")
+    p_lg.add_argument("--json", action="store_true")
     p_lg.set_defaults(func=cmd_logs)
 
     setup = sub.add_parser("setup", help="Detect clients and register CloudDive MCP or guide Cindy CLI setup")
@@ -14513,7 +14519,6 @@ def build_parser():
         help="Create a CloudDive feedback Issue on CNB (when backend=cnb) or GitHub (when backend=github)",
     )
     add_profile_args(p_fb)
-    p_fb.add_argument("--backend", choices=["cnb", "github"], default=argparse.SUPPRESS, help="Override target platform (cnb or github)")
     p_fb.add_argument("requirement", nargs="*", help="Requirement or feedback text")
     p_fb.add_argument("--type", choices=["feature", "bug", "ux", "question"], default="feature")
     p_fb.add_argument("--title", default="", help="Optional issue title (auto-derived if omitted)")

@@ -2482,6 +2482,10 @@ export function createChatController({
           provider,
           live: Boolean(data.liveModels),
           models: data.models,
+          capabilities:
+            data.capabilities && typeof data.capabilities === "object"
+              ? data.capabilities
+              : (modelsState.provider === provider ? modelsState.capabilities : {}),
           fallbackReason: "",
           loaded: true,
         };
@@ -3092,6 +3096,12 @@ export function createChatController({
   });
   modelSearchInput?.addEventListener("keydown", (e) => {
     e.stopPropagation();
+    if (e.key === "Escape" && !e.isComposing) {
+      e.preventDefault();
+      setModelPickerOpen(false);
+      modelBadgeEl?.focus({ preventScroll: true });
+      return;
+    }
     if (e.key === "Enter" && !e.isComposing) {
       e.preventDefault();
       const filtered = filterChatModels(modelsState.models, modelSearchInput.value);
@@ -3111,6 +3121,12 @@ export function createChatController({
   });
   modelManualInput?.addEventListener("keydown", (e) => {
     e.stopPropagation();
+    if (e.key === "Escape" && !e.isComposing) {
+      e.preventDefault();
+      setModelPickerOpen(false);
+      modelBadgeEl?.focus({ preventScroll: true });
+      return;
+    }
     if (e.key === "Enter" && !e.isComposing) {
       e.preventDefault();
       void applyQuickModel(modelManualInput.value);
@@ -3201,6 +3217,10 @@ export function createChatController({
   });
 
   inputEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !e.isComposing) {
+      // Let Escape bubble to #toolDrawer's isolated Escape handler so drawer/picker closes cleanly
+      return;
+    }
     e.stopPropagation();
     if (
       shouldSendChatOnKeydown({

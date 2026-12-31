@@ -1,6 +1,6 @@
 {
   "name": "CloudDive Desktop",
-  "description": "Open your own cloud Linux desktop and browser right inside Cindy—no CLI needed. Supports one-step CNB/GitHub private repo setup and login handoff.",
+  "description": "Launch your own cloud Linux desktop and browser on demand inside Cindy—no CLI needed. Supports named multi-hosts, adaptive FPS, and multi-AI / live voice models.",
   "whenToUse": "When the user wants a cloud browser to visit or sign into websites, drive Linux desktop apps, run isolated cloud shell commands, complete human QR/CAPTCHA handoffs, or manage CloudDive desktop instances.",
   "panel": {
     "title": "CloudDive Desktop"
@@ -67,7 +67,7 @@
       "description": "Run a bash command inside the running CloudDive Linux container (default cwd /workspace)."
     },
     "clouddive_manage": {
-      "description": "Manage CloudDive lifecycle and environment: save (supports optional sn), down (supports optional sn/all/branch and allowSkippedSave, default false: only allows skipped save branch while still aborting real save failures), archives, live set_resolution, update_spec (CPU/resolution sync without force-killing), control, overlay, packages, workdir files transfer, and read-only doctor (always returns redacted backend/secret readiness, pluginHome/Vault status, and zero-CLI nextStep even when profiles are empty; NEVER call connect_account for CNB)."
+      "description": "Manage CloudDive lifecycle and environment: save (supports optional sn), down (supports optional sn/all/branch and allowSkippedSave, default false: only allows skipped save branch while still aborting real save failures), archives, live set_resolution, update_spec (CPU/resolution/fpsMode sync without force-killing), control, overlay, packages, workdir files transfer, and read-only doctor (always returns redacted backend/secret readiness, pluginHome/Vault status, and zero-CLI nextStep even when profiles are empty; NEVER call connect_account for CNB)."
     },
     "clouddive_ui_state": {
       "description": "UI-only read tool for the CloudDive live desktop view and statusbar popover."

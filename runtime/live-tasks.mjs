@@ -184,6 +184,8 @@ export function receipt(result, { secrets = [] } = {}) {
         if (batchSteps.some((st) => st?.errorSensitive)) {
           errOut.errorSensitive = true;
           delete errOut.timeoutMs;
+          delete errOut.modalKind;
+          delete errOut.modalCloseable;
         }
       }
       return errOut;
@@ -261,6 +263,8 @@ export function receipt(result, { secrets = [] } = {}) {
         if (batchSteps.some((st) => st?.errorSensitive)) {
           errOut.errorSensitive = true;
           delete errOut.timeoutMs;
+          delete errOut.modalKind;
+          delete errOut.modalCloseable;
         }
       }
       if (inner?.url) errOut.url = sanitizeSensitiveUrl(inner.url);
@@ -297,6 +301,8 @@ export function receipt(result, { secrets = [] } = {}) {
     if (payload.results.some((st) => st?.errorSensitive)) {
       payload.errorSensitive = true;
       delete payload.timeoutMs;
+      delete payload.modalKind;
+      delete payload.modalCloseable;
     }
   }
   // Sanitize all embedded URLs (including value, dialog, target, stdout, stderr) BEFORE any char-length truncation!
@@ -412,7 +418,7 @@ export function createLiveTasks({
           }
           emit({ type: "tool_call", id: ev.id, name, args });
           state("running", "正在执行 " + name + " · " + (args.action || args.type || (name === "web_search" ? "search" : "command")));
-          if (name === "browser" && !["open", "new_tab", "switch_tab", "batch"].includes(args.action) && !task.pinnedBrowserTab) {
+          if (name === "browser" && !["open", "new_tab", "switch_tab", "batch", "tabs", "url", "title"].includes(args.action) && !task.pinnedBrowserTab) {
             args = { ...args, observe_current: true };
           }
           const curSecrets = typeof getSecrets === "function" ? (getSecrets() || []) : [];

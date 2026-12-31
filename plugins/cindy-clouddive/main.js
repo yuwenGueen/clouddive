@@ -3244,12 +3244,12 @@ function buildZeroCliNextStep({ preferredBackend, backends, secrets, hasAnyProfi
         ...base,
         code: 'INIT_PRIVATE_REPO',
         summary: t(
-          'GitHub 凭证已就绪，但尚未创建私有运行仓档案。请打开插件设置页（get_settings_link(page="ghosts", query="CloudDive")）或左侧 CloudDive 工作台，点击「一键创建并初始化私有仓」即可零 CLI 开机。',
-          'GitHub credentials are ready, but no private runner profile exists yet. Open CloudDive Settings (get_settings_link(page="ghosts", query="CloudDive")) or the CloudDive Workspace and click One-Click Create & Initialize.',
+          'GitHub 凭证已就绪，但尚未创建私有运行仓档案。请打开插件设置页（get_settings_link(page="ghosts", query="CloudDive")）并点蓝色「使用」展开右侧 CloudDive 面板（连接页），点击「一键创建并初始化私有仓」即可零 CLI 开机。',
+          'GitHub credentials are ready, but no private runner profile exists yet. Open CloudDive Settings (get_settings_link(page="ghosts", query="CloudDive")), click "Use" to open the right-side CloudDive panel (Connect tab), and click One-Click Create & Initialize.',
         ),
         steps: [
-          t('打开插件设置页或左侧「CloudDive」工作台', 'Open CloudDive Settings or the CloudDive Workspace'),
-          t('选择 GitHub 后端并点击「一键创建并初始化私有仓」（网关口令与存档密钥将自动生成并同步）', 'Select GitHub and click One-Click Create & Initialize (gateway token and archive key auto-generate)'),
+          t('打开插件详情页并点蓝色「使用」展开右侧 CloudDive 面板（控制/连接/模型/偏好）', 'Open CloudDive Settings and click "Use" to open the right-side CloudDive panel'),
+          t('在「连接」页选择 GitHub 后端并点击「一键创建并初始化私有仓」（网关口令与存档密钥将自动生成并同步）', 'Select GitHub in the Connect tab and click One-Click Create & Initialize (gateway token and archive key auto-generate)'),
         ],
       };
     }
@@ -3260,13 +3260,13 @@ function buildZeroCliNextStep({ preferredBackend, backends, secrets, hasAnyProfi
         ...base,
         code: 'SETUP_CNB_TOKEN',
         summary: t(
-          '尚未配置 CNB 访问令牌与私有运行仓（无需安装 CloudDive CLI）。严禁对 CNB 配置调用 connect_account（否则会误弹 GitHub 登录窗）！请调用 get_settings_link(page="ghosts", query="CloudDive") 引导用户打开插件设置页：第 1 步保存 CNB Token（cnb_token），第 2 步点击「一键创建并初始化私有仓」即可直接开机。',
-          'CNB token and private runner repo are not configured yet (no CloudDive CLI required). NEVER call connect_account for CNB (it pops up a GitHub login dialog)! Call get_settings_link(page="ghosts", query="CloudDive") to open CloudDive Settings: Step 1 save cnb_token; Step 2 click One-Click Create & Initialize Private Repo.',
+          '尚未配置 CNB 访问令牌与私有运行仓（无需安装 CloudDive CLI）。严禁对 CNB 配置调用 connect_account（否则会误弹 GitHub 登录窗）！请调用 get_settings_link(page="ghosts", query="CloudDive") 引导用户在插件详情页点蓝色「使用」展开右侧面板：第 1 步在「连接」页保存 CNB Token（cnb_token），第 2 步点击「一键创建并初始化私有仓」即可直接开机。',
+          'CNB token and private runner repo are not configured yet (no CloudDive CLI required). NEVER call connect_account for CNB (it pops up a GitHub login dialog)! Call get_settings_link(page="ghosts", query="CloudDive") and click "Use" to open the right-side panel: Step 1 save cnb_token in Connect; Step 2 click One-Click Create & Initialize Private Repo.',
         ),
         steps: [
-          t('调用 get_settings_link(page="ghosts", query="CloudDive") 打开「插件 → CloudDive 云桌面」设置页（严禁调用 connect_account）', 'Call get_settings_link(page="ghosts", query="CloudDive") to open CloudDive Settings (NEVER call connect_account)'),
-          t('在凭证区粘贴并保存 CNB 访问令牌（cnb_token）', 'Paste and save your CNB Access Token (cnb_token) in Credentials Vault'),
-          t('在「零 CLI 一键初始化私有运行仓」点「自动识别」→「一键创建并初始化私有仓」（自动生成并同步网关口令与存档密钥）', 'Click Auto-Detect → One-Click Create & Initialize Private Repo (auto-generates & syncs gateway token and archive key)'),
+          t('调用 get_settings_link(page="ghosts", query="CloudDive") 打开「插件 → CloudDive 云桌面」详情页并点蓝色「使用」展开右侧面板（严禁调用 connect_account）', 'Call get_settings_link(page="ghosts", query="CloudDive") to open CloudDive and click "Use" for the right-side panel (NEVER call connect_account)'),
+          t('在「连接」页粘贴并保存 CNB 访问令牌（cnb_token）', 'Paste and save your CNB Access Token (cnb_token) in the Connect tab'),
+          t('选择已有私有仓一键无损接入，或点击「一键创建并初始化私有仓」（自动生成并同步网关口令与存档密钥）', 'Attach an existing private repo or click One-Click Create & Initialize Private Repo (auto-generates & syncs gateway token and archive key)'),
         ],
       };
     }
@@ -3275,12 +3275,12 @@ function buildZeroCliNextStep({ preferredBackend, backends, secrets, hasAnyProfi
         ...base,
         code: 'ENABLE_CNB_GIT_SYNC',
         summary: t(
-          '已检测到 cnb_token，但尚未启用 CNB Git 同步绑定（cnb_git_token）。请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页重新保存一次 CNB 令牌，随后点击「一键创建并初始化私有仓」。严禁对 CNB 调用 connect_account。',
-          'cnb_token is saved, but CNB Git sync binding (cnb_git_token) is missing. Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive"), re-save your CNB Token once, then click One-Click Create & Initialize. NEVER call connect_account for CNB.',
+          '已检测到 cnb_token，但尚未启用 CNB Git 同步绑定（cnb_git_token）。请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件详情页点蓝色「使用」展开右侧面板重新保存一次 CNB 令牌，随后点击「一键创建并初始化私有仓」。严禁对 CNB 调用 connect_account。',
+          'cnb_token is saved, but CNB Git sync binding (cnb_git_token) is missing. Open CloudDive via get_settings_link(page="ghosts", query="CloudDive"), click "Use", re-save your CNB Token once, then click One-Click Create & Initialize. NEVER call connect_account for CNB.',
         ),
         steps: [
-          t('通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页（严禁调用 connect_account）', 'Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") (NEVER call connect_account)'),
-          t('重新保存一次 CNB Token，然后点击「一键创建并初始化私有仓」', 'Re-save your CNB Token once, then click One-Click Create & Initialize'),
+          t('通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件详情页并点蓝色「使用」展开右侧面板（严禁调用 connect_account）', 'Open CloudDive via get_settings_link(page="ghosts", query="CloudDive") and click "Use" (NEVER call connect_account)'),
+          t('在「连接」页重新保存一次 CNB Token，然后接入已有仓或新建私有仓', 'Re-save your CNB Token once in Connect, then attach or create a private repo'),
         ],
       };
     }
@@ -3288,12 +3288,12 @@ function buildZeroCliNextStep({ preferredBackend, backends, secrets, hasAnyProfi
       ...base,
       code: 'INIT_PRIVATE_REPO',
       summary: t(
-        'CNB 访问令牌已就绪！请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页（或左侧「CloudDive」工作台），点击「一键创建并初始化私有仓」即可完成配置并开机。严禁对 CNB 调用 connect_account。',
-        'CNB token is ready! Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") (or the CloudDive Workspace) and click One-Click Create & Initialize Private Repo. NEVER call connect_account for CNB.',
+        'CNB 访问令牌已就绪！请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件详情页并点蓝色「使用」展开右侧面板（连接页），接入已有私有仓或点击「一键创建并初始化私有仓」即可完成配置并开机。严禁对 CNB 调用 connect_account。',
+        'CNB token is ready! Open CloudDive via get_settings_link(page="ghosts", query="CloudDive"), click "Use" to open the right-side panel (Connect tab), and attach or create a private repo. NEVER call connect_account for CNB.',
       ),
       steps: [
-        t('打开插件设置页或左侧「CloudDive」工作台（严禁调用 connect_account）', 'Open CloudDive Settings or the CloudDive Workspace (NEVER call connect_account)'),
-        t('点「自动识别」并点击「一键创建并初始化私有仓」', 'Click Auto-Detect and then One-Click Create & Initialize Private Repo'),
+        t('打开插件详情页并点蓝色「使用」展开右侧面板（严禁调用 connect_account）', 'Open CloudDive Settings and click "Use" for the right-side panel (NEVER call connect_account)'),
+        t('在「连接」页选择已有私有仓接入，或点击「一键创建并初始化私有仓」', 'Attach an existing private repo or click One-Click Create & Initialize in the Connect tab'),
       ],
     };
   }
@@ -4924,6 +4924,83 @@ function extractModeSnapshotFromPayload(payload) {
     runtimeMode: { ...rm, modeBootId: bootId, modeEpoch: epoch },
     status: 200,
   };
+}
+
+function unwrapNodeResult(resp) {
+  if (!resp || typeof resp !== 'object') return resp;
+  if (resp.ok === false) return resp;
+  if (resp.result && typeof resp.result === 'object' && !Array.isArray(resp.result)) {
+    return resp.result;
+  }
+  return resp;
+}
+
+function canHostPushAiToProfile(cfg, target, profRec) {
+  if (cfg?.hybrid_mode_enabled === false) return false;
+  if (profRec?.aiOverride?.mode === 'disabled') return false;
+  if (target?.vaultMode === 'isolated' && profRec?.aiOverride?.allowGlobalInherit !== true) return false;
+  return true;
+}
+
+async function resolveModelPushPreconditions(baseUrl, cfg, { callId, vaultScope = '', initialModeRes = null } = {}) {
+  if (initialModeRes) {
+    if (
+      initialModeRes.canInjectHostKey &&
+      isValidModeBootId(initialModeRes.modeBootId) &&
+      isValidModeEpoch(initialModeRes.modeEpoch)
+    ) {
+      return {
+        allow: true,
+        preconditions: {
+          expectedBootId: initialModeRes.modeBootId.trim(),
+          expectedModeEpoch: initialModeRes.modeEpoch,
+          expectedHostMode: 'hybrid',
+        },
+      };
+    }
+    if (initialModeRes.unsupportedImage) {
+      return { allow: true, legacy: true, preconditions: {} };
+    }
+    return { allow: false, preconditions: {} };
+  }
+  const snap = await readRuntimeModeSnapshotFromGateway(baseUrl, { callId, vaultScope });
+  if (snap.unsupportedImage) {
+    return { allow: true, legacy: true, preconditions: {} };
+  }
+  if (!snap.ok) {
+    return { allow: false, preconditions: {} };
+  }
+  if (snap.hostMode === 'hybrid' && snap.chatPersistPolicy === 'memory-only') {
+    return {
+      allow: true,
+      preconditions: {
+        expectedBootId: snap.modeBootId,
+        expectedModeEpoch: snap.modeEpoch,
+        expectedHostMode: 'hybrid',
+      },
+    };
+  }
+  if (cfg?.hybrid_mode_enabled === false) {
+    return { allow: false, preconditions: {} };
+  }
+  const synced = await syncRuntimeModeToGateway(baseUrl, cfg, {
+    callId,
+    vaultScope,
+    expectedBootId: snap.modeBootId,
+    expectedModeEpoch: snap.modeEpoch,
+    expectedHostMode: snap.hostMode,
+  });
+  if (synced.canInjectHostKey && isValidModeBootId(synced.modeBootId) && isValidModeEpoch(synced.modeEpoch)) {
+    return {
+      allow: true,
+      preconditions: {
+        expectedBootId: synced.modeBootId,
+        expectedModeEpoch: synced.modeEpoch,
+        expectedHostMode: 'hybrid',
+      },
+    };
+  }
+  return { allow: false, preconditions: {} };
 }
 
 async function readRuntimeModeSnapshotFromGateway(baseUrl, { callId, vaultScope = '' } = {}) {
@@ -13062,16 +13139,22 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageI
 
   // Push per-profile FPS preference, host-filtered Multi-AI model, and independent Live Voice config (best-effort, never blocks boot)
   try {
-    const freshCfg = await loadConfig();
+    const freshCfg = await readKvConfig();
     const profRec = (freshCfg.profiles || []).find((p) => p.id === target.id);
     const profFpsMode = normalizeFpsModePlugin(profRec?.fpsMode);
     if (profFpsMode !== 'auto') {
       await gatewayApi(baseUrl, 'POST', '/fps', { body: { fpsMode: profFpsMode }, timeoutMs: 8000, callId, vaultScope }).catch(() => {});
     }
     const viewerTk = extractTicketFromViewerResult(ticket);
-    if (cindy.node && typeof cindy.node.request === 'function') {
-      // Multi-AI filtered hot-injection (only when user has configured multi-AI entries and legacy global_ai didn't already inject)
-      if (!aiInject.injected && Array.isArray(freshCfg.ai_models) && freshCfg.ai_models.length > 0) {
+    const allowHostAiPush = canHostPushAiToProfile(freshCfg, target, profRec);
+    if (allowHostAiPush && cindy.node && typeof cindy.node.request === 'function') {
+      const pushPre = await resolveModelPushPreconditions(baseUrl, freshCfg, {
+        callId,
+        vaultScope,
+        initialModeRes: runtimeModeSync,
+      });
+      // Multi-AI filtered hot-injection (only when user has configured multi-AI entries, policy allows, and legacy global_ai didn't already inject)
+      if (pushPre.allow && !aiInject.injected && Array.isArray(freshCfg.ai_models) && freshCfg.ai_models.length > 0) {
         const filtered = resolveFilteredChatModelsForBackend(freshCfg, target.backend);
         const externalAvail = (filtered.availableModels || []).filter((m) => m.id !== 'cnb-default').slice(0, 6);
         const effId = filtered.effectiveModel?.id || '';
@@ -13085,6 +13168,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageI
             params: {
               baseUrl,
               ...(vaultScope ? { vaultScope } : { viewerTicket: viewerTk }),
+              ...pushPre.preconditions,
               provider: em.provider,
               modelEntryId: em.id,
               label: em.label || '',
@@ -13101,6 +13185,7 @@ async function opUp(cfg, args = {}, { callId, sessionId, sessionCtx, mobilePageI
             params: {
               baseUrl,
               ...(vaultScope ? { vaultScope } : { viewerTicket: viewerTk }),
+              ...pushPre.preconditions,
               provider: 'cnb',
               model: 'hy4-flash',
               visionModel: 'hy4-flash',
@@ -13884,6 +13969,8 @@ async function opBrowser(cfg, args = {}, { callId, sessionCtx } = {}) {
   delete payload.profile;
   delete payload.repo;
   delete payload.backend;
+  delete payload.session_context;
+  delete payload.cindy_ui;
   if (payload.quiet === undefined && cfg.auto_overlay === false) {
     payload.quiet = true;
   }
@@ -13927,6 +14014,8 @@ async function opDesktop(cfg, args = {}, { callId, sessionCtx } = {}) {
   delete payload.profile;
   delete payload.repo;
   delete payload.backend;
+  delete payload.session_context;
+  delete payload.cindy_ui;
   if (payload.quiet === undefined && cfg.auto_overlay === false) {
     payload.quiet = true;
   }
@@ -14875,11 +14964,11 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobil
         return await opUp(
           cfg,
           {
-            profile: args.profile,
-            repo: args.repo,
-            backend: args.backend,
-            branch: args.branch,
-            ...(args.createNew === true ? { createNew: true } : {}),
+            profile: effectiveArgs.profile,
+            repo: effectiveArgs.repo,
+            backend: effectiveArgs.backend,
+            branch: effectiveArgs.branch,
+            ...(effectiveArgs.createNew === true ? { createNew: true } : {}),
             openViewer: false,
           },
           ctx,
@@ -15134,6 +15223,7 @@ async function opUiAction(cfg, args = {}, { callId, sessionId, sessionCtx, mobil
         branch: args.branch,
         ...(args.cpus !== undefined ? { cpus: args.cpus } : {}),
         ...(args.resolution !== undefined ? { resolution: args.resolution } : {}),
+        ...(args.fpsMode !== undefined ? { fpsMode: args.fpsMode } : {}),
       },
       ctx,
     );
@@ -17510,19 +17600,28 @@ async function handleUiRpc(msg) {
       if (cindy.node && typeof cindy.node.request === 'function') {
         try {
           if (savedModels.length > 0) {
-            const lk = await cindy.node.request({ method: 'vault/list_model_keys', params: { ids: savedModels.map((m) => m.id) }, timeoutMs: 8000 });
-            if (lk?.ok && lk.keys) keyStatusMap = lk.keys;
+            const lkRaw = await cindy.node.request({ method: 'vault/list_model_keys', params: { ids: savedModels.map((m) => m.id) }, timeoutMs: 8000 });
+            const lk = unwrapNodeResult(lkRaw);
+            if (lkRaw?.ok !== false && lk?.ok && lk.keys) keyStatusMap = lk.keys;
           }
-          const lvs = await cindy.node.request({ method: 'vault/live_key_status', params: {}, timeoutMs: 8000 });
-          if (lvs?.ok && lvs.providers) liveKeys = lvs.providers;
+          const lvsRaw = await cindy.node.request({ method: 'vault/live_key_status', params: {}, timeoutMs: 8000 });
+          const lvs = unwrapNodeResult(lvsRaw);
+          if (lvsRaw?.ok !== false && lvs?.ok && lvs.providers) liveKeys = lvs.providers;
         } catch {}
       }
       const filtered = resolveFilteredChatModelsForBackend(cfg, backend, keyStatusMap);
       const liveVoice = sanitizeLiveVoiceConfig(cfg.live_voice);
-      const matchingChat = filtered.availableModels.find((m) => {
-        const mp = String(m.provider || '').toLowerCase();
-        return m.id !== 'cnb-default' && m.hasKey && ((liveVoice.provider === 'glm' && mp === 'zhipu') || mp === liveVoice.provider);
-      });
+      const reusableChatByProvider = {};
+      for (const vp of ['qwen', 'glm', 'gemini', 'openai']) {
+        const hit = filtered.availableModels.find((m) => {
+          const mp = String(m.provider || '').toLowerCase();
+          return m.id !== 'cnb-default' && m.hasKey && ((vp === 'glm' && mp === 'zhipu') || mp === vp);
+        });
+        if (hit) {
+          reusableChatByProvider[vp] = { id: hit.id, label: hit.label || hit.provider };
+        }
+      }
+      const matchingChat = reusableChatByProvider[liveVoice.provider] || null;
       reply(true, {
         ok: true,
         backend,
@@ -17536,6 +17635,7 @@ async function handleUiRpc(msg) {
           canReuseChatKey: Boolean(matchingChat && liveVoice.provider !== 'custom'),
           reusableChatLabel: matchingChat?.label || '',
           reusableChatId: matchingChat?.id || '',
+          reusableChatByProvider,
           keyStatuses: liveKeys,
         },
       });
@@ -17561,12 +17661,15 @@ async function handleUiRpc(msg) {
         if (!cindy.node || typeof cindy.node.request !== 'function') {
           throw new PluginError('NODE_WORKER_UNAVAILABLE', t('本机加密库不可用。', 'Local vault worker unavailable.'));
         }
-        const saved = await cindy.node.request({
+        const savedRaw = await cindy.node.request({
           method: 'vault/set_model_key',
           params: { id: rawId, provider, baseUrl, apiKey },
           timeoutMs: 10000,
         });
-        if (!saved?.ok) throw new PluginError('VAULT_ERROR', saved?.message || t('保存 API Key 失败。', 'Failed to store API key.'));
+        const saved = unwrapNodeResult(savedRaw);
+        if (savedRaw?.ok === false || !saved?.ok) {
+          throw new PluginError('VAULT_ERROR', saved?.message || savedRaw?.message || t('保存 API Key 失败。', 'Failed to store API key.'));
+        }
         hasKey = true;
         keyMask = saved.mask || '';
       }
@@ -17598,16 +17701,33 @@ async function handleUiRpc(msg) {
       if (input.setActive && input.profile) {
         try {
           const target = resolveTargetProfile(nextCfg, { profile: input.profile });
-          const { running } = await listRunningWorkspaces(target);
-          if (running.length > 0 && running[0].baseUrl) {
-            const vs = getIsolatedVaultScope(target);
-            const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
-            const pr = await cindy.node.request({
-              method: 'vault/push_model_config',
-              params: { baseUrl: running[0].baseUrl, ...(vs ? { vaultScope: vs } : { viewerTicket: tk }), provider, modelEntryId: rawId, label, modelBaseUrl: baseUrl, model, visionModel },
-              timeoutMs: 12000,
-            });
-            hotPushed = Boolean(pr?.ok);
+          const profRec = (nextCfg.profiles || []).find((p) => p.id === target.id);
+          if (canHostPushAiToProfile(nextCfg, target, profRec)) {
+            const { running } = await listRunningWorkspaces(target);
+            if (running.length > 0 && running[0].baseUrl) {
+              const vs = getIsolatedVaultScope(target);
+              const pushPre = await resolveModelPushPreconditions(running[0].baseUrl, nextCfg, { vaultScope: vs });
+              if (pushPre.allow) {
+                const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
+                const prRaw = await cindy.node.request({
+                  method: 'vault/push_model_config',
+                  params: {
+                    baseUrl: running[0].baseUrl,
+                    ...(vs ? { vaultScope: vs } : { viewerTicket: tk }),
+                    ...pushPre.preconditions,
+                    provider,
+                    modelEntryId: rawId,
+                    label,
+                    modelBaseUrl: baseUrl,
+                    model,
+                    visionModel,
+                  },
+                  timeoutMs: 12000,
+                });
+                const pr = unwrapNodeResult(prRaw);
+                hotPushed = Boolean(prRaw?.ok !== false && pr?.ok);
+              }
+            }
           }
         } catch {}
       }
@@ -17650,26 +17770,34 @@ async function handleUiRpc(msg) {
       if (prof) {
         try {
           const target = resolveTargetProfile(nextCfg, { profile: prof.id });
-          const { running } = await listRunningWorkspaces(target);
-          if (running.length > 0 && running[0].baseUrl) {
-            const vs = getIsolatedVaultScope(target);
-            const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
-            const entry = id === 'cnb-default' ? { provider: 'cnb', baseUrl: '', model: 'hy4-flash', visionModel: 'hy4-flash' } : sanitizeAiModelsList(nextCfg.ai_models).find((m) => m.id === id);
-            if (entry) {
-              const pr = await cindy.node.request({
-                method: 'vault/push_model_config',
-                params: {
-                  baseUrl: running[0].baseUrl,
-                  ...(vs ? { vaultScope: vs } : { viewerTicket: tk }),
-                  provider: entry.provider,
-                  ...(id !== 'cnb-default' ? { modelEntryId: id, label: entry.label || '' } : {}),
-                  modelBaseUrl: entry.baseUrl,
-                  model: entry.model,
-                  visionModel: entry.visionModel,
-                },
-                timeoutMs: 12000,
-              });
-              hotPushed = Boolean(pr?.ok);
+          const profRec = (nextCfg.profiles || []).find((p) => p.id === target.id);
+          if (canHostPushAiToProfile(nextCfg, target, profRec)) {
+            const { running } = await listRunningWorkspaces(target);
+            if (running.length > 0 && running[0].baseUrl) {
+              const vs = getIsolatedVaultScope(target);
+              const pushPre = await resolveModelPushPreconditions(running[0].baseUrl, nextCfg, { vaultScope: vs });
+              if (pushPre.allow) {
+                const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
+                const entry = id === 'cnb-default' ? { provider: 'cnb', baseUrl: '', model: 'hy4-flash', visionModel: 'hy4-flash' } : sanitizeAiModelsList(nextCfg.ai_models).find((m) => m.id === id);
+                if (entry) {
+                  const prRaw = await cindy.node.request({
+                    method: 'vault/push_model_config',
+                    params: {
+                      baseUrl: running[0].baseUrl,
+                      ...(vs ? { vaultScope: vs } : { viewerTicket: tk }),
+                      ...pushPre.preconditions,
+                      provider: entry.provider,
+                      ...(id !== 'cnb-default' ? { modelEntryId: id, label: entry.label || '' } : {}),
+                      modelBaseUrl: entry.baseUrl,
+                      model: entry.model,
+                      visionModel: entry.visionModel,
+                    },
+                    timeoutMs: 12000,
+                  });
+                  const pr = unwrapNodeResult(prRaw);
+                  hotPushed = Boolean(prRaw?.ok !== false && pr?.ok);
+                }
+              }
             }
           }
         } catch {}
@@ -17711,7 +17839,7 @@ async function handleUiRpc(msg) {
         if (!cindy.node || typeof cindy.node.request !== 'function') {
           throw new PluginError('NODE_WORKER_UNAVAILABLE', t('本机校验通道不可用。', 'Local probe worker unavailable.'));
         }
-        const localRes = await cindy.node.request({
+        const localRaw = await cindy.node.request({
           method: 'ai/test_chat',
           params: {
             provider,
@@ -17722,7 +17850,11 @@ async function handleUiRpc(msg) {
           },
           timeoutMs: 16000,
         });
-        testResult = { ...(localRes || { ok: false, message: '校验无响应' }), via: 'local' };
+        const localRes = unwrapNodeResult(localRaw);
+        testResult = {
+          ...(localRes && typeof localRes === 'object' ? localRes : { ok: false, message: localRaw?.message || t('校验无响应', 'Probe returned no response') }),
+          via: 'local',
+        };
       }
       // Persist verification badge if testing an existing saved model entry
       if (input.modelEntryId && input.modelEntryId !== 'cnb-default') {
@@ -17755,12 +17887,15 @@ async function handleUiRpc(msg) {
       const nextLv = sanitizeLiveVoiceConfig({ ...curLv, ...input });
       const apiKey = typeof input.apiKey === 'string' ? input.apiKey.trim() : '';
       if (apiKey && cindy.node && typeof cindy.node.request === 'function') {
-        const saved = await cindy.node.request({
+        const savedRaw = await cindy.node.request({
           method: 'vault/set_live_key',
           params: { provider: nextLv.provider, wsUrl: nextLv.wsUrl, apiKey },
           timeoutMs: 10000,
         });
-        if (!saved?.ok) throw new PluginError('VAULT_ERROR', saved?.message || t('保存语音 API Key 失败。', 'Failed to store live voice key.'));
+        const saved = unwrapNodeResult(savedRaw);
+        if (savedRaw?.ok === false || !saved?.ok) {
+          throw new PluginError('VAULT_ERROR', saved?.message || savedRaw?.message || t('保存语音 API Key 失败。', 'Failed to store live voice key.'));
+        }
       }
       const nextCfg = await mutateKvConfig((latestCfg) => ({ ...latestCfg, live_voice: nextLv }));
       bc?.postMessage({ type: 'settings-changed' });
@@ -17770,31 +17905,34 @@ async function handleUiRpc(msg) {
       if (prof && cindy.node && typeof cindy.node.request === 'function') {
         try {
           const target = resolveTargetProfile(nextCfg, { profile: prof.id });
-          const { running } = await listRunningWorkspaces(target);
-          if (running.length > 0 && running[0].baseUrl) {
-            const vs = getIsolatedVaultScope(target);
-            const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
-            const reuseModel = sanitizeAiModelsList(nextCfg.ai_models).find((m) => {
-              const mp = String(m.provider || '').toLowerCase();
-              return m.hasKey && ((nextLv.provider === 'glm' && mp === 'zhipu') || mp === nextLv.provider);
-            });
-            const pr = await cindy.node.request({
-              method: 'vault/push_live_config',
-              params: {
-                baseUrl: running[0].baseUrl,
-                ...(vs ? { vaultScope: vs } : { viewerTicket: tk }),
-                enabled: nextLv.enabled,
-                provider: nextLv.provider,
-                label: nextLv.label,
-                model: nextLv.model,
-                voice: nextLv.voice,
-                wsUrl: nextLv.wsUrl,
-                reuseChatKey: nextLv.reuseChatKey,
-                ...(reuseModel ? { reuseModelEntryId: reuseModel.id } : {}),
-              },
-              timeoutMs: 12000,
-            });
-            hotPushed = Boolean(pr?.ok);
+          if (canHostPushAiToProfile(nextCfg, target, prof)) {
+            const { running } = await listRunningWorkspaces(target);
+            if (running.length > 0 && running[0].baseUrl) {
+              const vs = getIsolatedVaultScope(target);
+              const tk = vs ? '' : extractTicketFromViewerResult(await mintViewerTicket(running[0].baseUrl, { vaultScope: vs }));
+              const reuseModel = sanitizeAiModelsList(nextCfg.ai_models).find((m) => {
+                const mp = String(m.provider || '').toLowerCase();
+                return m.hasKey && ((nextLv.provider === 'glm' && mp === 'zhipu') || mp === nextLv.provider);
+              });
+              const prRaw = await cindy.node.request({
+                method: 'vault/push_live_config',
+                params: {
+                  baseUrl: running[0].baseUrl,
+                  ...(vs ? { vaultScope: vs } : { viewerTicket: tk }),
+                  enabled: nextLv.enabled,
+                  provider: nextLv.provider,
+                  label: nextLv.label,
+                  model: nextLv.model,
+                  voice: nextLv.voice,
+                  wsUrl: nextLv.wsUrl,
+                  reuseChatKey: nextLv.reuseChatKey,
+                  ...(reuseModel ? { reuseModelEntryId: reuseModel.id } : {}),
+                },
+                timeoutMs: 12000,
+              });
+              const pr = unwrapNodeResult(prRaw);
+              hotPushed = Boolean(prRaw?.ok !== false && pr?.ok);
+            }
           }
         } catch {}
       }
@@ -17824,7 +17962,7 @@ async function handleUiRpc(msg) {
       if (!cindy.node || typeof cindy.node.request !== 'function') {
         throw new PluginError('NODE_WORKER_UNAVAILABLE', t('本机语音校验通道不可用。', 'Local voice probe worker unavailable.'));
       }
-      const res = await cindy.node.request({
+      const rawRes = await cindy.node.request({
         method: 'ai/test_live',
         params: {
           provider,
@@ -17836,20 +17974,24 @@ async function handleUiRpc(msg) {
         },
         timeoutMs: 15000,
       });
+      const res = unwrapNodeResult(rawRes);
+      const finalRes = res && typeof res === 'object'
+        ? res
+        : { ok: false, message: rawRes?.message || t('语音校验无响应', 'Voice probe returned no response') };
       await mutateKvConfig((latestCfg) => ({
         ...latestCfg,
         live_voice: {
           ...sanitizeLiveVoiceConfig(latestCfg.live_voice),
           verified: sanitizeVerifiedMeta({
-            ok: Boolean(res?.ok),
-            latencyMs: res?.latencyMs || 0,
-            errorCode: res?.errorCode || '',
-            message: res?.message || '',
+            ok: Boolean(finalRes?.ok),
+            latencyMs: finalRes?.latencyMs || 0,
+            errorCode: finalRes?.errorCode || '',
+            message: finalRes?.message || '',
             at: Date.now(),
           }),
         },
       })).catch(() => {});
-      reply(true, res || { ok: false, message: '语音校验无响应' });
+      reply(true, finalRes);
       return;
     }
 

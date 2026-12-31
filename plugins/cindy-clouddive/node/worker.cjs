@@ -308,10 +308,10 @@ function validateResolution(raw, { allowEmpty = false } = {}) {
   throw new Error(`Invalid resolution '${raw}'. Use even WxH in 640..3840 x 480..2160 or 'auto'.`);
 }
 
-function validateSingleLine(raw, label) {
+function validateSingleLine(raw, label, { allowEmpty = false } = {}) {
   const s = String(raw ?? '').trim();
-  if (!s || /[\r\n\0]/.test(s)) {
-    throw new Error(`Invalid ${label}: must be a non-empty single-line string.`);
+  if (/[\r\n\0]/.test(s) || (!allowEmpty && !s)) {
+    throw new Error(`Invalid ${label}: must be a ${allowEmpty ? '' : 'non-empty '}single-line string.`);
   }
   return s;
 }
@@ -4115,6 +4115,26 @@ async function opVaultPushModelConfig(params, { _transportFn = null, _pluginHome
     }
   }
   const label = validateSingleLine(String(params?.label || '').trim(), 'label', { allowEmpty: true });
+  const hasAnyVersionParam =
+    params?.expectedBootId !== undefined ||
+    params?.expectedModeEpoch !== undefined ||
+    params?.expectedHostMode !== undefined ||
+    params?.managedByHost === true;
+  const expectedBootId = typeof params?.expectedBootId === 'string' ? params.expectedBootId.trim() : '';
+  const hasValidExpectedBootId =
+    expectedBootId.length > 0 && expectedBootId.length <= 128 && !/[\r\n\x00-\x1f\x7f\s]/.test(expectedBootId);
+  const hasExpectedEpoch =
+    typeof params?.expectedModeEpoch === 'number' &&
+    Number.isSafeInteger(params.expectedModeEpoch) &&
+    params.expectedModeEpoch >= 0;
+  if (hasAnyVersionParam && (!hasValidExpectedBootId || !hasExpectedEpoch)) {
+    throw makeCodedError(
+      'MODE_VERSION_REQUIRED',
+      'SECURITY REFUSAL: vault/push_model_config requires valid expectedBootId and expectedModeEpoch preconditions.',
+      -32015,
+    );
+  }
+  const expectedHostMode = typeof params?.expectedHostMode === 'string' ? params.expectedHostMode.trim() : '';
   const payload = {
     provider,
     ...(params?.modelEntryId ? { profileId: String(params.modelEntryId).trim() } : {}),
@@ -4124,7 +4144,14 @@ async function opVaultPushModelConfig(params, { _transportFn = null, _pluginHome
     ...(visionModel ? { visionModel } : {}),
     ...(provider !== 'cnb' && chatApiKey ? { apiKey: chatApiKey } : {}),
     persistMode: 'memory',
-    managedByHost: true,
+    ...(hasValidExpectedBootId && hasExpectedEpoch
+      ? {
+          managedByHost: true,
+          expectedBootId,
+          expectedModeEpoch: params.expectedModeEpoch,
+          expectedHostMode: expectedHostMode || 'hybrid',
+        }
+      : {}),
   };
   const bodyStr = JSON.stringify(payload);
   const endpointPath = gw.isIsolated ? '/chat/config' : '/viewer/chat/config';
@@ -4143,14 +4170,21 @@ async function opVaultPushModelConfig(params, { _transportFn = null, _pluginHome
   } catch (err) {
     throw makeCodedError(err?.code || 'PUSH_CHAT_FAILED', sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets));
   }
+  const status = Number(resp?.status || 0);
+  if (status >= 300 && status < 400) {
+    throw makeCodedError(
+      'PROXY_REDIRECT_FORBIDDEN',
+      `SECURITY REFUSAL: vault/push_model_config refused HTTP redirect (${status}) to prevent credential exfiltration.`,
+    );
+  }
   let parsedBody = null;
   try { parsedBody = JSON.parse(resp.body || '{}'); } catch {}
   return {
-    ok: resp.status >= 200 && resp.status < 300 && parsedBody?.ok !== false,
-    status: resp.status,
+    ok: status >= 200 && status < 300 && parsedBody?.ok !== false,
+    status,
     provider,
     model: parsedBody?.config?.model || model,
-    error: resp.status >= 200 && resp.status < 300 ? '' : sanitizeSecretText(parsedBody?.error || resp.body || `HTTP ${resp.status}`, secrets).slice(0, 240),
+    error: status >= 200 && status < 300 ? '' : sanitizeSecretText(parsedBody?.error || resp.body || `HTTP ${status}`, secrets).slice(0, 240),
   };
 }
 
@@ -4226,9 +4260,8 @@ async function opVaultPushLiveConfig(params, { _transportFn = null, _pluginHome 
   let liveApiKey = '';
   if (enabled) {
     const liveRec = await readStoredLiveKeyRecord(vp, provider);
-    if (liveRec?.apiKey && (!wsUrl || !liveRec.wsUrl || liveRec.wsUrl === wsUrl)) {
-      liveApiKey = liveRec.apiKey;
-    } else if (reuseChatKey && provider !== 'custom' && params?.reuseModelEntryId) {
+    const tryChatReuseKey = async () => {
+      if (!reuseChatKey || provider === 'custom' || !params?.reuseModelEntryId) return '';
       const chatRec = await readStoredModelKeyRecord(vp, sanitizeModelEntryId(params.reuseModelEntryId));
       const chatProv = String(chatRec?.provider || '').trim().toLowerCase();
       const matchingProv = (provider === 'glm' && chatProv === 'zhipu') || chatProv === provider;
@@ -4236,9 +4269,18 @@ async function opVaultPushLiveConfig(params, { _transportFn = null, _pluginHome 
         const officialBase = vaultProvider.normalizeOriginBaseUrl(vaultProvider.resolveDefaultProviderBaseUrl(chatProv));
         const savedBase = chatRec.baseUrl ? vaultProvider.normalizeOriginBaseUrl(chatRec.baseUrl) : officialBase;
         if (!officialBase || savedBase === officialBase) {
-          liveApiKey = chatRec.apiKey;
+          return chatRec.apiKey;
         }
       }
+      return '';
+    };
+    if (reuseChatKey && provider !== 'custom') {
+      liveApiKey = await tryChatReuseKey();
+      if (!liveApiKey && liveRec?.apiKey && (!wsUrl || !liveRec.wsUrl || liveRec.wsUrl === wsUrl)) {
+        liveApiKey = liveRec.apiKey;
+      }
+    } else if (liveRec?.apiKey && (!wsUrl || !liveRec.wsUrl || liveRec.wsUrl === wsUrl)) {
+      liveApiKey = liveRec.apiKey;
     }
   }
 
@@ -4270,15 +4312,22 @@ async function opVaultPushLiveConfig(params, { _transportFn = null, _pluginHome 
   } catch (err) {
     throw makeCodedError(err?.code || 'PUSH_LIVE_FAILED', sanitizeSecretText(err instanceof Error ? err.message : String(err), secrets));
   }
+  const liveStatus = Number(resp?.status || 0);
+  if (liveStatus >= 300 && liveStatus < 400) {
+    throw makeCodedError(
+      'PROXY_REDIRECT_FORBIDDEN',
+      `SECURITY REFUSAL: vault/push_live_config refused HTTP redirect (${liveStatus}) to prevent credential exfiltration.`,
+    );
+  }
   let parsedBody = null;
   try { parsedBody = JSON.parse(resp.body || '{}'); } catch {}
   return {
-    ok: resp.status >= 200 && resp.status < 300 && parsedBody?.ok !== false,
-    status: resp.status,
+    ok: liveStatus >= 200 && liveStatus < 300 && parsedBody?.ok !== false,
+    status: liveStatus,
     provider,
     enabled,
     config: parsedBody?.config || null,
-    error: resp.status >= 200 && resp.status < 300 ? '' : sanitizeSecretText(parsedBody?.error || resp.body || `HTTP ${resp.status}`, secrets).slice(0, 240),
+    error: liveStatus >= 200 && liveStatus < 300 ? '' : sanitizeSecretText(parsedBody?.error || resp.body || `HTTP ${liveStatus}`, secrets).slice(0, 240),
   };
 }
 

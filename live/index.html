@@ -229,8 +229,8 @@ function syncLiveLangUi() {
   takeBtn.textContent = userControl ? t("live.returnAgent") : t("live.takeControl");
   muteBtn.textContent = muted ? t("live.unmuteBtn") : t("live.muteBtn");
   connectBtn.textContent = ws ? t("live.stopBtn") : t("live.startBtn");
-  if (!ws && !hasConnectedOnce) {
-    vtext.textContent = t("live.stateDisconnected");
+  if (!ws) {
+    vtext.textContent = hasConnectedOnce ? t("live.stateOffline") : t("live.stateDisconnected");
   }
   if (providersList.length) {
     const selectedId = providerSelect.value;

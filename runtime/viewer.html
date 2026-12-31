@@ -27,15 +27,15 @@
     color: #0f172a !important;
     border-color: rgba(15, 23, 42, 0.12) !important;
   }
-  :root[data-theme="light"] #toolDrawer .drawer-header,
+  :root[data-theme="light"] #toolDrawer #drawerHeader,
   :root[data-theme="light"] #toolDrawer #drawerTabs {
     background: rgba(241, 245, 249, 0.92) !important;
     border-color: rgba(15, 23, 42, 0.10) !important;
   }
-  :root[data-theme="light"] #toolDrawer .drawer-tab {
+  :root[data-theme="light"] #toolDrawer #drawerTabs button {
     color: #475569 !important;
   }
-  :root[data-theme="light"] #toolDrawer .drawer-tab.active {
+  :root[data-theme="light"] #toolDrawer #drawerTabs button.active {
     color: #1d4ed8 !important;
     background: rgba(37, 99, 235, 0.10) !important;
     border-color: rgba(37, 99, 235, 0.25) !important;
@@ -46,19 +46,45 @@
     color: #0f172a !important;
   }
   :root[data-theme="light"] #toolDrawer .drawer-card-title,
-  :root[data-theme="light"] #toolDrawer .drawer-toggle-row strong {
+  :root[data-theme="light"] #toolDrawer .drawer-toggle-row strong,
+  :root[data-theme="light"] #toolDrawer #drawerStateGrid .v,
+  :root[data-theme="light"] #toolDrawer .drawer-file-name {
     color: #0f172a !important;
   }
   :root[data-theme="light"] #toolDrawer .drawer-hint,
   :root[data-theme="light"] #toolDrawer #drawerResStatus,
   :root[data-theme="light"] #toolDrawer #drawerFpsStatus {
-    color: #64748b !important;
+    color: #475569 !important;
+  }
+  :root[data-theme="light"] .drawer-pill {
+    background: rgba(15, 23, 42, 0.08) !important;
+    color: #334155 !important;
+    border: 1px solid rgba(15, 23, 42, 0.12) !important;
+  }
+  :root[data-theme="light"] .drawer-pill.ok {
+    background: rgba(5, 150, 105, 0.14) !important;
+    color: #065f46 !important;
+    border-color: rgba(5, 150, 105, 0.34) !important;
+  }
+  :root[data-theme="light"] .drawer-pill.warn {
+    background: rgba(217, 119, 6, 0.16) !important;
+    color: #92400e !important;
+    border-color: rgba(217, 119, 6, 0.38) !important;
   }
   :root[data-theme="light"] #toolDrawer .drawer-chip,
-  :root[data-theme="light"] #toolDrawer .drawer-btn:not(.primary) {
+  :root[data-theme="light"] #toolDrawer .drawer-btn:not(.primary):not(.danger) {
     background: #f1f5f9 !important;
     color: #1e293b !important;
     border-color: rgba(15, 23, 42, 0.14) !important;
+  }
+  :root[data-theme="light"] .drawer-btn.danger {
+    background: rgba(220, 38, 38, 0.10) !important;
+    color: #b91c1c !important;
+    border-color: rgba(220, 38, 38, 0.36) !important;
+  }
+  :root[data-theme="light"] .drawer-btn.danger:hover:not(:disabled) {
+    background: rgba(220, 38, 38, 0.18) !important;
+    color: #991b1b !important;
   }
   :root[data-theme="light"] #toolDrawer .drawer-chip.active {
     background: #2563eb !important;
@@ -67,6 +93,8 @@
   }
   :root[data-theme="light"] #toolDrawer input[type="text"],
   :root[data-theme="light"] #toolDrawer input[type="password"],
+  :root[data-theme="light"] #toolDrawer input[type="url"],
+  :root[data-theme="light"] #toolDrawer input[type="search"],
   :root[data-theme="light"] #toolDrawer textarea,
   :root[data-theme="light"] #toolDrawer select {
     background: #ffffff !important;
@@ -80,8 +108,22 @@
   }
   :root[data-theme="light"] .bb-btn { color: #334155 !important; }
   :root[data-theme="light"] .bb-btn:hover:not(:disabled) { background: rgba(15, 23, 42, 0.08) !important; color: #0f172a !important; }
+  :root[data-theme="light"] .bb-btn.active { background: rgba(37, 99, 235, 0.14) !important; border-color: rgba(37, 99, 235, 0.36) !important; color: #1d4ed8 !important; }
+  :root[data-theme="light"] .bb-btn.bb-control { background: rgba(37, 99, 235, 0.12) !important; border-color: rgba(37, 99, 235, 0.35) !important; color: #1d4ed8 !important; }
+  :root[data-theme="light"] .bb-btn.bb-control.active { background: rgba(220, 38, 38, 0.14) !important; border-color: rgba(220, 38, 38, 0.42) !important; color: #b91c1c !important; }
+  :root[data-theme="light"] .bb-btn.bb-control.waiting-pulse { background: linear-gradient(135deg, #059669, #10b981) !important; border-color: rgba(5, 150, 105, 0.65) !important; color: #ffffff !important; }
+  :root[data-theme="light"] .bb-btn.audio-playing-hint { border-color: rgba(217, 119, 6, 0.5) !important; background: rgba(245, 158, 11, 0.16) !important; color: #b45309 !important; }
   :root[data-theme="light"] .bb-btn.bb-danger { color: #dc2626 !important; }
   :root[data-theme="light"] .bb-btn.bb-danger:hover:not(:disabled) { background: rgba(220, 38, 38, 0.12) !important; color: #b91c1c !important; }
+  :root[data-theme="light"] #audioPromptBar {
+    background: rgba(255, 255, 255, 0.95) !important;
+    color: #0f172a !important;
+    border-color: rgba(15, 23, 42, 0.16) !important;
+    box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14) !important;
+  }
+  :root[data-theme="light"] #audioPromptBar .audio-prompt-sep { color: #94a3b8; }
+  :root[data-theme="light"] #audioPromptDismissBtn { color: #64748b; }
+  :root[data-theme="light"] #audioPromptDismissBtn:hover { background: rgba(15, 23, 42, 0.08); color: #0f172a; }
   :root[data-theme="light"] #shutdownModal {
     background: #ffffff !important;
     color: #0f172a !important;
@@ -94,6 +136,11 @@
   }
   :root[data-theme="light"] #shutdownModalTitle { color: #0f172a !important; }
   :root[data-theme="light"] #shutdownModalDesc { color: #475569 !important; }
+  :root[data-theme="light"] #shutdownModalError {
+    background: rgba(220, 38, 38, 0.10) !important;
+    border-color: rgba(220, 38, 38, 0.36) !important;
+    color: #991b1b !important;
+  }
   #safeAreaProbe {
     position: fixed; top: 0; left: 0; width: 0; height: 0;
     visibility: hidden; pointer-events: none;
@@ -112,6 +159,7 @@
   #stageWrap {
     position: relative; flex: 1 1 auto; min-width: 0; height: 100%;
     overflow: hidden; order: 2;
+    container-type: inline-size;
     --cd-browser-bar-h: 0px;
   }
   #stageWrap.browser-bar-open {
@@ -129,6 +177,9 @@
     gap: 5px;
     padding: 4px 8px;
     box-sizing: border-box;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
     background: rgba(11, 16, 26, 0.94);
     border-bottom: 1px solid rgba(148, 163, 184, 0.22);
     backdrop-filter: blur(12px);
@@ -136,6 +187,7 @@
     color: #e2e8f0;
     font-size: 12px;
   }
+  #browserBar::-webkit-scrollbar { display: none; }
   #browserBar[hidden] { display: none !important; }
   #browserBar [hidden],
   .bb-btn[hidden] { display: none !important; }
@@ -171,6 +223,11 @@
     background: rgba(56, 189, 248, 0.24);
     border-color: rgba(56, 189, 248, 0.5);
     color: #7dd3fc;
+  }
+  .bb-btn.audio-playing-hint {
+    background: rgba(245, 158, 11, 0.18);
+    border-color: rgba(251, 191, 36, 0.48);
+    color: #fde68a;
   }
   .bb-btn:disabled { opacity: 0.42; cursor: not-allowed; }
   .bb-btn.bb-control {
@@ -266,8 +323,18 @@
     #browserTabSelect { max-width: 104px; }
   }
   @media (max-width: 460px) {
-    #browserNewTabBtn, #browserTabSelect, #browserAudioBtn, #browserKbBtn, #browserFullscreenBtn { display: none; }
+    #browserNewTabBtn, #browserTabSelect, #browserKbBtn, #browserFullscreenBtn { display: none; }
     #browserBar { gap: 3px; padding: 4px 5px; }
+    #browserUrlForm { min-width: 56px; }
+  }
+  @container (max-width: 720px) {
+    #browserForwardBtn, #browserBackendBadge, #browserResSelect { display: none; }
+    #browserTabSelect { max-width: 104px; }
+  }
+  @container (max-width: 560px) {
+    #browserNewTabBtn, #browserTabSelect, #browserKbBtn, #browserFullscreenBtn { display: none; }
+    #browserBar { gap: 3px; padding: 4px 5px; }
+    #browserUrlForm { min-width: 56px; }
   }
   #dockResizer {
     display: none; flex: 0 0 5px; width: 5px; cursor: col-resize;
@@ -410,6 +477,63 @@
     background: rgba(15, 23, 42, 0.88); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.4);
     font-size: 12px; backdrop-filter: blur(8px);
   }
+  #audioPromptBar {
+    position: absolute;
+    bottom: calc(14px + var(--cd-sab));
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 27;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: calc(100% - 20px - var(--cd-sal) - var(--cd-sar));
+    padding: 5px 7px 5px 12px;
+    border-radius: 999px;
+    background: rgba(13, 18, 28, 0.92);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.34);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.46);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    font-size: 12px;
+    line-height: 1.25;
+    white-space: nowrap;
+    pointer-events: auto;
+  }
+  #audioPromptBar[hidden] { display: none !important; }
+  #audioPromptText { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+  #audioPromptBar .audio-prompt-sep { color: rgba(148, 163, 184, 0.65); flex-shrink: 0; }
+  #audioPromptEnableBtn {
+    border: none;
+    border-radius: 999px;
+    padding: 4px 10px;
+    background: #2563eb;
+    color: #ffffff;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 110ms ease;
+  }
+  #audioPromptEnableBtn:hover { background: #1d4ed8; }
+  #audioPromptDismissBtn {
+    border: none;
+    border-radius: 999px;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    background: transparent;
+    color: #94a3b8;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    transition: background 110ms ease, color 110ms ease;
+  }
+  #audioPromptDismissBtn:hover { background: rgba(255, 255, 255, 0.12); color: #f8fafc; }
   #toast {
     position: fixed; bottom: calc(18px + var(--cd-sab)); left: 50%; transform: translateX(-50%); z-index: 32;
     display: none; max-width: min(calc(100vw - 32px), 440px); padding: 8px 14px; border-radius: 12px;
@@ -543,6 +667,7 @@
     animation: cdWaitingPulse 1.6s ease-in-out infinite;
   }
   #hud button.secondary { background: rgba(255,255,255,0.12); color: #e2e8f0; }
+  #hud button.audio-playing-hint { background: rgba(245, 158, 11, 0.22); color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.48); }
   #hud button.direct-on { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.4); }
   #hud button.feature-on { background: rgba(56, 189, 248, 0.25); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.55); }
   #hud button.quality-ultra { background: linear-gradient(135deg, rgba(16, 185, 129, 0.28), rgba(56, 189, 248, 0.34)); color: #a7f3d0; border: 1px solid rgba(52, 211, 153, 0.65); font-weight: 650; }
@@ -586,7 +711,7 @@
     font-size: 12px; pointer-events: auto;
   }
   #appShell.docked #voiceStrip {
-    top: calc(54px + var(--cd-sat));
+    top: calc(54px + var(--cd-sat) + var(--cd-browser-bar-h, 0px));
   }
   #voiceStrip.collapsed { width: auto; max-width: calc(100vw - 20px - var(--cd-sal) - var(--cd-sar)); padding: 5px 9px; border-radius: 999px; }
   #voiceStrip.collapsed #voiceStripBody { display: none; }
@@ -825,7 +950,7 @@
     #hud { padding: 4px 7px; gap: 5px; }
     #hud button { padding: 5px 9px; font-size: 11.5px; }
     #voiceStrip {
-      top: calc(50px + var(--cd-sat));
+      top: calc(50px + var(--cd-sat) + var(--cd-browser-bar-h, 0px));
       left: calc(10px + var(--cd-sal));
       right: calc(10px + var(--cd-sar));
       width: auto;
@@ -1877,11 +2002,17 @@
 </div>
 <div id="touch"></div>
 <div id="reconnectBanner" data-i18n="hud.reconnectBanner">画面重连中（已保留最后一帧）…</div>
+<div id="audioPromptBar" role="status" aria-live="polite" hidden>
+  <span id="audioPromptText" data-i18n="audioPrompt.playing">🔇 云桌面正在播放声音</span>
+  <span class="audio-prompt-sep" aria-hidden="true">·</span>
+  <button id="audioPromptEnableBtn" type="button" data-i18n="audioPrompt.enable">开启声音</button>
+  <button id="audioPromptDismissBtn" type="button" data-i18n-title="audioPrompt.dismissTitle" data-i18n-aria-label="audioPrompt.dismissAria" title="本会话暂不提醒" aria-label="暂不提醒">✕</button>
+</div>
 <div id="voiceStrip" role="region" data-i18n-aria-label="voice.stripAria" aria-label="内置实时语音副驾驶">
   <div id="voiceStripHead">
     <span id="voiceDragHandle" class="drag-grip" data-i18n-title="voice.dragTitle" data-i18n-aria-label="voice.dragAria" title="拖拽移动语音条（双击恢复默认位置）" aria-label="拖拽移动语音条">⋮⋮</span>
     <span id="voiceDot"></span>
-    <span id="voiceStatusLabel" data-i18n="voice.connecting">语音副驾驶连接中...</span>
+    <span id="voiceStatusLabel"></span>
     <button id="voiceReconnectBtn" type="button" class="reconnect" data-i18n="voice.reconnectBtn" data-i18n-title="voice.reconnectTitle" title="立即重新连接实时语音" hidden>重连</button>
     <button id="voiceUnlockBtn" type="button" class="unlock" data-i18n="voice.unlockBtn" data-i18n-title="voice.unlockTitle" title="前往解锁页重新解锁会话" hidden>重新解锁</button>
     <button id="voiceMuteBtn" type="button" data-i18n-title="voice.muteTitle" title="静音或取消静音麦克风">🔇</button>
@@ -1906,7 +2037,7 @@
       <button type="button" id="debugClear" data-i18n="voice.debugClear" disabled>清空本次</button>
       <span id="voiceDebugNote" role="status"></span>
     </div>
-    <div id="voiceCaption" data-i18n="voice.captionPlaceholder">可在下方输入文字指令…</div>
+    <div id="voiceCaption"></div>
     <form id="voiceTextForm">
       <input id="voiceTextInput" type="text" data-i18n-placeholder="voice.textPlaceholder" placeholder="说话或输入文字指令给副驾驶…" autocomplete="off">
       <button id="voiceTextSendBtn" type="submit" data-i18n="voice.send">发送</button>
@@ -2109,7 +2240,7 @@
       <button id="drawerClipPullBtn" type="button" class="drawer-btn primary" data-i18n="clip.pullBtn">从云端拉取并复制</button>
       <button id="drawerClipCopyLocalBtn" type="button" class="drawer-btn" data-i18n="clip.copyLocalBtn">选中复制</button>
     </div>
-    <div id="drawerClipStatus" role="status" data-i18n="clip.statusDefault">支持云端 ↔ 本机双向文字与图片实时剪贴板同步</div>
+    <div id="drawerClipStatus" role="status"></div>
     <div id="drawerClipImageCard" hidden>
       <img id="drawerClipImageThumb" data-i18n-alt="clip.imgAlt" alt="云端剪贴板图片">
       <div id="drawerClipImageBar">
@@ -2138,12 +2269,12 @@
       <button id="drawerCmdRunBtn" type="submit" class="drawer-btn primary" data-i18n="term.run">运行</button>
     </form>
     <div id="drawerTermMeta">
-      <span id="drawerTermExit" data-i18n="term.ready">就绪</span>
+      <span id="drawerTermExit"></span>
       <span id="drawerTermDuration"></span>
       <button id="drawerTermCopyBtn" type="button" class="drawer-btn" style="margin-left:auto" data-i18n="term.copy">复制</button>
       <button id="drawerTermClearBtn" type="button" class="drawer-btn" data-i18n="term.clear">清空</button>
     </div>
-    <pre id="drawerTermOut" data-i18n="term.initialOut">输入命令并回车执行（子进程已通过 env-policy 剥离全部敏感凭证）。</pre>
+    <pre id="drawerTermOut"></pre>
   </section>
   <section id="drawerPaneSettings" class="drawer-pane" role="tabpanel" data-pane="settings">
     <div id="drawerSettingsScroll">
@@ -2245,7 +2376,10 @@
         <div id="drawerLiveStatus" class="drawer-hint" role="status" data-i18n="settings.liveLoading">正在读取语音配置…</div>
       </div>
       <div class="drawer-card">
-        <div class="drawer-card-title"><span data-i18n="settings.audioTitle">远程音频回传</span></div>
+        <div class="drawer-card-title">
+          <span data-i18n="settings.audioTitle">远程音频回传</span>
+          <span id="drawerAudioBadge" class="drawer-pill" data-i18n="settings.audioBadgeMuted">已静音</span>
+        </div>
         <label class="drawer-toggle-row">
           <span>
             <strong data-i18n="settings.audioLabel">桌面声音播放（默认静音）</strong><br>
@@ -2381,19 +2515,19 @@
 </div>
 <div id="lifecycleBackdrop" role="status" aria-live="polite">
   <div id="lifecycleCard">
-    <div id="lifecycleBadge" data-i18n="lifecycle.badgeSaving">存档中</div>
-    <h2 id="lifecycleTitle" data-i18n="lifecycle.titleSaving">正在保存加密存档…</h2>
+    <div id="lifecycleBadge"></div>
+    <h2 id="lifecycleTitle"></h2>
     <p id="lifecycleDesc"></p>
     <div id="lifecycleMeta"></div>
-    <button id="retryConnBtn" type="button" data-i18n="lifecycle.reconnect">重新连接</button>
+    <button id="retryConnBtn" type="button"></button>
   </div>
 </div>
 <div id="drawerPreviewBackdrop" role="dialog" aria-modal="true" data-i18n-aria-label="files.previewAria" aria-label="安全只读文件预览" tabindex="-1">
   <div id="drawerPreviewModal">
     <div id="drawerPreviewHead">
-      <span id="drawerPreviewTitle" data-i18n="files.previewTitle">文件预览</span>
+      <span id="drawerPreviewTitle"></span>
       <span id="drawerPreviewMeta"></span>
-      <button id="drawerPreviewZoomBtn" type="button" class="drawer-btn mini" data-i18n="files.previewZoom2x" hidden>放大 2x</button>
+      <button id="drawerPreviewZoomBtn" type="button" class="drawer-btn mini" hidden></button>
       <button id="drawerPreviewCopyBtn" type="button" class="drawer-btn mini" data-i18n="files.previewCopyText" hidden>复制文本</button>
       <a id="drawerPreviewDownloadLink" class="drawer-btn mini" href="#" download data-i18n="files.download">下载</a>
       <button id="drawerPreviewCloseBtn" type="button" class="drawer-btn mini" data-i18n-aria-label="files.previewCloseAria" aria-label="关闭预览">✕</button>
@@ -2934,11 +3068,15 @@ const zoomBtn = document.getElementById("zoomBtn");
 const kbBtn = document.getElementById("kbBtn");
 const chatBtn = document.getElementById("chatBtn");
 const toolsBtn = document.getElementById("toolsBtn");
+const feedbackBtn = document.getElementById("feedbackBtn");
 const langToggleBtn = document.getElementById("langToggleBtn");
 const browserLangBtn = document.getElementById("browserLangBtn");
 const mobileInput = document.getElementById("mobileInput");
 const toastEl = document.getElementById("toast");
 const reconnectBanner = document.getElementById("reconnectBanner");
+const audioPromptBar = document.getElementById("audioPromptBar");
+const audioPromptEnableBtn = document.getElementById("audioPromptEnableBtn");
+const audioPromptDismissBtn = document.getElementById("audioPromptDismissBtn");
 const handoffBar = document.getElementById("handoffBar");
 const handoffText = document.getElementById("handoffText");
 const handoffReturnBtn = document.getElementById("handoffReturnBtn");
@@ -3211,6 +3349,18 @@ function getStageMetrics() {
   return { left: 0, top: 0, width: vw, height: vh, vw, vh };
 }
 
+function positionAudioPromptBar() {
+  if (!audioPromptBar || audioPromptBar.hidden) return;
+  const safe = readSafeAreaInsets();
+  let bottomPx = safe.bottom + 14;
+  if (mobileBarOpen) {
+    const dockRect = mobileDock.getBoundingClientRect();
+    const dockH = dockRect.height > 0 ? dockRect.height : (imeComposer.style.display === "flex" ? 104 : 52);
+    bottomPx = Math.max(bottomPx, safe.bottom + dockH + 14);
+  }
+  audioPromptBar.style.bottom = `${Math.round(bottomPx)}px`;
+}
+
 function positionToast() {
   const safe = readSafeAreaInsets();
   const st = getStageMetrics();
@@ -3228,6 +3378,14 @@ function positionToast() {
       bottomPx = Math.max(bottomPx, handoffClearance);
     } else {
       bottomPx = Math.max(bottomPx, safe.bottom + 84);
+    }
+  }
+  if (audioPromptBar && !audioPromptBar.hidden) {
+    const apRect = audioPromptBar.getBoundingClientRect();
+    if (apRect.height > 0) {
+      bottomPx = Math.max(bottomPx, Math.max(0, vh - apRect.top) + 12);
+    } else {
+      bottomPx = Math.max(bottomPx, safe.bottom + 56);
     }
   }
   const maxBottom = Math.max(24, vh - safe.top - 120);
@@ -3395,18 +3553,26 @@ function stopConnectionsForInactive({ keepEventSource = false } = {}) {
   reconnectBanner.style.display = "none";
   if (toolDrawerCtrl?.isOpen()) toolDrawerCtrl.setOpen(false);
   toolDrawerCtrl?.hideCopySyncHint();
-  desktopAudio.disable({ silent: true });
+  desktopAudio.disable({ silent: true, persist: false });
   void stopBuiltInVoice();
 }
 
+let lastLifecyclePayload = null;
+
 function applyLifecycle(payload = {}) {
+  lastLifecyclePayload = payload && typeof payload === "object" ? { ...payload } : null;
   const phase = String(payload.phase || "running");
   const willShutdown = Boolean(payload.willShutdown);
   const archive = payload.archive ? String(payload.archive) : null;
   const prevPhase = lifecyclePhase;
 
   lifecyclePhase = phase;
-  if (phase !== "running") releaseDesktopInput();
+  if (phase !== "running") {
+    releaseDesktopInput();
+    if (mobileBarOpen) setMobileBarOpen(false);
+    if (toolDrawerCtrl?.isOpen()) toolDrawerCtrl.setOpen(false);
+    toolDrawerCtrl?.hideCopySyncHint?.();
+  }
   lifecycleWillShutdown = willShutdown;
   if (archive) lifecycleArchive = archive;
   syncBootGuardSuppression();
@@ -3440,6 +3606,7 @@ function applyLifecycle(payload = {}) {
         showRetry: false,
       });
     }
+    toolDrawerCtrl?.syncSettingsUi?.();
     updateHud();
     return;
   }
@@ -3849,20 +4016,24 @@ function updateHud() {
     const audioOn = desktopAudio.isEnabled();
     const audioAvail = desktopAudio.isAvailable();
     const audioConn = desktopAudio.isConnected();
-    const voiceMute = desktopAudio.isMutedByVoice();
+    const audioPlaying = desktopAudio.isPlaying();
+    const voiceMute = desktopAudio.isMutedByVoice() || voiceActive;
     audioBtn.disabled = controlsDisabled || !audioAvail;
     audioBtn.style.display = audioAvail ? "" : "none";
-    audioBtn.className = audioOn ? "feature-on" : "secondary";
+    audioBtn.className = audioOn
+      ? "feature-on"
+      : (audioPlaying && !voiceMute ? "audio-playing-hint" : "secondary");
     audioBtn.textContent = audioOn ? (audioConn ? t("hud.audioOn") : t("hud.audioConnecting")) : t("hud.audioMuted");
     audioBtn.title = voiceMute
       ? t("hud.audioTitleMutedByVoice")
       : audioOn
         ? t("hud.audioTitleOn")
-        : t("hud.audioTitleOff");
+        : (audioPlaying ? t("hud.audioTitleOffPlaying") : t("hud.audioTitleOff"));
   }
   kbBtn.disabled = controlsDisabled;
   if (chatBtn) chatBtn.disabled = controlsDisabled;
   toolsBtn.disabled = controlsDisabled;
+  if (feedbackBtn) feedbackBtn.disabled = controlsDisabled;
   if (shutdownBtn) shutdownBtn.disabled = controlsDisabled;
   if (browserShutdownBtn) browserShutdownBtn.disabled = controlsDisabled;
   chatCtrl?.syncLifecycle();
@@ -3925,16 +4096,31 @@ function updateHud() {
     const audioOn = desktopAudio.isEnabled();
     const audioAvail = desktopAudio.isAvailable();
     const audioConn = desktopAudio.isConnected();
-    const voiceMute = desktopAudio.isMutedByVoice();
-    browserAudioBtn.hidden = !(runtimeMode.compactBar && audioAvail);
+    const audioPlaying = desktopAudio.isPlaying();
+    const voiceMute = desktopAudio.isMutedByVoice() || voiceActive;
+    browserAudioBtn.hidden = !audioAvail;
     browserAudioBtn.disabled = controlsDisabled || !audioAvail;
     browserAudioBtn.textContent = audioOn ? "🔊" : "🔇";
     browserAudioBtn.classList.toggle("active", audioOn);
+    browserAudioBtn.classList.toggle("audio-playing-hint", Boolean(!audioOn && audioPlaying && !voiceMute));
     browserAudioBtn.title = voiceMute
       ? t("hud.audioTitleMutedByVoice")
       : audioOn
         ? (audioConn ? t("hud.audioTitleOnShort") : t("hud.audioTitleConnecting"))
-        : t("hud.audioTitleOff");
+        : (audioPlaying ? t("hud.audioTitleOffPlaying") : t("hud.audioTitleOff"));
+  }
+  if (audioPromptBar) {
+    const anyBotWaitingNow = control && (waitingCount > 0 || interactiveWaitingCount > 0);
+    const reconnectingNow = reconnectBanner && reconnectBanner.style.display === "flex";
+    const showPrompt =
+      !isEmbed &&
+      !isWebView &&
+      !sessionExpired &&
+      !anyBotWaitingNow &&
+      !reconnectingNow &&
+      desktopAudio.shouldShowPrompt({ lifecycleRunning: lifecyclePhase === "running" });
+    audioPromptBar.hidden = !showPrompt;
+    if (showPrompt) positionAudioPromptBar();
   }
   if (browserKbBtn) {
     browserKbBtn.hidden = !runtimeMode.compactBar;
@@ -4681,6 +4867,17 @@ function connectEvents() {
       if (typeof applyBrowserBarState === "function") applyBrowserBarState(d);
     } catch {}
   });
+  es.addEventListener("audio_state", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (d && typeof d === "object") {
+        if (typeof d.audioAvailable === "boolean") desktopAudio.setAvailable(d.audioAvailable);
+        else if (typeof d.audio?.available === "boolean") desktopAudio.setAvailable(d.audio.available);
+        if (typeof d.audioPlaying === "boolean") desktopAudio.setPlaying(d.audioPlaying);
+        else if (typeof d.audio?.playing === "boolean") desktopAudio.setPlaying(d.audio.playing);
+      }
+    } catch {}
+  });
 }
 connectEvents();
 
@@ -4959,6 +5156,7 @@ async function setBrowserControl(wantUser, { fromAutoTakeover = false } = {}) {
   else if (!fromAutoTakeover) returnGraceUntil = 0;
   toggleBtn.disabled = true;
   handoffReturnBtn.disabled = true;
+  if (browserControlBtn) browserControlBtn.disabled = true;
   const p = (async () => {
     try {
       const res = await fetch(withTicket("./control"), {
@@ -5001,12 +5199,15 @@ async function setBrowserControl(wantUser, { fromAutoTakeover = false } = {}) {
       }
       return false;
     } finally {
-      toggleBtn.disabled = false;
-      handoffReturnBtn.disabled = false;
+      const dis = isLifecycleInactive() || lifecyclePhase === "saving";
+      toggleBtn.disabled = dis;
+      handoffReturnBtn.disabled = dis;
+      if (browserControlBtn) browserControlBtn.disabled = dis;
       if (wantUser) {
         takeoverInFlight = null;
         if (!control) releaseDesktopInput();
       }
+      updateHud();
     }
   })();
   if (wantUser) takeoverInFlight = p;
@@ -5230,8 +5431,13 @@ let pasteFallback = null;
 
 function isLocalInput(node) {
   if (!node || node === mobileInput || node === window) return false;
-  return node.isContentEditable || node.matches?.("input, textarea, select, [role='textbox'], button:not(#toggleBtn, #kbBtn, [data-remote-key]), a[href]") ||
-    toolDrawerCtrl?.containsTarget(node);
+  return node.isContentEditable || node.matches?.(
+    "input, textarea, select, [role='textbox'], " +
+    "button:not(#toggleBtn, #kbBtn, #browserControlBtn, #browserKbBtn, #audioBtn, #browserAudioBtn, " +
+    "#qualityBtn, #modeBtn, #directBtn, #zoomBtn, #fullscreenBtn, #browserFullscreenBtn, #landscapeBtn, " +
+    "#langToggleBtn, #browserLangBtn, #hudMenuBtn, #handoffReturnBtn, #audioPromptEnableBtn, #audioPromptDismissBtn, [data-remote-key]), " +
+    "a[href]"
+  ) || toolDrawerCtrl?.containsTarget(node);
 }
 
 function localUiHasFocus(target) {
@@ -6153,6 +6359,7 @@ function handleViewerSessionExpired({ fromVoice = false, showCard = false } = {}
   voiceReconnect.markSessionExpired();
   voiceActive = false;
   desktopAudio.setVoiceCopilotActive(false);
+  desktopAudio.disable({ silent: true, persist: false });
   stopVoiceVisionTimer();
   voice.stop({ preserveMute: true });
   if (voiceWs) {
@@ -6444,11 +6651,11 @@ function startBuiltInVoice({ preserveMute = false } = {}) {
     showToast(t("voice.noKeyToast"), 2600);
     return;
   }
-  desktopAudio.setVoiceCopilotActive(true);
-  voice.unlock();
   voiceUserStopped = false;
   voiceReconnect.beginSession();
   voiceActive = true;
+  desktopAudio.setVoiceCopilotActive(true);
+  voice.unlock();
   if (!preserveMute) voiceMuted = false;
   syncVoiceMuteUi();
   voiceStripCollapsed = false;
@@ -6576,6 +6783,7 @@ toolDrawerCtrl = createToolDrawerController({
   getAudioState: () => ({
     enabled: desktopAudio.isEnabled(),
     available: desktopAudio.isAvailable(),
+    playing: desktopAudio.isPlaying(),
     connected: desktopAudio.isConnected(),
     mutedByVoice: desktopAudio.isMutedByVoice(),
     voiceActive,
@@ -6586,6 +6794,7 @@ toolDrawerCtrl = createToolDrawerController({
     return false;
   },
   onAudioAvailability: (avail) => desktopAudio.setAvailable(avail),
+  onAudioPlaying: (playing) => desktopAudio.setPlaying(playing),
   isOverlayVisible: () => overlayRenderer.isVisible(),
   setOverlayVisible: (visible, opts) => setViewerOverlayVisible(visible, opts),
   getShortcutSettings: () => ({
@@ -6683,6 +6892,34 @@ browserAudioBtn?.addEventListener("click", () => {
   if (lifecyclePhase !== "running") return;
   desktopAudio.toggle();
 });
+
+audioPromptEnableBtn?.addEventListener("click", (evt) => {
+  evt.stopPropagation();
+  if (lifecyclePhase !== "running") return;
+  desktopAudio.enable();
+});
+
+audioPromptDismissBtn?.addEventListener("click", (evt) => {
+  evt.stopPropagation();
+  desktopAudio.dismissPrompt();
+});
+
+function isAudioControlTarget(target) {
+  if (!target || typeof target.closest !== "function") return false;
+  if (target.closest("#audioBtn, #browserAudioBtn, #audioPromptBar, #drawerAudioToggle, #voiceBtn, #barVoiceBtn")) return true;
+  const lbl = target.closest("label");
+  if (lbl && (lbl.htmlFor === "drawerAudioToggle" || lbl.querySelector?.("#drawerAudioToggle"))) return true;
+  return false;
+}
+
+function maybeUnlockPreferredAudioOnGesture(evt) {
+  if (lifecyclePhase !== "running" || isEmbed || isWebView || sessionExpired) return;
+  if (isAudioControlTarget(evt?.target)) return;
+  desktopAudio.handleUserGesture();
+}
+
+window.addEventListener("pointerdown", maybeUnlockPreferredAudioOnGesture, true);
+window.addEventListener("click", maybeUnlockPreferredAudioOnGesture, true);
 
 browserKbBtn?.addEventListener("click", () => {
   if (lifecyclePhase !== "running") return;
@@ -7218,10 +7455,15 @@ browserResSelect?.addEventListener("change", async () => {
     showToast(t("settings.resHotDone", { width: data.width, height: data.height }), 1800);
   } catch (err) {
     showToast(t("settings.resFailed", { error: err instanceof Error ? err.message : String(err) }), 2400);
+    syncBrowserBarHud(isLifecycleInactive() || lifecyclePhase === "saving");
   }
 });
-browserControlBtn?.addEventListener("click", () => {
+browserControlBtn?.addEventListener("click", (evt) => {
   if (lifecyclePhase !== "running") return;
+  const touchClick = evt.pointerType === "touch" || evt.sourceCapabilities?.firesTouchEvents ||
+    (!evt.pointerType && window.matchMedia("(pointer: coarse)").matches);
+  browserControlBtn.blur?.();
+  if (!control && !touchClick) focusDesktopInput();
   void setBrowserControl(!control);
 });
 
@@ -7231,6 +7473,9 @@ function handleViewerLangToggle() {
 }
 langToggleBtn?.addEventListener("click", handleViewerLangToggle);
 browserLangBtn?.addEventListener("click", handleViewerLangToggle);
+
+if (voiceStatusLabel && !voiceStatusLabel.textContent) voiceStatusLabel.textContent = t("voice.connecting");
+if (voiceCaption && !voiceCaption.textContent) voiceCaption.textContent = t("voice.captionPlaceholder");
 
 onViewerLangChange(() => {
   document.title = t("page.title");
@@ -7244,6 +7489,20 @@ onViewerLangChange(() => {
   }
   if (voiceStripCollapsed && voiceCollapseBtn) {
     voiceCollapseBtn.textContent = t("voice.collapseCaption");
+  }
+  if (lifecycleBackdrop && lifecycleBackdrop.style.display === "flex") {
+    if (sessionExpired) {
+      showLifecycleCard({
+        badgeText: t("lifecycle.badgeExpired"),
+        badgeClass: "offline",
+        title: t("lifecycle.titleExpired"),
+        desc: getSessionExpiredMessage(),
+        showRetry: true,
+        retryLabel: t("hud.sessionUnlock"),
+      });
+    } else if (lastLifecyclePayload && lifecyclePhase !== "running") {
+      applyLifecycle(lastLifecyclePayload);
+    }
   }
   if (liveInfo.providers.length > 0) populateVoiceProviders(liveInfo);
   updateHud();
@@ -7341,6 +7600,11 @@ void probeGatewayState().then((probe) => {
     }
     if (typeof probe.data.audioAvailable === "boolean") {
       desktopAudio.setAvailable(probe.data.audioAvailable);
+    }
+    if (typeof probe.data.audioPlaying === "boolean") {
+      desktopAudio.setPlaying(probe.data.audioPlaying);
+    } else if (typeof probe.data.audio?.playing === "boolean") {
+      desktopAudio.setPlaying(probe.data.audio.playing);
     }
     if (probe.data.runtimeMode && typeof probe.data.runtimeMode === "object") {
       applyRuntimeMode(probe.data.runtimeMode);

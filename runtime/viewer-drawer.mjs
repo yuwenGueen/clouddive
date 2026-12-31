@@ -156,6 +156,7 @@ export function createToolDrawerController({
   getAudioState,
   setAudioEnabled,
   onAudioAvailability,
+  onAudioPlaying,
   isOverlayVisible,
   setOverlayVisible,
   getShortcutSettings,
@@ -259,6 +260,7 @@ export function createToolDrawerController({
   const drawerLiveStatus = document.getElementById("drawerLiveStatus");
   const drawerAudioToggle = document.getElementById("drawerAudioToggle");
   const drawerAudioStatus = document.getElementById("drawerAudioStatus");
+  const drawerAudioBadge = document.getElementById("drawerAudioBadge");
   const drawerOverlayLocalToggle = document.getElementById("drawerOverlayLocalToggle");
   const drawerAutoOverlayServerToggle = document.getElementById("drawerAutoOverlayServerToggle");
   const drawerAutoReturnToggle = document.getElementById("drawerAutoReturnToggle");
@@ -346,6 +348,13 @@ export function createToolDrawerController({
   let previewObjectUrl = null;
   let previewCurrentText = "";
   let previewImgZoomed = false;
+  let termPristine = true;
+  let clipStatusPristine = true;
+  if (drawerTermExit && !drawerTermExit.textContent) drawerTermExit.textContent = t("term.ready");
+  if (drawerTermOut && !drawerTermOut.textContent) drawerTermOut.textContent = t("term.initialOut");
+  if (drawerClipStatus && !drawerClipStatus.textContent) drawerClipStatus.textContent = t("clip.statusDefault");
+  if (previewTitle && !previewTitle.textContent) previewTitle.textContent = t("files.previewTitle");
+  if (previewZoomBtn && !previewZoomBtn.textContent) previewZoomBtn.textContent = t("files.previewZoom2x");
   let clipHintTimer = null;
   let copySyncTimer = null;
   const clientPlatform = detectClientPlatform();
@@ -707,10 +716,38 @@ export function createToolDrawerController({
   }
 
   function syncAudioUi() {
-    const st = getAudioState?.() || { enabled: false, available: false, connected: false, mutedByVoice: false, voiceActive: false };
+    const st = getAudioState?.() || {
+      enabled: false,
+      available: false,
+      playing: false,
+      connected: false,
+      mutedByVoice: false,
+      voiceActive: false,
+    };
     if (drawerAudioToggle) {
       drawerAudioToggle.checked = Boolean(st.enabled);
       drawerAudioToggle.disabled = !st.available || getLifecyclePhase?.() !== "running";
+    }
+    if (drawerAudioBadge) {
+      if (!st.available) {
+        drawerAudioBadge.className = "drawer-pill warn";
+        drawerAudioBadge.textContent = t("settings.audioBadgeUnavailable");
+      } else if (st.voiceActive || st.mutedByVoice) {
+        drawerAudioBadge.className = "drawer-pill warn";
+        drawerAudioBadge.textContent = t("settings.audioBadgeVoicePaused");
+      } else if (st.enabled && st.connected) {
+        drawerAudioBadge.className = "drawer-pill ok";
+        drawerAudioBadge.textContent = t("settings.audioBadgeOn");
+      } else if (st.enabled) {
+        drawerAudioBadge.className = "drawer-pill";
+        drawerAudioBadge.textContent = t("settings.audioBadgeConnecting");
+      } else if (st.playing) {
+        drawerAudioBadge.className = "drawer-pill warn";
+        drawerAudioBadge.textContent = t("settings.audioBadgeSoundDetected");
+      } else {
+        drawerAudioBadge.className = "drawer-pill";
+        drawerAudioBadge.textContent = t("settings.audioBadgeMuted");
+      }
     }
     if (drawerAudioStatus) {
       if (!st.available) {
@@ -719,6 +756,8 @@ export function createToolDrawerController({
         drawerAudioStatus.textContent = t("settings.audioMutedByVoice");
       } else if (st.enabled) {
         drawerAudioStatus.textContent = st.connected ? t("settings.audioPlaying") : t("settings.audioConnecting");
+      } else if (st.playing) {
+        drawerAudioStatus.textContent = t("settings.audioMutedDetected");
       } else {
         drawerAudioStatus.textContent = t("settings.audioMuted");
       }
@@ -730,7 +769,10 @@ export function createToolDrawerController({
     applyViewerTheme(viewerThemeMode);
     syncLangPresetsUi();
     if (drawerOverlayLocalToggle) drawerOverlayLocalToggle.checked = Boolean(isOverlayVisible?.());
-    if (drawerAutoOverlayServerToggle) drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+    if (drawerAutoOverlayServerToggle) {
+      drawerAutoOverlayServerToggle.checked = serverAutoOverlay;
+      drawerAutoOverlayServerToggle.disabled = getLifecyclePhase?.() !== "running";
+    }
     if (drawerAutoReturnToggle) {
       drawerAutoReturnToggle.checked = serverAutoReturnMs > 0;
       drawerAutoReturnToggle.disabled = getLifecyclePhase?.() !== "running";
@@ -1047,7 +1089,7 @@ export function createToolDrawerController({
       s.audioEnabled === false
         ? t("settings.stateAudioOff")
         : s.audioAvailable
-          ? t("settings.stateAudioReady")
+          ? (s.audioPlaying || s.audio?.playing ? t("settings.stateAudioReadyPlaying") : t("settings.stateAudioReady"))
           : t("settings.stateAudioMissing"),
     );
     addRow(t("settings.stateDock"), s.hideDock ? t("settings.stateDockHidden") : t("settings.stateDockShown"));
@@ -1130,6 +1172,8 @@ export function createToolDrawerController({
     if (typeof data.resolutionSwitchable === "boolean") resolutionSwitchable = data.resolutionSwitchable;
     if (typeof data.displayBackend === "string" && data.displayBackend) displayBackend = data.displayBackend;
     if (typeof data.audioAvailable === "boolean") onAudioAvailability?.(data.audioAvailable);
+    if (typeof data.audioPlaying === "boolean") onAudioPlaying?.(data.audioPlaying);
+    else if (typeof data.audio?.playing === "boolean") onAudioPlaying?.(data.audio.playing);
     if (data.selfShutdown && typeof data.selfShutdown === "object") {
       selfShutdownInfo = { ...data.selfShutdown };
     }
@@ -1633,6 +1677,11 @@ export function createToolDrawerController({
   for (const el of [feedbackBodyInput, feedbackTitleInput]) {
     el?.addEventListener("keydown", (e) => {
       e.stopPropagation();
+      if (e.key === "Escape" && !e.isComposing) {
+        e.preventDefault();
+        closeFeedbackModal();
+        return;
+      }
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
         e.preventDefault();
         void handleFeedbackSubmit();
@@ -2251,7 +2300,10 @@ export function createToolDrawerController({
 
   async function pullCloudClipboard({ autoCopy = true, notifyToast = true } = {}) {
     if (drawerClipPullBtn) drawerClipPullBtn.disabled = true;
-    if (drawerClipStatus) drawerClipStatus.textContent = t("clip.pulling");
+    if (drawerClipStatus) {
+      clipStatusPristine = false;
+      drawerClipStatus.textContent = t("clip.pulling");
+    }
     try {
       const res = await fetch(withTicket("./clipboard"), { cache: "no-store" });
       const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
@@ -2305,7 +2357,10 @@ export function createToolDrawerController({
     const text = drawerClipText ? drawerClipText.value : "";
     if (drawerClipPushBtn) drawerClipPushBtn.disabled = true;
     if (drawerClipPushPasteBtn) drawerClipPushPasteBtn.disabled = true;
-    if (drawerClipStatus) drawerClipStatus.textContent = paste ? t("clip.pushingPaste") : t("clip.pushing");
+    if (drawerClipStatus) {
+      clipStatusPristine = false;
+      drawerClipStatus.textContent = paste ? t("clip.pushingPaste") : t("clip.pushing");
+    }
     try {
       if (paste && typeof ensureUserControl === "function") {
         await ensureUserControl();
@@ -2364,6 +2419,7 @@ export function createToolDrawerController({
     }
     drawerCmdHistIdx = drawerCmdHistory.length;
     drawerCmdRunBtn.disabled = true;
+    termPristine = false;
     drawerTermExit.className = "";
     drawerTermExit.textContent = t("term.running");
     drawerTermDuration.textContent = "";
@@ -2583,6 +2639,7 @@ export function createToolDrawerController({
     }
   });
   isolateElementEvents(previewBackdrop, closePreviewModal);
+  isolateElementEvents(feedbackBackdrop, closeFeedbackModal);
   isolateElementEvents(shutdownBackdrop, closeShutdownModal);
   isolateElementEvents(clipSyncHint, hideCopySyncHint);
 
@@ -2977,9 +3034,27 @@ export function createToolDrawerController({
 
   onViewerLangChange(() => {
     syncSettingsUi();
+    if (termPristine) {
+      if (drawerTermExit) drawerTermExit.textContent = t("term.ready");
+      if (drawerTermOut) drawerTermOut.textContent = t("term.initialOut");
+    }
+    if (clipStatusPristine && drawerClipStatus) {
+      drawerClipStatus.textContent = t("clip.statusDefault");
+    }
+    if (!previewOpen && previewTitle) {
+      previewTitle.textContent = t("files.previewTitle");
+    }
+    if (previewZoomBtn) {
+      previewZoomBtn.textContent = previewImgZoomed ? t("files.previewZoomFit") : t("files.previewZoom2x");
+    }
     if (lastGatewayState) renderStateGrid(lastGatewayState);
     if (feedbackMeta) syncFeedbackMetaUi();
-    if (shutdownOpen) renderShutdownModalState({ errorText: shutdownModalError?.textContent || "" });
+    if (shutdownOpen) {
+      renderShutdownModalState({
+        errorText: shutdownModalError?.textContent || "",
+        showSkipSave: Boolean(shutdownSkipSaveBtn && !shutdownSkipSaveBtn.hidden),
+      });
+    }
     if (lastFilesListing) renderFileList(lastFilesListing);
   });
 
@@ -3066,6 +3141,7 @@ export function createToolDrawerController({
         syncSettingsUi();
       }
     },
+    syncAudioUi,
     syncSettingsUi,
     refreshState,
   };

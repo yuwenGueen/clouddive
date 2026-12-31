@@ -1693,3 +1693,83 @@ test("modal pointer_intercepted_modal: immediate recovery hint, fast stop on rep
     assert.doesNotMatch(JSON.stringify(requests), /SecretModalToken99/);
   }
 });
+
+test("clickStrategy 'hover_reveal' passes through chat-agent tool receipts and batch step results without filtering", async () => {
+  const requests = [];
+  const emittedSteps = [];
+  let turn = 0;
+  const agent = createChatAgent({
+    chatSecrets: { getResolvedConfig: () => ({ configured: true, model: "qwen-max", baseUrl: "https://example.test" }), getSecretValues: () => [] },
+    executeTool: async (_name, args) => {
+      if (args.action === "click") {
+        return {
+          exitCode: 0,
+          result: {
+            ok: true,
+            action: "click",
+            target: "ref:12",
+            clickStrategy: "hover_reveal",
+            url: "https://app.example.test/list",
+          },
+        };
+      }
+      return {
+        exitCode: 0,
+        result: {
+          ok: true,
+          action: "batch",
+          completedSteps: 1,
+          totalSteps: 1,
+          succeededSteps: 1,
+          failedSteps: 0,
+          results: [{ step: 1, action: "click", ok: true, ms: 120, target: "ref:12", clickStrategy: "hover_reveal" }],
+        },
+      };
+    },
+    fetchImpl: async (_, { body }) => {
+      requests.push(JSON.parse(body).messages);
+      turn += 1;
+      if (turn === 1) {
+        return Response.json({
+          choices: [{
+            message: {
+              tool_calls: [{
+                id: "hr_click_1",
+                type: "function",
+                function: { name: "browser", arguments: JSON.stringify({ action: "click", ref: 12 }) },
+              }],
+            },
+          }],
+        });
+      }
+      if (turn === 2) {
+        return Response.json({
+          choices: [{
+            message: {
+              tool_calls: [{
+                id: "hr_batch_1",
+                type: "function",
+                function: { name: "browser", arguments: JSON.stringify({ action: "batch", steps: [{ action: "click", ref: 12 }] }) },
+              }],
+            },
+          }],
+        });
+      }
+      return Response.json({ choices: [{ message: { content: "done" } }] });
+    },
+  });
+
+  await agent.sendMessage({
+    message: "点击行内按钮",
+    emit: (ev, data) => {
+      if (ev === "tool_result") emittedSteps.push(data);
+    },
+  });
+
+  assert.equal(emittedSteps.length, 2);
+  assert.equal(emittedSteps[0].clickStrategy, "hover_reveal");
+  const singleModelReceipt = JSON.parse(requests[1].at(-1).content);
+  assert.equal(singleModelReceipt.clickStrategy, "hover_reveal");
+  const batchModelReceipt = JSON.parse(requests[2].at(-1).content);
+  assert.equal(batchModelReceipt.results[0].clickStrategy, "hover_reveal");
+});
