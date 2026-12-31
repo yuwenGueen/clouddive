@@ -1,20 +1,15 @@
 # CloudDive — Single-Node Standalone Docker Compose
 #
-# Quick start (auto-detects CPU/RAM profile, generates 0600 .env token & opens Viewer):
-#   ./docker/deploy.sh up
-#   # China mirror (CNB Docker Registry):
-#   ./docker/deploy.sh up --mirror cnb
-#
-# Manual start:
-#   cp docker/.env.example .env && chmod 600 .env
-#   # Set CLOUDDIVE_API_TOKEN (min 16 chars) in .env, then run:
+# Zero-config start (auto-generates token outside /workspace, auto-picks standard/lite):
 #   docker compose up -d
+#   docker exec clouddive clouddive-viewer
 #
-# Mint a 30-minute signed Viewer URL:
-#   ./docker/deploy.sh viewer
+# Or use the guided helper (writes 0600 .env, supports --mirror cnb, --url https://...):
+#   ./docker/deploy.sh up
 
 services:
   clouddive:
+    container_name: ${CLOUDDIVE_CONTAINER_NAME:-clouddive}
     # Default public image (GHCR). Pin a release tag like :v1.0.0 or use :latest.
     # China mirror (CNB): docker.cnb.cool/yuwen-gueen/clouddive:latest
     image: ${CLOUDDIVE_IMAGE:-ghcr.io/yuwengueen/clouddive:latest}
@@ -32,44 +27,34 @@ services:
     environment:
       CLOUDDIVE_BACKEND: "docker"
       CLOUDDIVE_EPHEMERAL: "${CLOUDDIVE_EPHEMERAL:-1}"
-      CLOUDDIVE_API_TOKEN: "${CLOUDDIVE_API_TOKEN:?Set CLOUDDIVE_API_TOKEN (min 16 chars) in .env or shell environment}"
-      CLOUDDIVE_PROFILE: "${CLOUDDIVE_PROFILE:-standard}"
+      # Leave blank to auto-generate and persist a strong token in /var/lib/clouddive (outside /workspace):
+      CLOUDDIVE_API_TOKEN: "${CLOUDDIVE_API_TOKEN:-}"
+      # Leave blank to auto-detect (<=4C or <6GiB -> lite, else standard), or pin standard|lite:
+      CLOUDDIVE_PROFILE: "${CLOUDDIVE_PROFILE:-}"
       CLOUDDIVE_DESKTOP_SLEEP_MS: "${CLOUDDIVE_DESKTOP_SLEEP_MS:-30m}"
       CLOUDDIVE_IDLE_TIMEOUT_MS: "${CLOUDDIVE_IDLE_TIMEOUT_MS:-0}"
       # Leave empty to follow CLOUDDIVE_PROFILE (standard=1920x1080, lite=1280x800), or pin e.g. 1920x1080:
       CLOUDDIVE_RESOLUTION: "${CLOUDDIVE_RESOLUTION:-}"
-      # Desktop OS & Chrome locale/timezone (locked at boot, independent of Viewer UI language):
       CLOUDDIVE_TZ: "${CLOUDDIVE_TZ:-auto}"
       CLOUDDIVE_LANG: "${CLOUDDIVE_LANG:-auto}"
       CLOUDDIVE_HIDE_DOCK: "${CLOUDDIVE_HIDE_DOCK:-0}"
       CLOUDDIVE_AUTO_OVERLAY: "${CLOUDDIVE_AUTO_OVERLAY:-1}"
-      # Optional display/audio knobs:
+      # Optional display/audio/privilege-drop knobs:
       # CLOUDDIVE_DISPLAY_BACKEND: "auto" # auto | xtigervnc | xvfb
       # CLOUDDIVE_AUDIO: "1"              # 1 (on-demand zero-viewer zero-CPU) | 0
-      # Optional non-root desktop privilege drop hardening:
       # CLOUDDIVE_DROP_PRIVILEGES: "1"
       # CLOUDDIVE_DESKTOP_USER: "clouddive"
       # CLOUDDIVE_ALLOW_SUDO: "0"
     volumes:
       - clouddive-workspace:/workspace
-    command:
-      - /bin/bash
-      - -lc
-      - |
-        set -euo pipefail
-        /usr/local/bin/clouddive-boot
-        srv_pid="$$(cat /tmp/clouddive/server.pid)"
-        trap 'kill -TERM "$$srv_pid" 2>/dev/null || true; for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$$srv_pid" 2>/dev/null || break; sleep 0.2; done; exit 0' TERM INT
-        tail -n +1 -f /tmp/clouddive/server.log &
-        tail_pid=$$!
-        while kill -0 "$$srv_pid" 2>/dev/null; do sleep 1; done
-        kill "$$tail_pid" 2>/dev/null || true
+      - clouddive-state:/var/lib/clouddive
     healthcheck:
       test: ["CMD-SHELL", "curl --noproxy '*' -fsS http://127.0.0.1:18866/health | grep -q '\"ready\":true'"]
       interval: 10s
       timeout: 5s
       retries: 18
-      start_period: 20s
+      start_period: 25s
 
 volumes:
   clouddive-workspace:
+  clouddive-state:

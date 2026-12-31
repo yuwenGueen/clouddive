@@ -46,22 +46,20 @@ If only creation permission is missing, paste an existing private runtime repo U
 
 After setup, open your desktop with `clouddive up && clouddive viewer --window`. Enter one DashScope, Zhipu, OpenAI or Gemini key in Viewer settings for both AI chat and 🎙️ live voice, subject to model access. Run `clouddive down` to save and shut down.
 
-## Self-Hosted Docker (VPS / Local Linux / macOS)
+## Self-Hosted Docker (One-Line Start, VPS / Local Linux / macOS)
 
-Run a single-user desktop on your own Docker host with local `/workspace` persistence, auto `lite` preset on low-spec hosts (`<=4C` or `<6 GiB` RAM: `1280x800`, 20fps cap, low-memory Chrome), and idle desktop sleep (`30m` default, instant wake on demand).
-
-```sh
-git clone https://github.com/yuwenGueen/clouddive.git && cd clouddive
-./docker/deploy.sh up                 # Global GHCR (use `--mirror cnb` in China)
-./docker/deploy.sh viewer             # Mint a 30-min Viewer link anytime
-```
-
-Expose remotely over HTTPS with [`docker/Caddyfile.example`](docker/Caddyfile.example) (port `18866` binds to `127.0.0.1` only), then connect the CLI or MCP from any machine:
+Start a single-user desktop with one command — no `git clone`, no token setup needed. Auto-generates a root-only token outside `/workspace`, picks `lite` on low-spec hosts (`<=4C` or `<6 GiB` RAM: `1280x800`, 20fps cap), and sleeps the desktop after `30m` idle (wakes on demand).
 
 ```sh
-clouddive init --backend docker --docker-url https://<your-domain> --api-token <token-from-.env>
-clouddive up && clouddive viewer --window
+# Global (GHCR) — China mirror: docker.cnb.cool/yuwen-gueen/clouddive:latest
+docker run -d --name clouddive --init --shm-size=1g -p 127.0.0.1:18866:18866 -v clouddive-workspace:/workspace ghcr.io/yuwengueen/clouddive:latest
+
+# Open the 30-min Viewer link (or mint a fresh link anytime)
+docker logs clouddive
+docker exec clouddive clouddive-viewer
 ```
+
+For Compose management (`./docker/deploy.sh up`), remote HTTPS with [`docker/Caddyfile.example`](docker/Caddyfile.example), or connecting local CLI/MCP (`clouddive init --backend docker`), see [advanced setup](docs/advanced-setup.md).
 
 ## Level 2 · Ask an AI agent
 

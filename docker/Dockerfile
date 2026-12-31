@@ -191,10 +191,10 @@ WORKDIR /workspace
 COPY docker/desktop-defaults/ /opt/clouddive/desktop-defaults/
 COPY runtime/ /opt/clouddive/runtime/
 COPY docs/brand/clouddive-mark.svg /opt/clouddive/docs/brand/clouddive-mark.svg
-RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
+RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run /var/lib/clouddive \
              /workspace/downloads /workspace/.clouddive/chrome \
              /workspace/.clouddive/local/bin /workspace/.clouddive/config \
-    && chmod 700 /tmp/clouddive-run \
+    && chmod 700 /tmp/clouddive-run /var/lib/clouddive \
     && install -d -m 755 /etc/opt/chrome/policies/managed \
     && CLOUDDIVE_SEARCH_ENGINE=baidu CLOUDDIVE_CHROME_TRANSLATE=0 \
        node /opt/clouddive/runtime/desktop-env.mjs --write-chrome-policy /etc/opt/chrome/policies/managed/clouddive.json \
@@ -215,6 +215,8 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
     && ln -sfn /usr/share/novnc/core /opt/clouddive/runtime/viewer/core \
     && ln -sfn /usr/share/novnc/vendor /opt/clouddive/runtime/viewer/vendor \
     && chmod +x /opt/clouddive/runtime/boot.sh \
+                /opt/clouddive/runtime/docker-entrypoint.sh \
+                /opt/clouddive/runtime/docker-viewer.sh \
                 /opt/clouddive/runtime/desktop-session.sh \
                 /opt/clouddive/runtime/endstage-save.sh \
                 /opt/clouddive/runtime/server.mjs \
@@ -235,7 +237,9 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run \
                 /opt/clouddive/runtime/state.py \
                 /opt/clouddive/runtime/packages.py \
                 /opt/clouddive/runtime/automation/daemon.py \
-    && ln -sfn /opt/clouddive/runtime/boot.sh /usr/local/bin/clouddive-boot
+    && ln -sfn /opt/clouddive/runtime/boot.sh /usr/local/bin/clouddive-boot \
+    && ln -sfn /opt/clouddive/runtime/docker-entrypoint.sh /usr/local/bin/clouddive-entrypoint \
+    && ln -sfn /opt/clouddive/runtime/docker-viewer.sh /usr/local/bin/clouddive-viewer
 
 # Build-time verification of all desktop, IME, and clean-room runtime modules
 RUN node -v | grep -q '^v22\.' \
@@ -280,6 +284,11 @@ RUN node -v | grep -q '^v22\.' \
     && node --check /opt/clouddive/runtime/viewer-audio.mjs \
     && node --check /opt/clouddive/runtime/resolution.mjs \
     && test -x /usr/local/bin/clouddive-boot \
+    && test -x /usr/local/bin/clouddive-entrypoint \
+    && test -x /usr/local/bin/clouddive-viewer \
+    && test -d /var/lib/clouddive \
+    && test "$(stat -c %a /var/lib/clouddive)" = "700" \
+    && runuser -u clouddive -- test ! -r /var/lib/clouddive \
     && bash -n /usr/local/bin/clouddive-chrome \
     && node --check /opt/clouddive/runtime/stream.mjs \
     && node --check /opt/clouddive/runtime/audio-stream.mjs \
@@ -300,6 +309,8 @@ RUN node -v | grep -q '^v22\.' \
          /opt/clouddive/runtime/automation/desktop_engine.py \
          /opt/clouddive/runtime/automation/daemon.py \
     && bash -n /opt/clouddive/runtime/boot.sh \
+    && bash -n /opt/clouddive/runtime/docker-entrypoint.sh \
+    && bash -n /opt/clouddive/runtime/docker-viewer.sh \
     && bash -n /opt/clouddive/runtime/desktop-session.sh \
     && bash -n /opt/clouddive/runtime/endstage-save.sh \
     && test -f /opt/clouddive/runtime/viewer/core/rfb.js \
@@ -338,3 +349,8 @@ RUN node -v | grep -q '^v22\.' \
     '
 
 EXPOSE 18866
+
+HEALTHCHECK --interval=10s --timeout=5s --start-period=25s --retries=18 \
+  CMD curl --noproxy '*' -fsS "http://127.0.0.1:${CLOUDDIVE_PORT:-18866}/health" | grep -q '"ready":true'
+
+CMD ["/usr/local/bin/clouddive-entrypoint"]

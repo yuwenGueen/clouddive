@@ -33,6 +33,8 @@ const SERVER_SCRIPT = join(RUNTIME_DIR, "server.mjs");
 const DESKTOP_ENV_SCRIPT = join(RUNTIME_DIR, "desktop-env.mjs");
 const RESOLUTION_SCRIPT = join(RUNTIME_DIR, "resolution.mjs");
 const SESSION_SCRIPT = join(RUNTIME_DIR, "desktop-session.sh");
+const ENTRYPOINT_SCRIPT = join(RUNTIME_DIR, "docker-entrypoint.sh");
+const VIEWER_SCRIPT = join(RUNTIME_DIR, "docker-viewer.sh");
 const DEPLOY_SCRIPT = join(ROOT, "docker", "deploy.sh");
 
 function makeTempDir(t, prefix = "cd-docker-standalone-") {
@@ -599,10 +601,217 @@ test("VERSION sync script, deployment examples, and dual-platform Tag release CI
   assert.ok(ghYml.includes("gh release create"));
   assert.equal(ghYml.toLowerCase().includes("yuwengueen"), false, "GHCR workflow must not hardcode owner");
 
-  // Verify .cnb.yml supports v* tag_push + VERSION injection
+  // Verify .cnb.yml supports v* tag_push + VERSION injection + entrypoint/viewer checks
   const cnbYml = readFileSync(join(ROOT, ".cnb.yml"), "utf8");
   assert.ok(cnbYml.includes('"v*":'));
   assert.ok(cnbYml.includes("tag_push:"));
   assert.ok(cnbYml.includes("CLOUDDIVE_VERSION="));
   assert.ok(cnbYml.includes("CNB_EVENT"));
+  assert.ok(cnbYml.includes("test -x /usr/local/bin/clouddive-entrypoint"));
+  assert.ok(cnbYml.includes("test -x /usr/local/bin/clouddive-viewer"));
+  assert.ok(ghYml.includes("test -x /usr/local/bin/clouddive-entrypoint"));
+  assert.ok(ghYml.includes("test -x /usr/local/bin/clouddive-viewer"));
+
+  // Verify Dockerfile uses CMD (never ENTRYPOINT), HEALTHCHECK, 0700 /var/lib/clouddive, and symlinks
+  const dockerfile = readFileSync(join(ROOT, "docker", "Dockerfile"), "utf8");
+  assert.match(dockerfile, /^CMD \["\/usr\/local\/bin\/clouddive-entrypoint"\]$/m);
+  assert.doesNotMatch(dockerfile, /^ENTRYPOINT\b/m, "Dockerfile must use CMD, not ENTRYPOINT");
+  assert.match(dockerfile, /^HEALTHCHECK\b/m);
+  assert.ok(dockerfile.includes("/var/lib/clouddive"));
+  assert.ok(dockerfile.includes("/usr/local/bin/clouddive-entrypoint"));
+  assert.ok(dockerfile.includes("/usr/local/bin/clouddive-viewer"));
+
+  // Verify docker-compose.yml has zero inline command override and allows empty CLOUDDIVE_API_TOKEN
+  const composeYml = readFileSync(join(ROOT, "docker-compose.yml"), "utf8");
+  assert.doesNotMatch(composeYml, /^\s*command:/m, "docker-compose.yml should use image default CMD");
+  assert.ok(composeYml.includes('CLOUDDIVE_API_TOKEN: "${CLOUDDIVE_API_TOKEN:-}"'));
+});
+
+test("docker-entrypoint.sh & docker-viewer.sh: auto profile, root-only token persistence, zero leak, Viewer link & SIGTERM", async (t) => {
+  const tmp = makeTempDir(t, "cd-entrypoint-");
+  const wsDir = join(tmp, "workspace");
+  const tokenDir = join(tmp, "var-lib-clouddive");
+  const stateDir = join(tmp, "state");
+  mkdirSync(wsDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+
+  // 1. Refuses token dir inside /workspace
+  const badTokenDir = await execFileAsync("bash", [ENTRYPOINT_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      CLOUDDIVE_WORKSPACE: wsDir,
+      CLOUDDIVE_TOKEN_DIR: join(wsDir, ".secrets"),
+      CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT: "1",
+    },
+    encoding: "utf8",
+  }).then(
+    () => ({ ok: true }),
+    (err) => ({ ok: false, stderr: String(err.stderr || "") }),
+  );
+  assert.equal(badTokenDir.ok, false);
+  assert.match(badTokenDir.stderr, /must not be inside/);
+
+  // 2. Rejects short explicit CLOUDDIVE_API_TOKEN (<16 chars)
+  const shortTok = await execFileAsync("bash", [ENTRYPOINT_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      CLOUDDIVE_WORKSPACE: wsDir,
+      CLOUDDIVE_TOKEN_DIR: tokenDir,
+      CLOUDDIVE_API_TOKEN: "too-short",
+      CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT: "1",
+    },
+    encoding: "utf8",
+  }).then(
+    () => ({ ok: true }),
+    (err) => ({ ok: false, stderr: String(err.stderr || "") }),
+  );
+  assert.equal(shortTok.ok, false);
+  assert.match(shortTok.stderr, /at least 16/);
+
+  // 3. Full run against mock boot + mock HTTP /viewer-ticket server
+  const port = await getFreePort();
+  let lastAuthHeader = "";
+  const mockSrv = createServer((req, res) => {
+    if (req.url === "/viewer-ticket" && req.method === "POST") {
+      lastAuthHeader = String(req.headers.authorization || "");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, viewerPath: "/viewer/index.html?ticket=v1.ep.mock" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockSrv.listen(port, "127.0.0.1", r));
+  t.after(() => mockSrv.close());
+
+  const bootCapture = join(tmp, "boot-env.txt");
+  const fakeBoot = join(tmp, "fake-boot.sh");
+  writeFileSync(
+    fakeBoot,
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf 'BACKEND=%s\\nEPHEMERAL=%s\\nSLEEP=%s\\nPROFILE=%s\\nTOKEN_LEN=%s\\n' \\
+  "$CLOUDDIVE_BACKEND" "$CLOUDDIVE_EPHEMERAL" "$CLOUDDIVE_DESKTOP_SLEEP_MS" "$CLOUDDIVE_PROFILE" "\${#CLOUDDIVE_API_TOKEN}" > "${bootCapture}"
+`,
+  );
+  chmodSync(fakeBoot, 0o755);
+
+  // First boot with cgroup v2 indicating 2 CPUs / 2 GiB RAM -> auto lite + auto-generated 48-char token
+  const cgCpu = join(tmp, "cpu.max");
+  const cgMem = join(tmp, "memory.max");
+  writeFileSync(cgCpu, "200000 100000\n");
+  writeFileSync(cgMem, `${2 * 1024 * 1024 * 1024}\n`);
+
+  const run1 = await execFileAsync("bash", [ENTRYPOINT_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_WORKSPACE: wsDir,
+      CLOUDDIVE_TOKEN_DIR: tokenDir,
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_BOOT_BIN: fakeBoot,
+      CLOUDDIVE_VIEWER_BIN: VIEWER_SCRIPT,
+      CLOUDDIVE_CGROUP_V2_CPU_MAX: cgCpu,
+      CLOUDDIVE_CGROUP_V2_MEM_MAX: cgMem,
+      CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT: "1",
+    },
+    encoding: "utf8",
+  });
+
+  assert.equal(statSync(tokenDir).mode & 0o777, 0o700, "token dir must be 0700");
+  const persistFile = join(tokenDir, "api-token");
+  const activeFile = join(tokenDir, "active-token");
+  assert.equal(statSync(persistFile).mode & 0o777, 0o600, "api-token must be 0600");
+  assert.equal(statSync(activeFile).mode & 0o777, 0o600, "active-token must be 0600");
+  const generatedToken = readFileSync(persistFile, "utf8").trim();
+  assert.match(generatedToken, /^[0-9a-f]{48}$/);
+  assert.equal(readFileSync(activeFile, "utf8").trim(), generatedToken);
+  assert.equal(lastAuthHeader, `Bearer ${generatedToken}`);
+  assert.equal(run1.stdout.includes(generatedToken), false, "entrypoint logs must never print raw token");
+  assert.equal(run1.stderr.includes(generatedToken), false);
+  assert.match(run1.stdout, /profile=lite/);
+  assert.match(run1.stdout, /token=generated/);
+  assert.ok(run1.stdout.includes(`http://127.0.0.1:${port}/viewer/index.html?ticket=v1.ep.mock`));
+  assert.ok(run1.stdout.includes("docker exec clouddive clouddive-viewer"));
+
+  const bootEnv1 = readFileSync(bootCapture, "utf8");
+  assert.match(bootEnv1, /^BACKEND=docker$/m);
+  assert.match(bootEnv1, /^EPHEMERAL=1$/m);
+  assert.match(bootEnv1, /^SLEEP=30m$/m);
+  assert.match(bootEnv1, /^PROFILE=lite$/m);
+  assert.match(bootEnv1, /^TOKEN_LEN=48$/m);
+
+  // Second boot without token reuses persisted token & auto-selects standard on 8C/16GiB
+  const run2 = await execFileAsync("bash", [ENTRYPOINT_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_WORKSPACE: wsDir,
+      CLOUDDIVE_TOKEN_DIR: tokenDir,
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_BOOT_BIN: fakeBoot,
+      CLOUDDIVE_VIEWER_BIN: VIEWER_SCRIPT,
+      CLOUDDIVE_ENTRYPOINT_DETECT_CPUS: "8",
+      CLOUDDIVE_ENTRYPOINT_DETECT_MEM_MB: "16384",
+      CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT: "1",
+    },
+    encoding: "utf8",
+  });
+  assert.equal(readFileSync(persistFile, "utf8").trim(), generatedToken, "persisted token must survive restarts");
+  assert.match(run2.stdout, /profile=standard/);
+  assert.match(run2.stdout, /token=persisted/);
+  assert.equal(run2.stdout.includes(generatedToken), false);
+
+  // docker-viewer.sh standalone call with --url override
+  const vOut = await execFileAsync("bash", [VIEWER_SCRIPT, "--url", "https://desk.example.com/"], {
+    env: { PATH: process.env.PATH, CLOUDDIVE_PORT: String(port), CLOUDDIVE_TOKEN_DIR: tokenDir },
+    encoding: "utf8",
+  });
+  assert.equal(vOut.stdout.trim(), "https://desk.example.com/viewer/index.html?ticket=v1.ep.mock");
+  assert.equal(lastAuthHeader, `Bearer ${generatedToken}`);
+
+  // 4. Foreground mode gracefully forwards SIGTERM to server.pid
+  const fgState = join(tmp, "fg-state");
+  mkdirSync(fgState, { recursive: true });
+  const sigFlag = join(tmp, "server-got-term");
+  const fgBoot = join(tmp, "fg-boot.sh");
+  writeFileSync(
+    fgBoot,
+    `#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${fgState}"
+bash -c 'trap "touch \\"${sigFlag}\\"; exit 0" TERM INT; while true; do sleep 0.2; done' </dev/null >>"${fgState}/server.log" 2>&1 &
+echo $! > "${fgState}/server.pid"
+`,
+  );
+  chmodSync(fgBoot, 0o755);
+
+  const fgChild = spawn("bash", [ENTRYPOINT_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_WORKSPACE: wsDir,
+      CLOUDDIVE_TOKEN_DIR: tokenDir,
+      CLOUDDIVE_STATE_DIR: fgState,
+      CLOUDDIVE_BOOT_BIN: fgBoot,
+      CLOUDDIVE_VIEWER_BIN: VIEWER_SCRIPT,
+      CLOUDDIVE_ENTRYPOINT_DETECT_CPUS: "8",
+      CLOUDDIVE_ENTRYPOINT_DETECT_MEM_MB: "16384",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    try { fgChild.kill("SIGKILL"); } catch {}
+  });
+  let fgOut = "";
+  fgChild.stdout.on("data", (d) => (fgOut += d.toString()));
+  for (let i = 0; i < 40; i++) {
+    if (fgOut.includes("CloudDive ready")) break;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  assert.match(fgOut, /CloudDive ready/);
+  fgChild.kill("SIGTERM");
+  const exitCode = await new Promise((resolve) => fgChild.once("exit", (c) => resolve(c)));
+  assert.equal(exitCode, 0);
+  assert.equal(existsSync(sigFlag), true, "entrypoint must forward SIGTERM cleanly to server.pid");
 });
