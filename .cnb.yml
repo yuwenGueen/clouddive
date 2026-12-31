@@ -194,7 +194,7 @@ main:
                 assert.ok(srv.includes(\"/viewer/chat/models\"), \"missing /viewer/chat/models route\");
                 assert.ok(srv.includes(\"dispatchBrowserBatch\"), \"missing dispatchBrowserBatch\");
                 assert.ok(srv.includes(\"CLOUDDIVE_CDP_IDLE_DETACH_MS\"), \"missing CLOUDDIVE_CDP_IDLE_DETACH_MS\");
-                assert.ok(srv.includes(\"Path=/;\"), \"missing Path=/ viewer cookie\");
+                assert.ok(srv.includes(\"Path=\") && srv.includes(\"cookiePath\"), \"missing scoped viewer cookie Path\");
                 const sess = readFileSync(\"/opt/clouddive/runtime/desktop-session.sh\", \"utf8\");
                 assert.ok(sess.includes(\"ensure-audio)\"), \"missing ensure-audio subcommand\");
                 const dock = readFileSync(\"/opt/clouddive/desktop-defaults/tint2/tint2rc\", \"utf8\");
