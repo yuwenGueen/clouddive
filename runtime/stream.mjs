@@ -14,7 +14,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
+import { buildPrivilegeDropCommand, parseProfileSetting } from "./desktop-env.mjs";
 import { DEFAULT_HEIGHT, DEFAULT_WIDTH, PRESET_RESOLUTIONS, detectCpuCount, detectEffectiveCpuCount } from "./resolution.mjs";
 
 export const FRAME_H264_KEY = 0x01;
@@ -45,7 +45,8 @@ export function normalizeFpsMode(raw) {
 }
 
 /**
- * Match H.264 stream frame rate to effective container CPU quota and resolution:
+ * Match H.264 stream frame rate to effective container CPU quota, resource profile, and resolution:
+ * - lite / lowMem profile: capped at 20fps (prevents 4 vCPU software x264 overload)
  * - >1080p (e.g. 1920x1200, 2560x1440): >=8C -> 30fps, <=4C -> 20fps
  * - <=1080p: >=16C -> 60fps, >=4C -> 30fps, <=2C -> 20fps
  */
@@ -54,7 +55,19 @@ export function resolveAdaptiveH264Fps({
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
   env = process.env,
+  lowMem = undefined,
+  profile = undefined,
 } = {}) {
+  const effectiveLowMem =
+    lowMem !== undefined
+      ? Boolean(lowMem)
+      : profile !== undefined
+        ? parseProfileSetting(profile, false).lowMem
+        : parseProfileSetting(
+            env?.CLOUDDIVE_PROFILE ?? env?.DESK_PROFILE,
+            env?.CLOUDDIVE_LOW_MEM ?? env?.DESK_LOW_MEM,
+          ).lowMem;
+  if (effectiveLowMem) return 20;
   const parsedCpu = cpuCount === null || cpuCount === undefined ? NaN : Number(cpuCount);
   const effCpus = Number.isInteger(parsedCpu) && parsedCpu >= 1 ? parsedCpu : detectEffectiveCpuCount({ env });
   const w = Math.max(16, Math.round(Number(width) || DEFAULT_WIDTH));
@@ -507,6 +520,8 @@ export function createStreamHub({
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
   cpuCount = null,
+  lowMem = undefined,
+  profile = undefined,
   fpsMode = undefined,
   resolutionSwitchable = false,
   availableResolutions = PRESET_RESOLUTIONS,
@@ -522,11 +537,18 @@ export function createStreamHub({
   const effectiveCpuCount = Number.isInteger(parsedHubCpu) && parsedHubCpu >= 1
     ? parsedHubCpu
     : detectEffectiveCpuCount({ env: childEnv });
+  const resolvedProfile = parseProfileSetting(
+    profile !== undefined ? profile : (childEnv?.CLOUDDIVE_PROFILE ?? childEnv?.DESK_PROFILE),
+    lowMem !== undefined ? lowMem : (childEnv?.CLOUDDIVE_LOW_MEM ?? childEnv?.DESK_LOW_MEM),
+  );
+  const effectiveLowMem = resolvedProfile.lowMem;
   let hubFpsMode = normalizeFpsMode(
     fpsMode !== undefined ? fpsMode : (childEnv?.CLOUDDIVE_FPS_MODE ?? childEnv?.CLOUDDIVE_FPS ?? "auto"),
   );
-  const currentAutoFps = () => resolveAdaptiveH264Fps({ cpuCount: effectiveCpuCount, width: curWidth, height: curHeight, env: childEnv });
-  const desiredH264Fps = () => resolveEffectiveH264Fps(hubFpsMode, { cpuCount: effectiveCpuCount, width: curWidth, height: curHeight, env: childEnv });
+  const currentAutoFps = () =>
+    resolveAdaptiveH264Fps({ cpuCount: effectiveCpuCount, width: curWidth, height: curHeight, env: childEnv, lowMem: effectiveLowMem });
+  const desiredH264Fps = () =>
+    resolveEffectiveH264Fps(hubFpsMode, { cpuCount: effectiveCpuCount, width: curWidth, height: curHeight, env: childEnv, lowMem: effectiveLowMem });
   const isSwitchable = () =>
     typeof resolutionSwitchable === "function"
       ? Boolean(resolutionSwitchable())

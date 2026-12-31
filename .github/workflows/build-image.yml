@@ -4,10 +4,12 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
@@ -27,20 +29,64 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Derive lowercase GHCR image tags
+      - name: Derive lowercase GHCR image tags & verify VERSION
         id: meta
         shell: bash
         run: |
+          set -euo pipefail
+          CORE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ ! "$CORE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid VERSION file contents: '${CORE_VERSION}'" >&2
+            exit 1
+          fi
+          node scripts/sync-version.mjs --check
+
           OWNER_LOWER="${GITHUB_REPOSITORY_OWNER,,}"
           REPO_NAME_LOWER="${GITHUB_REPOSITORY#*/}"
           REPO_NAME_LOWER="${REPO_NAME_LOWER,,}"
           SHORT_SHA="${GITHUB_SHA::8}"
           BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
           IMAGE_BASE="ghcr.io/${OWNER_LOWER}/${REPO_NAME_LOWER}"
-          echo "image_latest=${IMAGE_BASE}:latest" >> "$GITHUB_OUTPUT"
-          echo "image_sha=${IMAGE_BASE}:${SHORT_SHA}" >> "$GITHUB_OUTPUT"
-          echo "built_at=${BUILT_AT}" >> "$GITHUB_OUTPUT"
-          echo "source_url=https://github.com/${GITHUB_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          IMAGE_LATEST="${IMAGE_BASE}:latest"
+          IMAGE_SHA="${IMAGE_BASE}:${SHORT_SHA}"
+
+          IS_TAG="false"
+          TAG_NAME=""
+          IMAGE_VERSION=""
+          IMAGE_MINOR=""
+          TAGS_LIST="${IMAGE_LATEST}"$'\n'"${IMAGE_SHA}"
+
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            EXPECTED_TAG="v${CORE_VERSION}"
+            if [ "$TAG_NAME" != "$EXPECTED_TAG" ]; then
+              echo "Tag mismatch: git tag '${TAG_NAME}' does not match VERSION ('${EXPECTED_TAG}')." >&2
+              exit 1
+            fi
+            IS_TAG="true"
+            IMAGE_VERSION="${IMAGE_BASE}:${TAG_NAME}"
+            TAGS_LIST="${TAGS_LIST}"$'\n'"${IMAGE_VERSION}"
+            if [[ "$CORE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              MINOR_TAG="${CORE_VERSION%.*}"
+              IMAGE_MINOR="${IMAGE_BASE}:${MINOR_TAG}"
+              TAGS_LIST="${TAGS_LIST}"$'\n'"${IMAGE_MINOR}"
+            fi
+          fi
+
+          {
+            echo "core_version=${CORE_VERSION}"
+            echo "is_tag=${IS_TAG}"
+            echo "tag_name=${TAG_NAME}"
+            echo "image_latest=${IMAGE_LATEST}"
+            echo "image_sha=${IMAGE_SHA}"
+            echo "image_version=${IMAGE_VERSION}"
+            echo "image_minor=${IMAGE_MINOR}"
+            echo "built_at=${BUILT_AT}"
+            echo "source_url=https://github.com/${GITHUB_REPOSITORY}"
+            echo "tags<<EOF"
+            echo "${TAGS_LIST}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build image (linux/amd64)
         uses: docker/build-push-action@v6
@@ -51,13 +97,13 @@ jobs:
           load: true
           push: false
           build-args: |
+            CLOUDDIVE_VERSION=${{ steps.meta.outputs.core_version }}
             CLOUDDIVE_IMAGE_SHA=${{ github.sha }}
             CLOUDDIVE_BUILT_AT=${{ steps.meta.outputs.built_at }}
-          tags: |
-            ${{ steps.meta.outputs.image_latest }}
-            ${{ steps.meta.outputs.image_sha }}
+          tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ steps.meta.outputs.source_url }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.core_version }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=MIT
           cache-from: type=gha
@@ -204,4 +250,29 @@ jobs:
           set -euo pipefail
           docker push "${{ steps.meta.outputs.image_latest }}"
           docker push "${{ steps.meta.outputs.image_sha }}"
-          echo "Published ${{ steps.meta.outputs.image_latest }} and ${{ steps.meta.outputs.image_sha }}"
+          if [ "${{ steps.meta.outputs.is_tag }}" = "true" ]; then
+            if [ -n "${{ steps.meta.outputs.image_version }}" ]; then
+              docker push "${{ steps.meta.outputs.image_version }}"
+            fi
+            if [ -n "${{ steps.meta.outputs.image_minor }}" ]; then
+              docker push "${{ steps.meta.outputs.image_minor }}"
+            fi
+          fi
+          echo "Published tags:"
+          printf '%s\n' "${{ steps.meta.outputs.tags }}"
+
+      - name: Create GitHub Release on version tag
+        if: steps.meta.outputs.is_tag == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG_NAME="${{ steps.meta.outputs.tag_name }}"
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG_NAME} already exists; skipping."
+          else
+            gh release create "$TAG_NAME" \
+              --title "CloudDive ${TAG_NAME}" \
+              --generate-notes
+          fi

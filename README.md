@@ -46,6 +46,23 @@ If only creation permission is missing, paste an existing private runtime repo U
 
 After setup, open your desktop with `clouddive up && clouddive viewer --window`. Enter one DashScope, Zhipu, OpenAI or Gemini key in Viewer settings for both AI chat and 🎙️ live voice, subject to model access. Run `clouddive down` to save and shut down.
 
+## Self-Hosted Docker (VPS / Local Linux / macOS)
+
+Run a single-user desktop on your own Docker host with local `/workspace` persistence, auto `lite` preset on low-spec hosts (`<=4C` or `<6 GiB` RAM: `1280x800`, 20fps cap, low-memory Chrome), and idle desktop sleep (`30m` default, instant wake on demand).
+
+```sh
+git clone https://github.com/yuwenGueen/clouddive.git && cd clouddive
+./docker/deploy.sh up                 # Global GHCR (use `--mirror cnb` in China)
+./docker/deploy.sh viewer             # Mint a 30-min Viewer link anytime
+```
+
+Expose remotely over HTTPS with [`docker/Caddyfile.example`](docker/Caddyfile.example) (port `18866` binds to `127.0.0.1` only), then connect the CLI or MCP from any machine:
+
+```sh
+clouddive init --backend docker --docker-url https://<your-domain> --api-token <token-from-.env>
+clouddive up && clouddive viewer --window
+```
+
 ## Level 2 · Ask an AI agent
 
 **CNB**

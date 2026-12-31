@@ -1208,7 +1208,7 @@ class TestGitHubCodespacesAndReleasesBackend(unittest.TestCase):
                 check=True,
             )
             combined2 = p_init2.stdout + p_init2.stderr
-            self.assertIn("Select cloud backend [1=cnb (China free, default) / 2=github (Codespaces free 60h/mo)] [cnb]:", combined2)
+            self.assertIn("Select backend [1=cnb (China free, default) / 2=github (Codespaces free 60h/mo) / 3=docker (Self-hosted)] [cnb]:", combined2)
             self.assertIn("gh auth login -s codespace,repo", combined2)
             self.assertIn("https://github.com/settings/tokens/new?scopes=repo,codespace&description=CloudDive", combined2)
             self.assertIn("alicedev", combined2)

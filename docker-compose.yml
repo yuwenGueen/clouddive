@@ -1,21 +1,21 @@
-# CloudDive — Local Docker / Self-Hosted 10-Second Experience
+# CloudDive — Single-Node Standalone Docker Compose
 #
-# Quick start (using GHCR default image):
-#   CLOUDDIVE_API_TOKEN="$(openssl rand -hex 24)" docker compose up -d
-#   # Or put CLOUDDIVE_API_TOKEN=... in a local .env file, then run:
+# Quick start (auto-detects CPU/RAM profile, generates 0600 .env token & opens Viewer):
+#   ./docker/deploy.sh up
+#   # China mirror (CNB Docker Registry):
+#   ./docker/deploy.sh up --mirror cnb
+#
+# Manual start:
+#   cp docker/.env.example .env && chmod 600 .env
+#   # Set CLOUDDIVE_API_TOKEN (min 16 chars) in .env, then run:
 #   docker compose up -d
 #
-# China mirror (CNB Docker Registry):
-#   CLOUDDIVE_IMAGE=docker.cnb.cool/yuwen-gueen/clouddive:latest \
-#     CLOUDDIVE_API_TOKEN="$(openssl rand -hex 24)" docker compose up -d
-#
-# Mint a 30-minute signed Viewer URL (open in desktop or mobile browser):
-#   curl -fsS -X POST http://127.0.0.1:18866/viewer-ticket \
-#     -H "Authorization: Bearer ${CLOUDDIVE_API_TOKEN}"
+# Mint a 30-minute signed Viewer URL:
+#   ./docker/deploy.sh viewer
 
 services:
   clouddive:
-    # Default public image (GHCR).
+    # Default public image (GHCR). Pin a release tag like :v1.0.0 or use :latest.
     # China mirror (CNB): docker.cnb.cool/yuwen-gueen/clouddive:latest
     image: ${CLOUDDIVE_IMAGE:-ghcr.io/yuwengueen/clouddive:latest}
     # Uncomment to build locally from source instead of pulling:
@@ -24,25 +24,29 @@ services:
     #   dockerfile: docker/Dockerfile
     init: true
     restart: unless-stopped
-    shm_size: "1gb"
+    shm_size: "${CLOUDDIVE_SHM_SIZE:-1gb}"
+    mem_limit: "${CLOUDDIVE_MEM_LIMIT:-4g}"
+    cpus: ${CLOUDDIVE_CPUS:-2.0}
     ports:
       - "127.0.0.1:${CLOUDDIVE_PORT:-18866}:18866"
     environment:
+      CLOUDDIVE_BACKEND: "docker"
       CLOUDDIVE_EPHEMERAL: "${CLOUDDIVE_EPHEMERAL:-1}"
       CLOUDDIVE_API_TOKEN: "${CLOUDDIVE_API_TOKEN:?Set CLOUDDIVE_API_TOKEN (min 16 chars) in .env or shell environment}"
+      CLOUDDIVE_PROFILE: "${CLOUDDIVE_PROFILE:-standard}"
+      CLOUDDIVE_DESKTOP_SLEEP_MS: "${CLOUDDIVE_DESKTOP_SLEEP_MS:-30m}"
       CLOUDDIVE_IDLE_TIMEOUT_MS: "${CLOUDDIVE_IDLE_TIMEOUT_MS:-0}"
-      CLOUDDIVE_RESOLUTION: "${CLOUDDIVE_RESOLUTION:-1920x1080}"
+      # Leave empty to follow CLOUDDIVE_PROFILE (standard=1920x1080, lite=1280x800), or pin e.g. 1920x1080:
+      CLOUDDIVE_RESOLUTION: "${CLOUDDIVE_RESOLUTION:-}"
       # Desktop OS & Chrome locale/timezone (locked at boot, independent of Viewer UI language):
-      # "auto" picks en_US.UTF-8 + UTC by default (or derives from host TZ / CNB / GitHub backend);
-      # set explicit values like zh_CN.UTF-8 + Asia/Shanghai to pin.
       CLOUDDIVE_TZ: "${CLOUDDIVE_TZ:-auto}"
       CLOUDDIVE_LANG: "${CLOUDDIVE_LANG:-auto}"
       CLOUDDIVE_HIDE_DOCK: "${CLOUDDIVE_HIDE_DOCK:-0}"
       CLOUDDIVE_AUTO_OVERLAY: "${CLOUDDIVE_AUTO_OVERLAY:-1}"
-      # Optional Wave 2 display/audio knobs (defaults: Xtigervnc w/ Xvfb fallback + on-demand PulseAudio):
+      # Optional display/audio knobs:
       # CLOUDDIVE_DISPLAY_BACKEND: "auto" # auto | xtigervnc | xvfb
       # CLOUDDIVE_AUDIO: "1"              # 1 (on-demand zero-viewer zero-CPU) | 0
-      # Optional non-root desktop privilege drop hardening (runs X11/Chrome/exec as uid 1000 `clouddive` with --no-new-privs):
+      # Optional non-root desktop privilege drop hardening:
       # CLOUDDIVE_DROP_PRIVILEGES: "1"
       # CLOUDDIVE_DESKTOP_USER: "clouddive"
       # CLOUDDIVE_ALLOW_SUDO: "0"

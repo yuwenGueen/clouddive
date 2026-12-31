@@ -23,17 +23,10 @@ RAW_RESOLUTION="${CLOUDDIVE_RESOLUTION:-}"
 if [ -z "$RAW_RESOLUTION" ] && [ -f "${RUN_DIR}/resolution" ]; then
   RAW_RESOLUTION="$(tr -d '[:space:]' < "${RUN_DIR}/resolution" 2>/dev/null || true)"
 fi
-DESK_W=1920
-DESK_H=1080
-if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; then
-  CPU_COUNT="$(nproc 2>/dev/null || echo 1)"
-  if read -r _rw _rh < <(CLOUDDIVE_RESOLUTION="$RAW_RESOLUTION" node "${RUNTIME_DIR}/resolution.mjs" --resolve --cpus "$CPU_COUNT"); then
-    DESK_W="$_rw"
-    DESK_H="$_rh"
-  fi
-fi
 
-# Resolve validated desktop environment params (dock hide, display backend, audio, privilege drop, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
+# Resolve validated desktop environment params (profile/lowMem, dock hide, display backend, audio, privilege drop, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
+DESK_PROFILE="standard"
+DESK_LOW_MEM=0
 DESK_HIDE_DOCK=0
 DESK_DISPLAY_BACKEND="auto"
 DESK_AUDIO_ENABLED=1
@@ -53,6 +46,8 @@ DESK_START_URL=""
 if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; then
   while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
     case "$_k" in
+      DESK_PROFILE) DESK_PROFILE="$_v" ;;
+      DESK_LOW_MEM) DESK_LOW_MEM="$_v" ;;
       DESK_HIDE_DOCK) DESK_HIDE_DOCK="$_v" ;;
       DESK_DISPLAY_BACKEND) DESK_DISPLAY_BACKEND="$_v" ;;
       DESK_AUDIO_ENABLED) DESK_AUDIO_ENABLED="$_v" ;;
@@ -71,12 +66,25 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
       DESK_START_URL) DESK_START_URL="$_v" ;;
     esac
   done < <(node "${RUNTIME_DIR}/desktop-env.mjs" --session-env)
-  if [ "$MODE" != "ensure-audio" ]; then
+  if [ "$MODE" != "ensure-audio" ] && [ "$MODE" != "stop" ]; then
     CLOUDDIVE_SEARCH_ENGINE="$DESK_SEARCH_ENGINE" CLOUDDIVE_CHROME_TRANSLATE="$DESK_CHROME_TRANSLATE" \
       node "${RUNTIME_DIR}/desktop-env.mjs" --write-chrome-policy \
         "${CLOUDDIVE_CHROME_POLICY_FILE:-/etc/opt/chrome/policies/managed/clouddive.json}" \
         --workspace "$WORKSPACE_DIR" >/dev/null || \
       echo "[clouddive] warning: continuing with existing Chrome policies" >&2
+  fi
+fi
+DESK_W=1920
+DESK_H=1080
+if [ "$DESK_LOW_MEM" = "1" ] || [ "$DESK_PROFILE" = "lite" ]; then
+  DESK_W=1280
+  DESK_H=800
+fi
+if [ "$MODE" != "stop" ] && command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/resolution.mjs" ]; then
+  CPU_COUNT="$(nproc 2>/dev/null || echo 1)"
+  if read -r _rw _rh < <(CLOUDDIVE_RESOLUTION="$RAW_RESOLUTION" CLOUDDIVE_PROFILE="$DESK_PROFILE" CLOUDDIVE_LOW_MEM="$DESK_LOW_MEM" node "${RUNTIME_DIR}/resolution.mjs" --resolve --cpus "$CPU_COUNT"); then
+    DESK_W="$_rw"
+    DESK_H="$_rh"
   fi
 fi
 ACTIVE_DISPLAY_BACKEND="xvfb"
@@ -157,6 +165,8 @@ fi
 unset LC_ALL
 export LANG="$DESK_LANG"
 export DESK_CHROME_TRANSLATE
+export DESK_PROFILE
+export DESK_LOW_MEM
 if [ -n "$DESK_LANGUAGE" ]; then
   export LANGUAGE="$DESK_LANGUAGE"
 else
@@ -182,7 +192,9 @@ fi
 
 mkdir -p "$STATE_DIR" "$RUN_DIR" "$CHROME_DIR" "${WORKSPACE_DIR}/downloads"
 chmod 700 "$RUN_DIR" 2>/dev/null || true
-printf '%sx%s\n' "$DESK_W" "$DESK_H" > "${RUN_DIR}/resolution"
+if [ "$MODE" != "stop" ]; then
+  printf '%sx%s\n' "$DESK_W" "$DESK_H" > "${RUN_DIR}/resolution"
+fi
 
 if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
   mkdir -p /tmp/.X11-unix
@@ -203,15 +215,17 @@ if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
 fi
 
 # Apply CLOUDDIVE_HIDE_DOCK safely to tint2rc without disturbing other user settings.
-TINT2_CFG="${WORKSPACE_DIR}/.clouddive/config/tint2/tint2rc"
-if [ ! -f "$TINT2_CFG" ] && [ -f "${DEFAULTS_DIR}/tint2/tint2rc" ]; then
-  mkdir -p "$(dirname "$TINT2_CFG")"
-  cp -f "${DEFAULTS_DIR}/tint2/tint2rc" "$TINT2_CFG"
-fi
-if [ -f "$TINT2_CFG" ] && command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; then
-  CLOUDDIVE_HIDE_DOCK="$DESK_HIDE_DOCK" node "${RUNTIME_DIR}/desktop-env.mjs" --apply-tint2 "$TINT2_CFG" >/dev/null || true
-  if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
-    chown "${TARGET_UID}:${TARGET_GID}" "$TINT2_CFG" 2>/dev/null || true
+if [ "$MODE" != "stop" ]; then
+  TINT2_CFG="${WORKSPACE_DIR}/.clouddive/config/tint2/tint2rc"
+  if [ ! -f "$TINT2_CFG" ] && [ -f "${DEFAULTS_DIR}/tint2/tint2rc" ]; then
+    mkdir -p "$(dirname "$TINT2_CFG")"
+    cp -f "${DEFAULTS_DIR}/tint2/tint2rc" "$TINT2_CFG"
+  fi
+  if [ -f "$TINT2_CFG" ] && command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; then
+    CLOUDDIVE_HIDE_DOCK="$DESK_HIDE_DOCK" node "${RUNTIME_DIR}/desktop-env.mjs" --apply-tint2 "$TINT2_CFG" >/dev/null || true
+    if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
+      chown "${TARGET_UID}:${TARGET_GID}" "$TINT2_CFG" 2>/dev/null || true
+    fi
   fi
 fi
 
@@ -343,18 +357,24 @@ ensure_x_server() {
 
 ensure_dbus() {
   local addr_file="${RUN_DIR}/dbus.addr"
+  local pid_file="${RUN_DIR}/dbus.pid"
   if [ -f "$addr_file" ] && pgrep -x dbus-daemon >/dev/null 2>&1; then
     DBUS_SESSION_BUS_ADDRESS="$(cat "$addr_file")"
     export DBUS_SESSION_BUS_ADDRESS
     return
   fi
   if command -v dbus-daemon >/dev/null 2>&1; then
-    local addr
-    addr="$(run_as_desktop dbus-daemon --session --fork --print-address 2>/dev/null || true)"
+    local dbus_out addr dbus_pid
+    dbus_out="$(run_as_desktop dbus-daemon --session --fork --print-address --print-pid 2>/dev/null || true)"
+    addr="$(printf '%s\n' "$dbus_out" | sed -n '1p')"
+    dbus_pid="$(printf '%s\n' "$dbus_out" | sed -n '2p')"
     if [ -n "$addr" ]; then
       printf '%s\n' "$addr" > "$addr_file"
+      if [[ "$dbus_pid" =~ ^[0-9]+$ ]]; then
+        printf '%s\n' "$dbus_pid" > "$pid_file"
+      fi
       if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
-        chown "${TARGET_UID}:${TARGET_GID}" "$addr_file" 2>/dev/null || true
+        chown "${TARGET_UID}:${TARGET_GID}" "$addr_file" "$pid_file" 2>/dev/null || true
       fi
       export DBUS_SESSION_BUS_ADDRESS="$addr"
     fi
@@ -445,6 +465,9 @@ ensure_chrome() {
   if ! pgrep -f "[-]-user-data-dir=${CHROME_DIR}" >/dev/null 2>&1; then
     rm -f "${CHROME_DIR}/SingletonLock" "${CHROME_DIR}/SingletonCookie" "${CHROME_DIR}/SingletonSocket"
     local chrome_args=("--window-size=${DESK_W},${DESK_H}" "--window-position=0,0" "--log-level=3")
+    if [ "$DESK_LOW_MEM" = "1" ]; then
+      chrome_args+=("--renderer-process-limit=4")
+    fi
     if [ -n "$DESK_CHROME_LANG" ]; then
       chrome_args+=("--lang=${DESK_CHROME_LANG}")
     fi
@@ -523,7 +546,94 @@ ensure_automation_daemon() {
   exit 1
 }
 
+_stop_pattern_graceful() {
+  local pattern="$1"
+  local wait_steps="${2:-15}"
+  pkill -TERM -f "$pattern" >/dev/null 2>&1 || true
+  for _ in $(seq 1 "$wait_steps"); do
+    pgrep -f "$pattern" >/dev/null 2>&1 || return 0
+    sleep 0.1
+  done
+  pkill -KILL -f "$pattern" >/dev/null 2>&1 || true
+}
+
+_stop_exact_graceful() {
+  local proc_name="$1"
+  local wait_steps="${2:-10}"
+  pkill -TERM -x "$proc_name" >/dev/null 2>&1 || true
+  for _ in $(seq 1 "$wait_steps"); do
+    pgrep -x "$proc_name" >/dev/null 2>&1 || return 0
+    sleep 0.1
+  done
+  pkill -KILL -x "$proc_name" >/dev/null 2>&1 || true
+}
+
+# Idempotently stop desktop session processes (X11/Chrome/Openbox/tint2/fcitx5/noVNC/PulseAudio/automation daemon)
+# while NEVER touching server.mjs or /workspace data.
+stop_desktop_session() {
+  local disp_num="${DISP#:}"
+  disp_num="${disp_num%%.*}"
+  local xsock="/tmp/.X11-unix/X${disp_num}"
+  local pulse_dir="${RUN_DIR}/pulse"
+
+  # 1. Stop automation daemon first so Playwright cleanly disconnects from CDP.
+  _stop_pattern_graceful "automation/daemon\\.py.*--socket ${AUTOMATION_SOCK}" 15
+  rm -f "$AUTOMATION_SOCK"
+
+  # 2. Stop noVNC websockify / x11vnc bridges.
+  _stop_pattern_graceful "websockify.*127\\.0\\.0\\.1:${NOVNC_WS_PORT}" 10
+  _stop_pattern_graceful "x11vnc.*-display ${DISP}" 10
+
+  # 3. Stop Chrome gracefully so profile cookies & SQLite flush to /workspace/.clouddive/chrome.
+  _stop_pattern_graceful "[-]-user-data-dir=${CHROME_DIR}" 30
+  rm -f "${CHROME_DIR}/SingletonLock" "${CHROME_DIR}/SingletonCookie" "${CHROME_DIR}/SingletonSocket"
+
+  # 4. Stop desktop shell & IME processes.
+  _stop_exact_graceful "fcitx5" 8
+  _stop_exact_graceful "tint2" 8
+  _stop_exact_graceful "openbox" 8
+
+  # 5. Stop PulseAudio session daemon.
+  if [ -d "$pulse_dir" ]; then
+    PULSE_SERVER="unix:${pulse_dir}/native" PULSE_RUNTIME_PATH="$pulse_dir" PULSE_STATE_PATH="$pulse_dir" \
+      run_as_desktop pulseaudio --kill >/dev/null 2>&1 || true
+    if [ -f "${pulse_dir}/pid" ]; then
+      local pa_pid
+      pa_pid="$(tr -d '[:space:]' < "${pulse_dir}/pid" 2>/dev/null || true)"
+      if [[ "$pa_pid" =~ ^[0-9]+$ ]] && kill -0 "$pa_pid" 2>/dev/null; then
+        kill -TERM "$pa_pid" 2>/dev/null || true
+        sleep 0.2
+        kill -KILL "$pa_pid" 2>/dev/null || true
+      fi
+    fi
+    rm -f "${pulse_dir}/native" "${pulse_dir}/pid"
+  fi
+
+  # 6. Stop only the session dbus-daemon recorded by ensure_dbus.
+  if [ -f "${RUN_DIR}/dbus.pid" ]; then
+    local dbus_pid
+    dbus_pid="$(tr -d '[:space:]' < "${RUN_DIR}/dbus.pid" 2>/dev/null || true)"
+    if [[ "$dbus_pid" =~ ^[0-9]+$ ]] && kill -0 "$dbus_pid" 2>/dev/null; then
+      kill -TERM "$dbus_pid" 2>/dev/null || true
+      sleep 0.2
+      kill -KILL "$dbus_pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "${RUN_DIR}/dbus.pid" "${RUN_DIR}/dbus.addr"
+
+  # 7. Stop X11 display server (Xtigervnc / Xvfb) and remove stale sockets & locks.
+  _stop_pattern_graceful "Xtigervnc ${DISP}" 12
+  _stop_pattern_graceful "Xvfb ${DISP}" 12
+  if [ -n "$disp_num" ]; then
+    rm -f "/tmp/.X${disp_num}-lock" "$xsock"
+  fi
+  rm -f "${RUN_DIR}/display-backend"
+}
+
 case "$MODE" in
+  stop)
+    stop_desktop_session
+    ;;
   ensure-audio)
     ensure_pulseaudio
     ;;

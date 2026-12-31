@@ -253,30 +253,35 @@ clouddive down
 
 ---
 
-### Option C: Local Docker / Self-Hosted Server (10-Second Try)
+### Option C: Standalone Docker Server (VPS / Local Linux / macOS, `--backend docker`)
 
-Want to try CloudDive locally or on your own Linux/macOS Docker host with zero GitHub/CNB setup? Use the bundled [`docker-compose.yml`](../docker-compose.yml) (defaults to `ghcr.io/yuwengueen/clouddive:latest`, loopback-bound `127.0.0.1:18866`, `shm_size: 1gb`, persistent `/workspace` volume, built-in `healthcheck`, and `CLOUDDIVE_EPHEMERAL=1`):
+Run a single-node, single-user CloudDive desktop on your own Docker host with local `/workspace` volume persistence and zero CNB/GitHub setup:
+
+- **Auto hardware profile (`standard` / `lite`)**: `./docker/deploy.sh` detects host CPU/RAM on first run. Hosts with `<=4C` or `<6 GiB` RAM automatically get `CLOUDDIVE_PROFILE=lite` (`1280x800`, 20fps auto stream cap, low-memory Chrome with `--renderer-process-limit=4`, `2g` memory limit, `512m` `/dev/shm`). Override anytime with `--profile standard|lite`.
+- **Idle desktop sleep & instant wake**: `CLOUDDIVE_DESKTOP_SLEEP_MS=30m` (default in `docker-compose.yml`; set `0` to disable) stops X11/Chrome after 30 min with no active Viewer or requests while keeping the Node gateway alive (`/health` stays `200 ready: true`). Any Viewer visit, `/viewer-ticket`, `/browser`, `/desktop`, or `clouddive up` automatically wakes the desktop via a single-flight lock.
+- **Safe network boundary**: Container binds to `127.0.0.1:18866` only. For remote HTTPS + WebSocket/SSE access, point your domain to the server and run Caddy with [`docker/Caddyfile.example`](../docker/Caddyfile.example).
 
 ```bash
-# 1. Start with Docker Compose (generate a >=16-char token or put CLOUDDIVE_API_TOKEN=... in .env)
-export CLOUDDIVE_API_TOKEN="$(openssl rand -hex 24)"
-docker compose up -d
-# China mirror (CNB Docker Registry):
-# CLOUDDIVE_IMAGE=docker.cnb.cool/yuwen-gueen/clouddive:latest docker compose up -d
+# 1. One-command deploy (auto-generates 0600 .env token, pulls image, prints Viewer URL)
+./docker/deploy.sh up                           # GHCR (global); add `--mirror cnb` in China
+./docker/deploy.sh up --url https://desk.example.com --profile lite
 
-# Or launch with a single `docker run` command:
-docker run -d --name clouddive --init --shm-size=1g \
-  -p 127.0.0.1:18866:18866 \
-  -v clouddive-workspace:/workspace \
-  -e CLOUDDIVE_EPHEMERAL=1 \
-  -e CLOUDDIVE_IDLE_TIMEOUT_MS=0 \
-  -e CLOUDDIVE_API_TOKEN="$CLOUDDIVE_API_TOKEN" \
-  ghcr.io/yuwengueen/clouddive:latest \
-  /bin/bash -lc '/usr/local/bin/clouddive-boot && tail -f /tmp/clouddive/server.log'
+# Day-2 operations
+./docker/deploy.sh status                       # Version, profile, sleep state
+./docker/deploy.sh viewer                       # Mint 30-min Viewer link
+./docker/deploy.sh update                       # Pull latest image & recreate
+./docker/deploy.sh down                         # Stop container (keeps /workspace volume)
+./docker/deploy.sh connect                      # Print CLI connect command (token redacted)
 
-# 2. Mint a 30-minute signed Viewer URL (open viewerUrl in your browser)
-curl -fsS -X POST http://127.0.0.1:18866/viewer-ticket \
-  -H "Authorization: Bearer ${CLOUDDIVE_API_TOKEN}"
+# 2. Connect local CLI & MCP (`clouddive mcp` works identically with `--backend docker`)
+clouddive init --backend docker --docker-url https://desk.example.com --api-token "<token-from-.env>"
+# Localhost loopback works over http:// directly:
+# clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token "<token-from-.env>"
+clouddive doctor
+clouddive up && clouddive viewer --window       # Wakes sleeping desktop if needed
+clouddive down                                  # Sleeps desktop to free RAM (container stays ready)
 ```
+
+For manual setup without `deploy.sh`, copy [`docker/.env.example`](../docker/.env.example) to `.env` (`chmod 600`), set `CLOUDDIVE_API_TOKEN`, and run `docker compose up -d`.
 
 ---

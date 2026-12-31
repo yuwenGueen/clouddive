@@ -8,20 +8,42 @@ main:
           script: |
             set -euo pipefail
             export DOCKER_BUILDKIT=1
-            IMAGE_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
-            IMAGE_SHA="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_COMMIT_SHORT}"
+            CORE_VERSION="$(tr -d '[:space:]' < VERSION)"
+            if [[ ! "$CORE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid VERSION file contents: '${CORE_VERSION}'" >&2
+              exit 1
+            fi
+            if command -v node >/dev/null 2>&1; then
+              node scripts/sync-version.mjs --check
+            fi
+            IMAGE_BASE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
+            IMAGE_LATEST="${IMAGE_BASE}:latest"
+            IMAGE_SHA="${IMAGE_BASE}:${CNB_COMMIT_SHORT}"
             BUILT_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
             IMAGE_COMMIT="${CNB_COMMIT:-${CNB_COMMIT_SHORT:-dev}}"
+            TAG_ARGS=(-t "$IMAGE_LATEST" -t "$IMAGE_SHA")
+            if [ "${CNB_EVENT:-}" = "tag_push" ]; then
+              EXPECTED_TAG="v${CORE_VERSION}"
+              if [ "${CNB_BRANCH:-}" != "$EXPECTED_TAG" ]; then
+                echo "Tag mismatch: CNB tag '${CNB_BRANCH:-}' does not match VERSION ('${EXPECTED_TAG}')." >&2
+                exit 1
+              fi
+              TAG_ARGS+=(-t "${IMAGE_BASE}:${CNB_BRANCH}")
+              if [[ "$CORE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                MINOR_TAG="${CORE_VERSION%.*}"
+                TAG_ARGS+=(-t "${IMAGE_BASE}:${MINOR_TAG}")
+              fi
+            fi
             docker pull "$IMAGE_LATEST" || true
             docker build \
               --platform linux/amd64 \
               --build-arg BUILDKIT_INLINE_CACHE=1 \
               --cache-from "$IMAGE_LATEST" \
+              --build-arg "CLOUDDIVE_VERSION=${CORE_VERSION}" \
               --build-arg "CLOUDDIVE_IMAGE_SHA=${IMAGE_COMMIT}" \
               --build-arg "CLOUDDIVE_BUILT_AT=${BUILT_AT}" \
               -f docker/Dockerfile \
-              -t "$IMAGE_LATEST" \
-              -t "$IMAGE_SHA" \
+              "${TAG_ARGS[@]}" \
               .
         - name: verify-image
           script: |
@@ -184,11 +206,22 @@ main:
         - name: push-image
           script: |
             set -euo pipefail
-            IMAGE_LATEST="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:latest"
-            IMAGE_SHA="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}:${CNB_COMMIT_SHORT}"
+            IMAGE_BASE="${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}"
+            IMAGE_LATEST="${IMAGE_BASE}:latest"
+            IMAGE_SHA="${IMAGE_BASE}:${CNB_COMMIT_SHORT}"
             docker push "$IMAGE_LATEST"
             docker push "$IMAGE_SHA"
-            echo "Published $IMAGE_LATEST and $IMAGE_SHA"
+            if [ "${CNB_EVENT:-}" = "tag_push" ]; then
+              CORE_VERSION="$(tr -d '[:space:]' < VERSION)"
+              docker push "${IMAGE_BASE}:${CNB_BRANCH}"
+              if [[ "$CORE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                MINOR_TAG="${CORE_VERSION%.*}"
+                docker push "${IMAGE_BASE}:${MINOR_TAG}"
+              fi
+              echo "Published release tags for ${CNB_BRANCH} (+ latest + ${CNB_COMMIT_SHORT})"
+            else
+              echo "Published $IMAGE_LATEST and $IMAGE_SHA"
+            fi
 
   web_trigger_build_image: *build_and_publish_clouddive
 
@@ -258,3 +291,6 @@ main:
             fi
 
   api_trigger_clouddive_demo: *clouddive_demo_pipeline
+
+"v*":
+  tag_push: *build_and_publish_clouddive

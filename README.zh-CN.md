@@ -46,6 +46,23 @@ curl -fsSL https://raw.githubusercontent.com/yuwenGueen/clouddive/main/install.s
 
 初始化成功后，运行 `clouddive up && clouddive viewer --window` 打开桌面。在 Viewer 齿轮里填入百炼、智谱、OpenAI 或 Gemini 的一把 Key，即可供 AI 对话和 🎙️ 实时语音共用（需开通对应模型）。用完运行 `clouddive down` 保存并关机。
 
+## 单机 Docker 一键部署（自有 VPS / 本地 Linux / macOS）
+
+在自己的服务器或本机跑单人常驻桌面，`/workspace` 卷实时落盘。低配机器（`<=4C` 或 `<6 GiB` 内存）自动选 `lite` 预设（`1280x800`、20fps 上限、低内存 Chrome），闲置默认 `30m` 自动休眠桌面释放内存，访问时秒级唤醒。
+
+```sh
+git clone https://cnb.cool/yuwen-gueen/clouddive.git && cd clouddive
+./docker/deploy.sh up --mirror cnb    # 国内 CNB 镜像（海外直接 `./docker/deploy.sh up`）
+./docker/deploy.sh viewer             # 随时签发 30 分钟 Viewer 链接
+```
+
+默认仅监听 `127.0.0.1:18866`；远程访问用 [`docker/Caddyfile.example`](docker/Caddyfile.example) 配自动 HTTPS 反代，再接入本机 CLI / MCP：
+
+```sh
+clouddive init --backend docker --docker-url https://<你的域名> --api-token <服务器-.env-中的-Token>
+clouddive up && clouddive viewer --window
+```
+
 ## Level 2 · 一句话交给 AI Agent
 
 **CNB**

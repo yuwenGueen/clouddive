@@ -274,6 +274,27 @@ function isResolutionSwitchable() {
   return resolveDisplayBackend() === "xtigervnc";
 }
 
+if (!API_TOKEN || API_TOKEN.length < 16) {
+  console.error("FATAL: CLOUDDIVE_API_TOKEN must be set (min 16 chars).");
+  process.exit(1);
+}
+
+const desktopEnv = resolveDesktopEnv(process.env);
+for (const w of desktopEnv.warnings) {
+  console.warn(`[clouddive] warning: ${w}`);
+}
+const DESKTOP_SLEEP_MS = desktopEnv.desktopSleepMs || 0;
+const DESKTOP_SLEEP_CHECK_INTERVAL_MS =
+  DESKTOP_SLEEP_MS > 0
+    ? Math.max(
+        50,
+        parseNonNegInt(
+          process.env.CLOUDDIVE_DESKTOP_SLEEP_CHECK_INTERVAL_MS,
+          Math.min(15_000, Math.max(250, Math.floor(DESKTOP_SLEEP_MS / 3))),
+        ),
+      )
+    : 0;
+
 function resolveInitialDesktopResolution() {
   let raw = String(process.env.CLOUDDIVE_RESOLUTION ?? "").trim();
   if (!raw && existsSync(RESOLUTION_FILE)) {
@@ -281,7 +302,12 @@ function resolveInitialDesktopResolution() {
       raw = readFileSync(RESOLUTION_FILE, "utf8").trim();
     } catch {}
   }
-  const parsed = parseResolutionSpec(raw, { cpuCount: RUNTIME_CPU_COUNT, strict: false });
+  const parsed = parseResolutionSpec(raw, {
+    cpuCount: RUNTIME_CPU_COUNT,
+    lowMem: desktopEnv.lowMem,
+    profile: desktopEnv.profile,
+    strict: false,
+  });
   if (parsed.warning) {
     console.warn(`[clouddive] warning: ${parsed.warning}`);
   }
@@ -333,15 +359,6 @@ function runSerializedResolutionSwitch(fn) {
   return next;
 }
 
-if (!API_TOKEN || API_TOKEN.length < 16) {
-  console.error("FATAL: CLOUDDIVE_API_TOKEN must be set (min 16 chars).");
-  process.exit(1);
-}
-
-const desktopEnv = resolveDesktopEnv(process.env);
-for (const w of desktopEnv.warnings) {
-  console.warn(`[clouddive] warning: ${w}`);
-}
 const privilegeDrop = desktopEnv.privilegeSpec;
 if (privilegeDrop?.requested && privilegeDrop.isRoot && privilegeDrop.error) {
   console.error(`FATAL: ${privilegeDrop.error}`);
@@ -385,6 +402,8 @@ const childEnvExtra = {
   LANG: desktopEnv.effectiveDesktopLang,
   LANGUAGE: desktopEnv.effectiveLanguage || undefined,
   DESK_CHROME_TRANSLATE: desktopEnv.chromeTranslate ? "1" : "0",
+  DESK_PROFILE: desktopEnv.profile || "standard",
+  DESK_LOW_MEM: desktopEnv.lowMem ? "1" : "0",
 };
 if (AUDIO_ENABLED) {
   childEnvExtra.PULSE_SERVER = PULSE_SERVER_ADDR;
@@ -416,6 +435,10 @@ let shuttingDown = false;
 let savePromise = null;
 let startServicesPromise = null;
 let ensureAudioPromise = null;
+let desktopSleeping = false;
+let desktopSleepPromise = null;
+let desktopWakePromise = null;
+let activeVncSockets = 0;
 let idleCheckRunning = false;
 let idleShutdownState = IDLE_TIMEOUT_MS > 0 ? "armed" : "disabled";
 let lastIdleError = "";
@@ -1797,6 +1820,9 @@ function buildSessionScriptEnv() {
     CLOUDDIVE_CDP_PORT: String(CDP_PORT),
     CLOUDDIVE_NOVNC_PORT: String(NOVNC_WS_PORT),
     CLOUDDIVE_RESOLUTION: `${desktopWidth}x${desktopHeight}`,
+    CLOUDDIVE_PROFILE: desktopEnv.profile || "standard",
+    CLOUDDIVE_LOW_MEM: desktopEnv.lowMem ? "1" : "0",
+    CLOUDDIVE_DESKTOP_SLEEP_MS: String(DESKTOP_SLEEP_MS),
     CLOUDDIVE_DISPLAY_BACKEND: desktopEnv.displayBackend || "auto",
     CLOUDDIVE_AUDIO: AUDIO_ENABLED ? "1" : "0",
     CLOUDDIVE_DROP_PRIVILEGES: desktopEnv.dropPrivilegesRequested ? "1" : "0",
@@ -1813,8 +1839,22 @@ function buildSessionScriptEnv() {
   };
 }
 
+function getActiveViewerConnections() {
+  return (
+    (streamHub?.stats?.().clients || 0) +
+    (audioHub?.stats?.().clients || 0) +
+    (x11Bridge?.activeConnections?.() || 0) +
+    (liveEngine?.activeCount?.() || 0) +
+    activeVncSockets +
+    viewerEventClients.size
+  );
+}
+
 async function ensureAudioServices() {
   if (!AUDIO_ENABLED || !existsSync(SESSION_SCRIPT)) return;
+  if (desktopSleeping || desktopWakePromise || desktopSleepPromise) {
+    await wakeDesktop({ reason: "audio" });
+  }
   if (!ensureAudioPromise) {
     ensureAudioPromise = execFileAsync("bash", [SESSION_SCRIPT, "ensure-audio"], {
       timeout: 15_000,
@@ -1826,19 +1866,112 @@ async function ensureAudioServices() {
   await ensureAudioPromise;
 }
 
+async function sleepDesktop({ reason = "idle" } = {}) {
+  if (shuttingDown) {
+    return { ok: false, status: 409, error: "Server is shutting down.", desktopSleeping };
+  }
+  if (desktopSleeping) {
+    return { ok: true, desktopSleeping: true, alreadySleeping: true, reason };
+  }
+  if (desktopSleepPromise) {
+    return desktopSleepPromise;
+  }
+  if (desktopWakePromise) {
+    if (reason === "idle-sleep") {
+      return { ok: false, skipped: true, reason: "wake-in-progress", desktopSleeping };
+    }
+    await desktopWakePromise.catch(() => {});
+    if (desktopSleeping) {
+      return { ok: true, desktopSleeping: true, alreadySleeping: true, reason };
+    }
+  }
+  const activeBefore = controlHub.getLastActivityAt();
+  desktopSleepPromise = (async () => {
+    if (reason === "idle-sleep") {
+      if (
+        inflight > 0 ||
+        getActiveViewerConnections() > 0 ||
+        controlHub.getIdleMs(inflight) < DESKTOP_SLEEP_MS
+      ) {
+        return { ok: false, skipped: true, reason: "activity-resumed", desktopSleeping: false };
+      }
+    }
+    browserCdpActive = false;
+    if (existsSync(SESSION_SCRIPT)) {
+      await execFileAsync("bash", [SESSION_SCRIPT, "stop"], {
+        timeout: 30_000,
+        env: buildSessionScriptEnv(),
+      });
+    }
+    if (reason === "idle-sleep" && controlHub.getLastActivityAt() > activeBefore) {
+      // Activity arrived while stopping; mark sleeping so next demand wake restarts cleanly.
+      desktopSleeping = true;
+      broadcastViewerEvent("desktop_state", { desktopSleeping: true, reason });
+      return { ok: true, desktopSleeping: true, alreadySleeping: false, reason };
+    }
+    desktopSleeping = true;
+    broadcastViewerEvent("desktop_state", { desktopSleeping: true, reason });
+    console.log(`[clouddive] desktop put to sleep (reason=${reason}, sleepThresholdMs=${DESKTOP_SLEEP_MS}).`);
+    return { ok: true, desktopSleeping: true, alreadySleeping: false, reason };
+  })().finally(() => {
+    desktopSleepPromise = null;
+  });
+  return desktopSleepPromise;
+}
+
+async function wakeDesktop({ reason = "demand", forceStart = false } = {}) {
+  if (shuttingDown) {
+    throw new Error("Server is shutting down.");
+  }
+  if (desktopWakePromise) {
+    return desktopWakePromise;
+  }
+  desktopWakePromise = (async () => {
+    if (desktopSleepPromise) {
+      await desktopSleepPromise.catch(() => {});
+    }
+    const wasSleeping = desktopSleeping;
+    if (!wasSleeping && !forceStart) {
+      const [daemonOk, cdpOk] = await Promise.all([automationClient.ping(800), portOpen(CDP_PORT)]);
+      if (daemonOk && cdpOk && displaySocketExists()) {
+        return { ok: true, desktopSleeping: false, woke: false, alreadyAwake: true, reason };
+      }
+    }
+    if (existsSync(SESSION_SCRIPT)) {
+      await execFileAsync("bash", [SESSION_SCRIPT, "start"], {
+        timeout: 60_000,
+        env: buildSessionScriptEnv(),
+      });
+    }
+    desktopSleeping = false;
+    controlHub.touchActivity();
+    broadcastViewerEvent("desktop_state", { desktopSleeping: false, reason });
+    if (wasSleeping) {
+      console.log(`[clouddive] desktop woken on demand (reason=${reason}).`);
+    }
+    return { ok: true, desktopSleeping: false, woke: wasSleeping, alreadyAwake: !wasSleeping, reason };
+  })().finally(() => {
+    desktopWakePromise = null;
+  });
+  startServicesPromise = desktopWakePromise;
+  try {
+    return await desktopWakePromise;
+  } finally {
+    if (startServicesPromise === desktopWakePromise) {
+      startServicesPromise = null;
+    }
+  }
+}
+
 async function ensureDesktopServices() {
+  if (desktopSleeping || desktopWakePromise || desktopSleepPromise) {
+    await wakeDesktop({ reason: "ensure-desktop" });
+    return;
+  }
   const [daemonOk, cdpOk] = await Promise.all([automationClient.ping(800), portOpen(CDP_PORT)]);
   if (daemonOk && cdpOk && displaySocketExists()) return;
   if (!existsSync(SESSION_SCRIPT)) return;
-  if (!startServicesPromise) {
-    startServicesPromise = execFileAsync("bash", [SESSION_SCRIPT, "start"], {
-      timeout: 60_000,
-      env: buildSessionScriptEnv(),
-    }).finally(() => {
-      startServicesPromise = null;
-    });
-  }
-  await startServicesPromise;
+  await wakeDesktop({ reason: "ensure-desktop" });
 }
 
 // The existing session script checks the persistent Chrome profile and starts
@@ -1948,7 +2081,7 @@ async function runViewerBrowserRpc(args, { timeoutMs = 45_000 } = {}) {
   browserCdpActive = true;
   lastBrowserActionAt = Date.now();
   try {
-    if (!(await automationClient.ping(600))) {
+    if (desktopSleeping || !(await automationClient.ping(600))) {
       await ensureDesktopServices();
     }
     const actionName = normalizeBrowserAction(args?.action);
@@ -2308,6 +2441,16 @@ async function runPackagesCmd(subArgs, timeoutMs = 360_000) {
 }
 
 async function runSave({ reason = "api", force = false, restartChrome = false, willShutdown = false } = {}) {
+  if (detectRuntimeBackend(process.env) === "docker") {
+    return {
+      ok: true,
+      skipped: true,
+      backend: "docker",
+      localVolume: true,
+      reason: "docker-local-volume",
+      message: "Standalone Docker mode persists /workspace directly on the local volume; no remote archive upload needed.",
+    };
+  }
   if (EPHEMERAL) {
     if (willShutdown) {
       controlHub.setLifecycle("shutting_down", {
@@ -2392,6 +2535,7 @@ async function runSave({ reason = "api", force = false, restartChrome = false, w
 
 function detectRuntimeBackend(env = process.env) {
   const explicit = String(env.CLOUDDIVE_BACKEND || "").trim().toLowerCase();
+  if (explicit === "docker") return "docker";
   if (["github", "gh", "codespaces", "codespace"].includes(explicit)) return "github";
   if (explicit === "cnb") return "cnb";
   if (String(env.CODESPACES || "").trim().toLowerCase() === "true") return "github";
@@ -2517,6 +2661,14 @@ async function stopCurrentWorkspace() {
 function getSelfShutdownCapabilities(env = process.env) {
   const backend = detectRuntimeBackend(env);
   const restoreFailed = existsSync(RESTORE_FAILED_FILE);
+  if (backend === "docker") {
+    return {
+      supported: false,
+      backend: "docker",
+      ephemeral: EPHEMERAL,
+      restoreFailed,
+    };
+  }
   if (backend === "github") {
     const codespaceName = (env.CODESPACE_NAME || "").trim();
     const token = (env.CLOUDDIVE_GH_TOKEN || env.GITHUB_TOKEN || env.GH_TOKEN || "").trim();
@@ -2549,9 +2701,11 @@ async function runSelfShutdown({ reason = "manual-shutdown", skipSave = false, f
   const caps = getSelfShutdownCapabilities(process.env);
   if (!caps.supported) {
     const errMsg =
-      caps.backend === "github"
-        ? "Current environment lacks GitHub Codespaces self-shutdown credentials (GITHUB_TOKEN / CODESPACE_NAME). Stop the container from your host or CLI instead."
-        : "Current environment lacks CNB workspace self-shutdown credentials (CNB_TOKEN / CNB_BUILD_ID). Stop the container from your host or CLI instead.";
+      caps.backend === "docker"
+        ? "Standalone Docker container cannot self-terminate. Use `POST /desktop/sleep` to sleep the desktop, or run `docker/deploy.sh down` on the host to stop the container."
+        : caps.backend === "github"
+          ? "Current environment lacks GitHub Codespaces self-shutdown credentials (GITHUB_TOKEN / CODESPACE_NAME). Stop the container from your host or CLI instead."
+          : "Current environment lacks CNB workspace self-shutdown credentials (CNB_TOKEN / CNB_BUILD_ID). Stop the container from your host or CLI instead.";
     return {
       ok: false,
       status: 501,
@@ -2653,6 +2807,30 @@ async function runSelfShutdown({ reason = "manual-shutdown", skipSave = false, f
   });
 
   return manualShutdownPromise;
+}
+
+async function checkIdleDesktopSleep() {
+  if (
+    DESKTOP_SLEEP_MS <= 0 ||
+    desktopSleeping ||
+    desktopSleepPromise ||
+    desktopWakePromise ||
+    shuttingDown ||
+    manualShutdownPromise ||
+    savePromise ||
+    inflight > 0 ||
+    getActiveViewerConnections() > 0
+  ) {
+    return;
+  }
+  if (!existsSync(READY_FILE)) return;
+  const idleMs = controlHub.getIdleMs(inflight);
+  if (idleMs < DESKTOP_SLEEP_MS) return;
+  try {
+    await sleepDesktop({ reason: "idle-sleep" });
+  } catch (err) {
+    console.error("[clouddive] idle desktop sleep error:", err instanceof Error ? err.message : String(err));
+  }
 }
 
 async function checkIdleShutdown() {
@@ -2806,6 +2984,8 @@ const streamHub = createStreamHub({
   width: desktopWidth,
   height: desktopHeight,
   cpuCount: RUNTIME_CPU_COUNT,
+  lowMem: desktopEnv.lowMem,
+  profile: desktopEnv.profile,
   resolutionSwitchable: () => isResolutionSwitchable(),
   availableResolutions: PRESET_RESOLUTIONS,
   childEnv,
@@ -3010,7 +3190,7 @@ async function dispatchBrowserBatch(
     lastBrowserActionAt = Date.now();
   }
   try {
-    if (!isReadOnlyProbeBatch && !(await automationClient.ping(600)) && !signal?.aborted && controlHub.checkAgentAccess(expectedRev, { requireRevision: true }).allowed) {
+    if (!isReadOnlyProbeBatch && (desktopSleeping || !(await automationClient.ping(600))) && !signal?.aborted && controlHub.checkAgentAccess(expectedRev, { requireRevision: true }).allowed) {
       await ensureDesktopServices();
     }
 
@@ -3591,7 +3771,7 @@ async function dispatchBrowserRpc(
   browserCdpActive = true;
   lastBrowserActionAt = Date.now();
   try {
-    if (!(await automationClient.ping(600)) && !signal?.aborted && controlHub.checkAgentAccess(gate.revision, { requireRevision: true }).allowed) {
+    if ((desktopSleeping || !(await automationClient.ping(600))) && !signal?.aborted && controlHub.checkAgentAccess(gate.revision, { requireRevision: true }).allowed) {
       await ensureDesktopServices();
     }
     const out = await executeBrowserStep(cleanArgs, gate.revision, signal);
@@ -3657,6 +3837,9 @@ async function dispatchDesktopAction(args, requestedRevision, { quiet = false } 
 
   // Direct pointer & keyboard actions run natively through x11-input.mjs unless explicitly forced to daemon.
   const useDirectX11 = X11_INPUT_ACTIONS.has(action) && process.env.CLOUDDIVE_DESKTOP_INPUT_VIA_DAEMON !== "1";
+  if (desktopSleeping) {
+    await ensureDesktopServices();
+  }
   if (useDirectX11) {
     try {
       const res = await x11Bridge.performAction(cleanArgs, {
@@ -4274,6 +4457,9 @@ async function handleLiveTestRequest(req, res) {
 }
 
 async function handleClipboardRequest(req, res, { isBearerRoute = false } = {}) {
+  if (desktopSleeping) {
+    await ensureDesktopServices();
+  }
   const xclipBin = process.env.CLOUDDIVE_XCLIP_BIN || "xclip";
   const xselBin = process.env.CLOUDDIVE_XSEL_BIN || "xsel";
   if (req.method === "GET") {
@@ -4475,6 +4661,9 @@ async function handleClipboardImageRequest(req, res, url) {
 }
 
 async function handleResolutionSwitchRequest(req, res) {
+  if (desktopSleeping) {
+    await ensureDesktopServices();
+  }
   const displayBackend = resolveDisplayBackend();
   if (displayBackend !== "xtigervnc") {
     return json(res, 501, {
@@ -4644,6 +4833,10 @@ async function handle(req, res) {
       imageSha: BUILD_INFO.imageSha,
       builtAt: BUILD_INFO.builtAt,
       ready: existsSync(READY_FILE),
+      profile: desktopEnv.profile || "standard",
+      lowMem: Boolean(desktopEnv.lowMem),
+      desktopSleeping,
+      desktopSleepMs: DESKTOP_SLEEP_MS,
       ephemeral: EPHEMERAL,
       dropPrivileges: Boolean(privilegeDrop?.active),
       desktopUser: String(privilegeDrop?.desktopUser || "root"),
@@ -4829,6 +5022,9 @@ async function handle(req, res) {
       const session = mintViewerSession();
       const cookieHeader = buildViewerCookieHeader(req, session.ticket, session.ttlMs);
       if (isEmbed && url.pathname === "/viewer/index.html") {
+        if (desktopSleeping) {
+          await ensureDesktopServices();
+        }
         const fullPath = resolve(VIEWER_DIR, "index.html");
         const info = await stat(fullPath).catch(() => null);
         if (!info?.isFile()) return json(res, 404, { error: "not found" });
@@ -5285,6 +5481,8 @@ async function handle(req, res) {
       idleMs: controlHub.getIdleMs(inflight),
       idleTimeoutMs: IDLE_TIMEOUT_MS,
       idleShutdownState,
+      desktopSleeping,
+      desktopSleepMs: DESKTOP_SLEEP_MS,
       selfShutdown: getSelfShutdownCapabilities(process.env),
       health: {
         ready: existsSync(READY_FILE),
@@ -5609,6 +5807,9 @@ async function handle(req, res) {
       info = await stat(fullPath).catch(() => null);
     }
     if (!info?.isFile()) return json(res, 404, { error: "not found" });
+    if (vPath === "/index.html" && desktopSleeping) {
+      await ensureDesktopServices();
+    }
     const contentType = MIME_TYPES[extname(fullPath).toLowerCase()] || "application/octet-stream";
     const cacheControl = vPath === "/index.html" || isViewerModule ? "no-store" : "public, max-age=3600";
     const slidingCookie = vPath === "/index.html" ? maybeBuildSlidingViewerCookie(req) : null;
@@ -5790,6 +5991,8 @@ async function handle(req, res) {
       idleTimeoutMs: IDLE_TIMEOUT_MS,
       idleAutoShutdown: IDLE_TIMEOUT_MS > 0,
       idleShutdownState,
+      desktopSleeping,
+      desktopSleepMs: DESKTOP_SLEEP_MS,
       selfShutdown: getSelfShutdownCapabilities(process.env),
       cdpIdleDetachMs: CDP_IDLE_DETACH_MS,
       lastIdleError: lastIdleError || undefined,
@@ -5870,6 +6073,28 @@ async function handle(req, res) {
       return;
     } finally {
       res.removeListener("close", onDisconnect);
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/desktop/sleep") {
+    try {
+      const result = await sleepDesktop({ reason: "api" });
+      return json(res, result.status || (result.ok ? 200 : 500), result);
+    } catch (err) {
+      return json(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err), desktopSleeping });
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/desktop/wake") {
+    try {
+      const result = await wakeDesktop({ reason: "api" });
+      return json(res, 200, result);
+    } catch (err) {
+      return json(res, shuttingDown ? 409 : 500, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        desktopSleeping,
+      });
     }
   }
 
@@ -6065,12 +6290,21 @@ function forwardNoVncUpgrade(req, clientSocket, headBytes) {
     headers: proxyHeaders(req),
   });
 
+  let counted = false;
+  const releaseVncCount = () => {
+    if (!counted) return;
+    counted = false;
+    activeVncSockets = Math.max(0, activeVncSockets - 1);
+  };
   const abortBoth = (peer) => {
+    releaseVncCount();
     try { clientSocket.destroy(); } catch {}
     try { peer?.destroy(); } catch {}
   };
 
   upstreamReq.once("upgrade", (upstreamRes, upstreamSock, upstreamHead) => {
+    counted = true;
+    activeVncSockets += 1;
     const statusLine = `HTTP/1.1 ${upstreamRes.statusCode} ${upstreamRes.statusMessage}\r\n`;
     const headerLines = Object.entries(upstreamRes.headers)
       .map(([name, val]) => `${name}: ${val}\r\n`)
@@ -6081,8 +6315,14 @@ function forwardNoVncUpgrade(req, clientSocket, headBytes) {
 
     upstreamSock.once("error", () => abortBoth(upstreamSock));
     clientSocket.once("error", () => abortBoth(upstreamSock));
-    upstreamSock.once("close", () => clientSocket.end());
-    clientSocket.once("close", () => upstreamSock.end());
+    upstreamSock.once("close", () => {
+      releaseVncCount();
+      clientSocket.end();
+    });
+    clientSocket.once("close", () => {
+      releaseVncCount();
+      upstreamSock.end();
+    });
     upstreamSock.pipe(clientSocket);
     clientSocket.pipe(upstreamSock);
   });
@@ -6132,6 +6372,14 @@ server.on("upgrade", async (req, socket, head) => {
     return;
   }
   if (url.pathname === "/viewer/live") {
+    if (desktopSleeping) {
+      try {
+        await ensureDesktopServices();
+      } catch {
+        socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+        return;
+      }
+    }
     liveEngine.handleUpgrade(req, socket, head);
     return;
   }
@@ -6160,6 +6408,14 @@ if (IDLE_TIMEOUT_MS > 0) {
   idleTimer.unref();
 }
 
+let desktopSleepTimer = null;
+if (DESKTOP_SLEEP_MS > 0 && DESKTOP_SLEEP_CHECK_INTERVAL_MS > 0) {
+  desktopSleepTimer = setInterval(() => {
+    void checkIdleDesktopSleep();
+  }, DESKTOP_SLEEP_CHECK_INTERVAL_MS);
+  desktopSleepTimer.unref();
+}
+
 let cdpDetachTimer = null;
 if (CDP_IDLE_DETACH_MS > 0 && CDP_DETACH_CHECK_INTERVAL_MS > 0) {
   cdpDetachTimer = setInterval(() => {
@@ -6172,6 +6428,7 @@ async function handleShutdown(sig) {
   if (shuttingDown) return;
   shuttingDown = true;
   if (idleTimer) clearInterval(idleTimer);
+  if (desktopSleepTimer) clearInterval(desktopSleepTimer);
   if (cdpDetachTimer) clearInterval(cdpDetachTimer);
   clearInterval(overlayGcTimer);
   clipboardWatcher.close();
@@ -6222,7 +6479,8 @@ server.listen(PORT, HOST, () => {
   console.log(
     `[clouddive] authenticated gateway listening on ${HOST}:${PORT} ` +
       `(version=${BUILD_INFO.version}, imageSha=${BUILD_INFO.imageSha}, ` +
-      `resolution=${desktopWidth}x${desktopHeight}, cpus=${RUNTIME_CPU_COUNT}, ephemeral=${EPHEMERAL}, ` +
+      `resolution=${desktopWidth}x${desktopHeight}, profile=${desktopEnv.profile}, lowMem=${desktopEnv.lowMem}, ` +
+      `desktopSleepMs=${DESKTOP_SLEEP_MS}, cpus=${RUNTIME_CPU_COUNT}, ephemeral=${EPHEMERAL}, ` +
       `dropPrivileges=${Boolean(privilegeDrop?.active)}, desktopUser=${privilegeDrop?.desktopUser || "root"}, ` +
       `hideDock=${desktopEnv.hideDock}, tz=${desktopEnv.effectiveTimezone || desktopEnv.timezone || "default"}(${desktopEnv.tzMode || "auto"}), ` +
       `lang=${desktopEnv.effectiveDesktopLang || desktopEnv.desktopLang || "default"}(${desktopEnv.langMode || "auto"}), proxy=${desktopEnv.proxyRedacted || "none"}, ` +

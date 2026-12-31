@@ -1,0 +1,16 @@
+# Minimal Caddy v2 reverse proxy for standalone CloudDive with automatic HTTPS.
+# 1. Replace `desk.example.com` with your domain pointing to this server.
+# 2. Ensure ports 80 and 443 are open in your firewall / security group.
+# 3. Run: caddy run --config docker/Caddyfile.example
+#    (Caddy automatically obtains Let's Encrypt TLS certs and proxies WebSocket + SSE.)
+
+desk.example.com {
+	encode zstd gzip
+
+	reverse_proxy 127.0.0.1:18866 {
+		# Keep SSE (/viewer/events, /viewer/chat/send) unbuffered
+		flush_interval -1
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-Host {host}
+	}
+}

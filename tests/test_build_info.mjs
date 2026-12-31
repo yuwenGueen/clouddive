@@ -32,15 +32,26 @@ const CLI_SCRIPT = join(ROOT, "cli", "clouddive");
 const tmpRoot = mkdtempSync(join(tmpdir(), "clouddive-build-info-"));
 
 try {
-  // 1. Single source of truth: runtime/build-info.mjs CLOUDDIVE_VERSION === cli/clouddive VERSION
+  // 1. Single source of truth: root VERSION === runtime/build-info.mjs CLOUDDIVE_VERSION === cli/clouddive VERSION
+  const rootVersion = readFileSync(join(ROOT, "VERSION"), "utf8").trim();
+  assert.match(rootVersion, /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/, "Root VERSION must be valid semver");
   const cliSrc = readFileSync(CLI_SCRIPT, "utf8");
   const verMatch = cliSrc.match(/^VERSION\s*=\s*"([^"]+)"/m);
   assert.ok(verMatch, "Could not find VERSION in cli/clouddive");
   assert.equal(
     CLOUDDIVE_VERSION,
+    rootVersion,
+    `Version drift between root VERSION (${rootVersion}) and runtime/build-info.mjs (${CLOUDDIVE_VERSION})`,
+  );
+  assert.equal(
+    CLOUDDIVE_VERSION,
     verMatch[1],
     `Version drift between runtime/build-info.mjs (${CLOUDDIVE_VERSION}) and cli/clouddive (${verMatch[1]})`,
   );
+  const syncCheck = spawnSync(process.execPath, [join(ROOT, "scripts", "sync-version.mjs"), "--check"], {
+    encoding: "utf8",
+  });
+  assert.equal(syncCheck.status, 0, `scripts/sync-version.mjs --check failed: ${syncCheck.stderr}`);
 
   // 2. Sanitization and formatting helpers
   assert.equal(sanitizeVersion("1.2.3"), "1.2.3");
@@ -165,13 +176,17 @@ try {
   assert.ok(dockerfile.includes("node --check /opt/clouddive/runtime/build-info.mjs"));
 
   const cnbYml = readFileSync(join(ROOT, ".cnb.yml"), "utf8");
+  assert.ok(cnbYml.includes("CLOUDDIVE_VERSION="));
   assert.ok(cnbYml.includes("CLOUDDIVE_IMAGE_SHA="));
   assert.ok(cnbYml.includes("CLOUDDIVE_BUILT_AT="));
+  assert.ok(cnbYml.includes("tag_push:"));
   assert.ok(cnbYml.includes("/opt/clouddive/runtime/build-info.json"));
 
   const ghYml = readFileSync(join(ROOT, ".github", "workflows", "build-image.yml"), "utf8");
+  assert.ok(ghYml.includes("CLOUDDIVE_VERSION="));
   assert.ok(ghYml.includes("CLOUDDIVE_IMAGE_SHA="));
   assert.ok(ghYml.includes("CLOUDDIVE_BUILT_AT="));
+  assert.ok(ghYml.includes("contents: write"));
   assert.ok(ghYml.includes("/opt/clouddive/runtime/build-info.json"));
 
   // 6. docker-compose.yml quickstart invariants
@@ -179,7 +194,11 @@ try {
   assert.ok(composeYml.includes("ghcr.io/yuwengueen/clouddive:latest"));
   assert.ok(composeYml.includes("docker.cnb.cool/yuwen-gueen/clouddive:latest"));
   assert.ok(composeYml.includes("127.0.0.1:${CLOUDDIVE_PORT:-18866}:18866"));
-  assert.ok(composeYml.includes('shm_size: "1gb"'));
+  assert.ok(composeYml.includes('shm_size: "${CLOUDDIVE_SHM_SIZE:-1gb}"'));
+  assert.ok(composeYml.includes('mem_limit: "${CLOUDDIVE_MEM_LIMIT:-4g}"'));
+  assert.ok(composeYml.includes('CLOUDDIVE_BACKEND: "docker"'));
+  assert.ok(composeYml.includes("CLOUDDIVE_PROFILE"));
+  assert.ok(composeYml.includes("CLOUDDIVE_DESKTOP_SLEEP_MS"));
   assert.ok(composeYml.includes("CLOUDDIVE_EPHEMERAL"));
   assert.ok(composeYml.includes("CLOUDDIVE_API_TOKEN"));
   assert.ok(composeYml.includes("clouddive-workspace:/workspace"));

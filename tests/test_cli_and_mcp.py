@@ -3030,7 +3030,7 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 check=True,
             )
             combined_cnb = proc_cnb.stdout + proc_cnb.stderr
-            self.assertIn("Select cloud backend [1=cnb (China free, default) / 2=github (Codespaces free 60h/mo)] [cnb]:", combined_cnb)
+            self.assertIn("Select backend [1=cnb (China free, default) / 2=github (Codespaces free 60h/mo) / 3=docker (Self-hosted)] [cnb]:", combined_cnb)
             self.assertIn("https://cnb.cool/profile/token", combined_cnb)
             self.assertIn("repo-code:rw", combined_cnb)
             self.assertIn("group-resource:rw", combined_cnb)

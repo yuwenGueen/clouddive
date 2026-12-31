@@ -45,6 +45,8 @@ const FORBIDDEN_START_URL_CHARS_RE = /[\x00-\x1f\x7f\s'"`;$`\\<>]/;
 const MAX_START_URL_LENGTH = 2048;
 
 export const DEFAULT_IDLE_TIMEOUT_MS = 1_800_000;
+export const DEFAULT_DESKTOP_SLEEP_MS = 0;
+export const VALID_PROFILES = Object.freeze(["standard", "lite"]);
 const DURATION_RE = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)?$/i;
 const DURATION_MULTIPLIERS = Object.freeze({
   ms: 1,
@@ -95,6 +97,49 @@ export function resolveIdleTimeoutMs(env = process.env, fallbackMs = DEFAULT_IDL
   }
 
   return fallbackMs;
+}
+
+export function parseProfileSetting(rawProfile, rawLowMem) {
+  const norm = String(rawProfile ?? "").trim().toLowerCase();
+  let profile = "standard";
+  let warning = null;
+  if (norm === "lite") {
+    profile = "lite";
+  } else if (norm && norm !== "standard") {
+    warning = "Invalid CLOUDDIVE_PROFILE value (use standard or lite); defaulting to standard.";
+  }
+  const lowMem = profile === "lite" || parseTruthyFlag(rawLowMem, false);
+  return { profile, lowMem, warning };
+}
+
+export function parseDesktopSleepSetting(raw, fallbackMs = DEFAULT_DESKTOP_SLEEP_MS) {
+  if (raw === undefined || raw === null) {
+    return { desktopSleepMs: fallbackMs, valid: true, warning: null };
+  }
+  if (raw === false) {
+    return { desktopSleepMs: 0, valid: true, warning: null };
+  }
+  const trimmed = String(raw).trim().toLowerCase();
+  if (!trimmed) {
+    return { desktopSleepMs: fallbackMs, valid: true, warning: null };
+  }
+  if (FALSY_VALUES.has(trimmed)) {
+    return { desktopSleepMs: 0, valid: true, warning: null };
+  }
+  const parsed = parseDurationMs(trimmed);
+  if (parsed === null) {
+    return {
+      desktopSleepMs: fallbackMs,
+      valid: false,
+      warning: "Invalid CLOUDDIVE_DESKTOP_SLEEP_MS value (use e.g. 30m, 1800000, or 0); defaulting to disabled.",
+    };
+  }
+  return { desktopSleepMs: parsed, valid: true, warning: null };
+}
+
+export function resolveDesktopSleepMs(env = process.env, fallbackMs = DEFAULT_DESKTOP_SLEEP_MS) {
+  const src = env || {};
+  return parseDesktopSleepSetting(src.CLOUDDIVE_DESKTOP_SLEEP_MS, fallbackMs).desktopSleepMs;
 }
 
 export function redactStartUrl(raw) {
@@ -660,6 +705,8 @@ function deriveDefaultLiveVoiceLang(effectiveDesktopLang, preferChinese) {
 export function resolveDesktopEnv(env = process.env) {
   const src = env || {};
   const ephemeral = parseEphemeralFlag(src.CLOUDDIVE_EPHEMERAL);
+  const profileInfo = parseProfileSetting(src.CLOUDDIVE_PROFILE, src.CLOUDDIVE_LOW_MEM);
+  const desktopSleepInfo = parseDesktopSleepSetting(src.CLOUDDIVE_DESKTOP_SLEEP_MS);
   const autoOverlayInfo = parseAutoOverlaySetting(src.CLOUDDIVE_AUTO_OVERLAY);
   const hideDock = parseHideDockFlag(src.CLOUDDIVE_HIDE_DOCK);
   const displayBackendInfo = parseDisplayBackend(src.CLOUDDIVE_DISPLAY_BACKEND);
@@ -682,15 +729,16 @@ export function resolveDesktopEnv(env = process.env) {
   const idleTimeoutMs = resolveIdleTimeoutMs(src);
 
   const warnings = [...privilegeSpec.warnings];
-  for (const item of [autoOverlayInfo, displayBackendInfo, tzInfo, langInfo, proxyInfo, startUrlInfo]) {
+  for (const item of [profileInfo, desktopSleepInfo, autoOverlayInfo, displayBackendInfo, tzInfo, langInfo, proxyInfo, startUrlInfo]) {
     if (item.warning) warnings.push(item.warning);
   }
 
   const backendRaw = String(src.CLOUDDIVE_BACKEND ?? "").trim().toLowerCase();
   const isGithubBackend = backendRaw === "github";
   const isCnbBackend = backendRaw === "cnb";
-  const codespaces = isGithubBackend || src.CODESPACES === "true" || Boolean(src.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN);
-  const cnb = isCnbBackend || Boolean(src.CNB_BUILD_ID || src.CNB_REPO_SLUG || src.CNB_WORKSPACE || src.CNB_VSCODE_PROXY_URI);
+  const isDockerBackend = backendRaw === "docker";
+  const codespaces = !isDockerBackend && (isGithubBackend || src.CODESPACES === "true" || Boolean(src.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN));
+  const cnb = !isDockerBackend && (isCnbBackend || Boolean(src.CNB_BUILD_ID || src.CNB_REPO_SLUG || src.CNB_WORKSPACE || src.CNB_VSCODE_PROXY_URI));
   const preferBaidu = !codespaces && (cnb || CHINA_TIMEZONES.has(tzInfo.timezone));
   const preferChinese = !codespaces && (cnb || CHINA_TIMEZONES.has(tzInfo.timezone));
   const effectiveTimezone =
@@ -714,6 +762,9 @@ export function resolveDesktopEnv(env = process.env) {
 
   return {
     ephemeral,
+    profile: profileInfo.profile,
+    lowMem: profileInfo.lowMem,
+    desktopSleepMs: desktopSleepInfo.desktopSleepMs,
     autoOverlay: autoOverlayInfo.enabled,
     hideDock,
     displayBackend: displayBackendInfo.backend,
@@ -751,6 +802,8 @@ export function resolveDesktopEnv(env = process.env) {
 export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
   return {
     ephemeral: Boolean(resolved.ephemeral),
+    profile: resolved.profile || "standard",
+    lowMem: Boolean(resolved.lowMem),
     autoOverlay: Boolean(resolved.autoOverlay),
     hideDock: Boolean(resolved.hideDock),
     dropPrivileges: Boolean(resolved.dropPrivileges),
@@ -874,6 +927,9 @@ function runCli(argv) {
     // Emit NUL-delimited key/value pairs so bash can read safely without eval or shell injection.
     const pairs = [
       ["DESK_EPHEMERAL", resolved.ephemeral ? "1" : "0"],
+      ["DESK_PROFILE", resolved.profile || "standard"],
+      ["DESK_LOW_MEM", resolved.lowMem ? "1" : "0"],
+      ["DESK_SLEEP_MS", String(resolved.desktopSleepMs || 0)],
       ["DESK_HIDE_DOCK", resolved.hideDock ? "1" : "0"],
       ["DESK_DISPLAY_BACKEND", resolved.displayBackend],
       ["DESK_AUDIO_ENABLED", resolved.audioEnabled ? "1" : "0"],

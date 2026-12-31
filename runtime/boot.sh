@@ -315,8 +315,8 @@ if [ ! -e "$RUNTIME_DIR/viewer/vendor" ] && [ -d /usr/share/novnc/vendor ]; then
   ln -sfn /usr/share/novnc/vendor "$RUNTIME_DIR/viewer/vendor"
 fi
 
-# Detect backend dynamically (supports both CNB and GitHub Codespaces).
-BACKEND="${CLOUDDIVE_BACKEND:-}"
+# Detect backend dynamically (supports CNB, GitHub Codespaces, and standalone Docker).
+BACKEND="$(printf '%s' "${CLOUDDIVE_BACKEND:-}" | tr '[:upper:]' '[:lower:]')"
 if [ -z "$BACKEND" ]; then
   if [ "${CODESPACES:-}" = "true" ] || { [ -n "${CODESPACE_NAME:-}" ] && [ -z "${CNB_BUILD_ID:-}" ]; }; then
     BACKEND="github"
@@ -330,8 +330,10 @@ if [ "$BACKEND" = "github" ] && [ -z "${CLOUDDIVE_REPO:-}" ] && [ -n "${GITHUB_R
   export CLOUDDIVE_REPO="$GITHUB_REPOSITORY"
 fi
 
-# Detect ephemeral mode and optional privilege-drop settings from desktop-env.mjs.
+# Detect ephemeral mode, profile/lowMem, and optional privilege-drop settings from desktop-env.mjs.
 IS_EPHEMERAL=0
+DESK_PROFILE="standard"
+DESK_LOW_MEM=0
 DESK_DROP_PRIVILEGES=0
 DESK_USER="clouddive"
 DESK_ALLOW_SUDO=0
@@ -339,6 +341,8 @@ if command -v node >/dev/null 2>&1 && [ -f "$RUNTIME_DIR/desktop-env.mjs" ]; the
   while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
     case "$_k" in
       DESK_EPHEMERAL) IS_EPHEMERAL="$_v" ;;
+      DESK_PROFILE) DESK_PROFILE="$_v" ;;
+      DESK_LOW_MEM) DESK_LOW_MEM="$_v" ;;
       DESK_DROP_PRIVILEGES) DESK_DROP_PRIVILEGES="$_v" ;;
       DESK_USER) DESK_USER="$_v" ;;
       DESK_ALLOW_SUDO) DESK_ALLOW_SUDO="$_v" ;;
@@ -348,6 +352,14 @@ else
   case "$(printf '%s' "${CLOUDDIVE_EPHEMERAL:-}" | tr '[:upper:]' '[:lower:]')" in
     1|true|yes|on) IS_EPHEMERAL=1 ;;
   esac
+  if [ "$(printf '%s' "${CLOUDDIVE_PROFILE:-}" | tr '[:upper:]' '[:lower:]')" = "lite" ]; then
+    DESK_PROFILE="lite"
+    DESK_LOW_MEM=1
+  else
+    case "$(printf '%s' "${CLOUDDIVE_LOW_MEM:-}" | tr '[:upper:]' '[:lower:]')" in
+      1|true|yes|on) DESK_LOW_MEM=1 ;;
+    esac
+  fi
 fi
 
 DROP_PRIVS_ACTIVE=0
@@ -414,7 +426,13 @@ fi
 unset _trimmed_api_token
 
 RESTORE_RC=0
-if [ "$IS_EPHEMERAL" = "1" ]; then
+if [ "$BACKEND" = "docker" ]; then
+  echo "[clouddive] standalone Docker mode (CLOUDDIVE_BACKEND=docker): using mounted local /workspace volume; skipping remote cloud archive restore."
+  _ephem_bool="false"
+  [ "$IS_EPHEMERAL" = "1" ] && _ephem_bool="true"
+  printf '{"ok":true,"backend":"docker","ephemeral":%s,"localVolume":true,"skipped":true,"reason":"docker-local-volume","restored":false,"fresh":false,"restoreFailed":false}\n' "$_ephem_bool" > "$STATE_DIR/last-restore.json"
+  touch "$STATE_DIR/ready"
+elif [ "$IS_EPHEMERAL" = "1" ]; then
   echo "[clouddive] ephemeral mode enabled (CLOUDDIVE_EPHEMERAL=1, backend=${BACKEND}): skipping remote state restore."
   printf '{"ok":true,"backend":"%s","ephemeral":true,"skipped":true,"reason":"ephemeral","restored":false,"fresh":true,"restoreFailed":false}\n' "$BACKEND" > "$STATE_DIR/last-restore.json"
   touch "$STATE_DIR/ready"
@@ -485,8 +503,10 @@ if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
   chown "${TARGET_UID}:${TARGET_GID}" "$TARGET_HOME" 2>/dev/null || true
 fi
 
-# Mark clean right after a successful restore/fresh/ephemeral boot so an idle shutdown skips redundant upload.
-if [ "$IS_EPHEMERAL" = "1" ]; then
+# Mark clean right after a successful restore/fresh/ephemeral/docker boot so an idle shutdown skips redundant upload.
+if [ "$BACKEND" = "docker" ]; then
+  printf '{"savedAt":"boot-docker","reason":"docker-local-volume","localVolume":true}\n' > "$STATE_DIR/saved-clean"
+elif [ "$IS_EPHEMERAL" = "1" ]; then
   printf '{"savedAt":"boot-ephemeral","reason":"ephemeral","ephemeral":true}\n' > "$STATE_DIR/saved-clean"
 elif [ "$RESTORE_RC" -eq 0 ] && [ ! -f "$STATE_DIR/restore-failed" ]; then
   printf '{"savedAt":"boot-clean","reason":"boot"}\n' > "$STATE_DIR/saved-clean"
@@ -495,13 +515,17 @@ fi
 # Resolve desktop resolution once (single source of truth shared by gateway, Xvfb, Chrome, and automation daemon).
 DESK_W=1920
 DESK_H=1080
+if [ "$DESK_LOW_MEM" = "1" ] || [ "$DESK_PROFILE" = "lite" ]; then
+  DESK_W=1280
+  DESK_H=800
+fi
 RAW_RESOLUTION="${CLOUDDIVE_RESOLUTION:-}"
 if [ -z "$RAW_RESOLUTION" ] && [ -f "$RUN_DIR/resolution" ]; then
   RAW_RESOLUTION="$(tr -d '[:space:]' < "$RUN_DIR/resolution" 2>/dev/null || true)"
 fi
 if command -v node >/dev/null 2>&1 && [ -f "$RUNTIME_DIR/resolution.mjs" ]; then
   CPU_COUNT="$(nproc 2>/dev/null || echo 1)"
-  if read -r _rw _rh < <(CLOUDDIVE_RESOLUTION="$RAW_RESOLUTION" node "$RUNTIME_DIR/resolution.mjs" --resolve --cpus "$CPU_COUNT"); then
+  if read -r _rw _rh < <(CLOUDDIVE_RESOLUTION="$RAW_RESOLUTION" CLOUDDIVE_PROFILE="$DESK_PROFILE" CLOUDDIVE_LOW_MEM="$DESK_LOW_MEM" node "$RUNTIME_DIR/resolution.mjs" --resolve --cpus "$CPU_COUNT"); then
     DESK_W="$_rw"
     DESK_H="$_rh"
   fi
@@ -512,7 +536,7 @@ if [ "$DROP_PRIVS_ACTIVE" = "1" ]; then
   chown "${TARGET_UID}:${TARGET_GID}" "$RUN_DIR/resolution" 2>/dev/null || true
   chown -R "${TARGET_UID}:${TARGET_GID}" "$STATE_DIR" 2>/dev/null || true
 fi
-echo "[clouddive] resolved desktop resolution: ${CLOUDDIVE_RESOLUTION} (requested=${RAW_RESOLUTION:-default})"
+echo "[clouddive] resolved desktop resolution: ${CLOUDDIVE_RESOLUTION} (requested=${RAW_RESOLUTION:-default}, profile=${DESK_PROFILE}, lowMem=${DESK_LOW_MEM})"
 
 # Start single-port authenticated gateway + in-memory control hub + idle watchdog detached.
 if ! curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then

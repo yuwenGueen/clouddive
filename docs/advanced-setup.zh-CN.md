@@ -250,30 +250,35 @@ clouddive down
 
 ---
 
-### 方案 C：本地 Docker / 自建服务器（10 秒一键体验）
+### 方案 C：单机 Docker 独立部署（自有 VPS / 本地 Linux / macOS，`--backend docker`）
 
-想在本机或自建服务器零配置快速体验完整 CloudDive 桌面与实时流？直接使用仓库根目录内置的 [`docker-compose.yml`](../docker-compose.yml)（默认拉取 `ghcr.io/yuwengueen/clouddive:latest`、仅绑定 `127.0.0.1:18866`、`shm_size: 1gb`、本地持久化命名卷挂 `/workspace`、内置 `healthcheck` 与 `CLOUDDIVE_EPHEMERAL=1`）：
+在自己的 Docker 宿主机运行单人常驻桌面，`/workspace` 卷直接本地持久化，无需 CNB 或 GitHub 账号：
+
+- **低配自动选档（`standard` / `lite`）**：`./docker/deploy.sh` 首次初始化自动检测 CPU 和内存。`<=4C` 或 `<6 GiB` 内存的机器自动启用 `CLOUDDIVE_PROFILE=lite`（默认 `1280x800`、`auto` 帧率锁 20fps、低内存 Chrome `--renderer-process-limit=4`、`2g` 内存与 `512m` `/dev/shm` 上限）。也可手动传 `--profile standard|lite`。
+- **闲置桌面休眠与秒级唤醒**：`docker-compose.yml` 默认 `CLOUDDIVE_DESKTOP_SLEEP_MS=30m`（设 `0` 关闭）。无活跃 Viewer 且闲置达阈值时自动停止 X11/Chrome 释放内存，同时保留网关进程（`/health` 保持 `200 ready: true` 不误杀容器）；收到 Viewer 访问、`/viewer-ticket`、`/browser`、`/desktop` 或 `clouddive up` 时单并发锁秒级唤醒。
+- **安全网络边界**：默认仅绑定 `127.0.0.1:18866`。远程访问请用 [`docker/Caddyfile.example`](../docker/Caddyfile.example) 套一层自动 HTTPS 反代（支持 WebSocket 与 SSE）。
 
 ```bash
-# 1. 使用 Docker Compose 一键启动（传入至少 16 位强随机 Token，或写入同目录 .env）
-export CLOUDDIVE_API_TOKEN="$(openssl rand -hex 24)"
-docker compose up -d
-# 国内推荐改用 CNB 公开镜像源：
-# CLOUDDIVE_IMAGE=docker.cnb.cool/yuwen-gueen/clouddive:latest docker compose up -d
+# 1. 一键部署（自动生成 0600 .env 口令、拉镜像启动并签发首个 Viewer 链接）
+./docker/deploy.sh up --mirror cnb              # 国内 CNB 镜像源（海外直接 `./docker/deploy.sh up`）
+./docker/deploy.sh up --url https://desk.example.com --profile lite
 
-# 或使用 `docker run` 一行体验：
-docker run -d --name clouddive --init --shm-size=1g \
-  -p 127.0.0.1:18866:18866 \
-  -v clouddive-workspace:/workspace \
-  -e CLOUDDIVE_EPHEMERAL=1 \
-  -e CLOUDDIVE_IDLE_TIMEOUT_MS=0 \
-  -e CLOUDDIVE_API_TOKEN="$CLOUDDIVE_API_TOKEN" \
-  ghcr.io/yuwengueen/clouddive:latest \
-  /bin/bash -lc '/usr/local/bin/clouddive-boot && tail -f /tmp/clouddive/server.log'
+# 常用运维命令
+./docker/deploy.sh status                       # 查看版本、档位、休眠状态
+./docker/deploy.sh viewer                       # 签发 30 分钟 Viewer 链接
+./docker/deploy.sh update                       # 拉取最新镜像重建
+./docker/deploy.sh down                         # 停容器（保留 /workspace 数据卷）
+./docker/deploy.sh connect                      # 查看接入命令（不打印完整明文 Token）
 
-# 2. 获取 30 分钟签权 Viewer 链接（在浏览器打开返回的 viewerUrl 即可操作）
-curl -fsS -X POST http://127.0.0.1:18866/viewer-ticket \
-  -H "Authorization: Bearer ${CLOUDDIVE_API_TOKEN}"
+# 2. 接入本机 CLI 与 MCP（`clouddive mcp` 18 工具原生支持 docker 后端）
+clouddive init --backend docker --docker-url https://desk.example.com --api-token "<服务器-.env-中的-Token>"
+# 本机回环可直接用 http://：
+# clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token "<Token>"
+clouddive doctor
+clouddive up && clouddive viewer --window       # 若桌面在休眠，自动秒唤醒
+clouddive down                                  # 让桌面休眠释放内存（不杀容器；停容器在宿主机运行 deploy.sh down）
 ```
+
+如需手动配置，复制 [`docker/.env.example`](../docker/.env.example) 为 `.env`（`chmod 600`），填入 `CLOUDDIVE_API_TOKEN` 后运行 `docker compose up -d`。
 
 ---

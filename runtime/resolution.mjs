@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import { availableParallelism, cpus as osCpus } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { buildPrivilegeDropCommand } from "./desktop-env.mjs";
+import { buildPrivilegeDropCommand, parseProfileSetting } from "./desktop-env.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -115,22 +115,26 @@ export function isValidResolution(width, height) {
 
 /**
  * Resolve a CLOUDDIVE_RESOLUTION spec into concrete even dimensions.
- * - empty / "default" -> 1920x1080 (global default desktop resolution)
- * - "auto"            -> <=2 (or <4) CPUs: 1280x800; >=4 CPUs: 1920x1200
+ * - empty / "default" -> 1280x800 in lite/lowMem mode; otherwise 1920x1080
+ * - "auto"            -> <=2 (or <4) CPUs: 1280x800; >=4 CPUs: 1920x1200 (1280x800 in lite/lowMem)
  * - "WxH" (case-ins.) -> validated even integers within 640..3840 x 480..2160
- * - invalid           -> throws when strict=true; otherwise falls back to 1920x1080 with warning
+ * - invalid           -> throws when strict=true; otherwise falls back to default with warning
  */
-export function parseResolutionSpec(raw, { cpuCount = null, strict = false } = {}) {
+export function parseResolutionSpec(raw, { cpuCount = null, strict = false, lowMem = false, profile = "standard" } = {}) {
   const trimmed = String(raw ?? "").trim();
   const lower = trimmed.toLowerCase();
+  const isLowMem = Boolean(lowMem) || String(profile || "").trim().toLowerCase() === "lite";
+  const defaultW = isLowMem ? AUTO_LOW_WIDTH : DEFAULT_WIDTH;
+  const defaultH = isLowMem ? AUTO_LOW_HEIGHT : DEFAULT_HEIGHT;
+  const defaultRes = `${defaultW}x${defaultH}`;
 
   if (lower === "" || lower === "default") {
     return {
-      width: DEFAULT_WIDTH,
-      height: DEFAULT_HEIGHT,
-      resolution: DEFAULT_RESOLUTION,
-      spec: "default",
-      source: "default",
+      width: defaultW,
+      height: defaultH,
+      resolution: defaultRes,
+      spec: isLowMem ? "lite" : "default",
+      source: isLowMem ? "lite-default" : "default",
       warning: null,
     };
   }
@@ -138,8 +142,8 @@ export function parseResolutionSpec(raw, { cpuCount = null, strict = false } = {
   if (lower === "auto") {
     const parsedCpu = cpuCount === null || cpuCount === undefined ? NaN : Number(cpuCount);
     const effectiveCpus = Number.isInteger(parsedCpu) && parsedCpu >= 1 ? parsedCpu : detectCpuCount();
-    const width = effectiveCpus >= AUTO_HIGH_CPU_THRESHOLD ? AUTO_HIGH_WIDTH : AUTO_LOW_WIDTH;
-    const height = effectiveCpus >= AUTO_HIGH_CPU_THRESHOLD ? AUTO_HIGH_HEIGHT : AUTO_LOW_HEIGHT;
+    const width = isLowMem ? AUTO_LOW_WIDTH : (effectiveCpus >= AUTO_HIGH_CPU_THRESHOLD ? AUTO_HIGH_WIDTH : AUTO_LOW_WIDTH);
+    const height = isLowMem ? AUTO_LOW_HEIGHT : (effectiveCpus >= AUTO_HIGH_CPU_THRESHOLD ? AUTO_HIGH_HEIGHT : AUTO_LOW_HEIGHT);
     return {
       width,
       height,
@@ -168,19 +172,19 @@ export function parseResolutionSpec(raw, { cpuCount = null, strict = false } = {
   }
 
   const errMsg =
-    `Invalid resolution '${trimmed}'. Use 'default' (${DEFAULT_RESOLUTION}), 'auto', ` +
+    `Invalid resolution '${trimmed}'. Use 'default' (${defaultRes}), 'auto', ` +
     `or an even WxH within ${MIN_WIDTH}..${MAX_WIDTH} x ${MIN_HEIGHT}..${MAX_HEIGHT} ` +
     `(presets: ${PRESET_RESOLUTIONS.join(", ")}).`;
   if (strict) {
     throw new Error(errMsg);
   }
   return {
-    width: DEFAULT_WIDTH,
-    height: DEFAULT_HEIGHT,
-    resolution: DEFAULT_RESOLUTION,
-    spec: "default",
+    width: defaultW,
+    height: defaultH,
+    resolution: defaultRes,
+    spec: isLowMem ? "lite" : "default",
     source: "fallback",
-    warning: `${errMsg} Falling back to ${DEFAULT_RESOLUTION}.`,
+    warning: `${errMsg} Falling back to ${defaultRes}.`,
   };
 }
 
@@ -468,6 +472,12 @@ function runCli(argv) {
   let strict = false;
   let asJson = false;
   let randrList = false;
+  const envProf = parseProfileSetting(
+    process.env.CLOUDDIVE_PROFILE ?? process.env.DESK_PROFILE,
+    process.env.CLOUDDIVE_LOW_MEM ?? process.env.DESK_LOW_MEM,
+  );
+  let profile = envProf.profile;
+  let lowMem = envProf.lowMem;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -480,6 +490,12 @@ function runCli(argv) {
     } else if (arg === "--cpus" && i + 1 < argv.length) {
       const n = Number(argv[++i]);
       if (Number.isInteger(n) && n >= 1) cpuCount = n;
+    } else if (arg === "--profile" && i + 1 < argv.length) {
+      const parsedProf = parseProfileSetting(argv[++i], lowMem);
+      profile = parsedProf.profile;
+      lowMem = parsedProf.lowMem;
+    } else if (arg === "--low-mem") {
+      lowMem = true;
     } else if (arg === "--strict") {
       strict = true;
     } else if (arg === "--json") {
@@ -490,7 +506,7 @@ function runCli(argv) {
   }
 
   try {
-    const resolved = parseResolutionSpec(raw, { cpuCount, strict });
+    const resolved = parseResolutionSpec(raw, { cpuCount, strict, lowMem, profile });
     if (resolved.warning) {
       console.error(`[clouddive] warning: ${resolved.warning}`);
     }

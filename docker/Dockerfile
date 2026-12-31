@@ -91,14 +91,14 @@ RUN printf '%s\n' \
       'fi' \
       'EXTRA_ARGS=(' \
       '  --disable-session-crashed-bubble --noerrdialogs --disable-component-update' \
-      '  --disable-background-networking --disable-sync --disable-renderer-backgrounding' \
-      '  --disable-background-timer-throttling --disable-backgrounding-occluded-windows' \
+      '  --disable-background-networking --disable-sync' \
       ')' \
       'HAS_DISABLED_FEATURES=0' \
       'HAS_LANG=0' \
       'HAS_PROXY=0' \
       'HAS_BYPASS=0' \
       'HAS_HOST_RESOLVER=0' \
+      'HAS_RENDERER_LIMIT=0' \
       'for arg in "$@"; do' \
       '  case "$arg" in' \
       '    --disable-features=*) HAS_DISABLED_FEATURES=1 ;;' \
@@ -106,8 +106,23 @@ RUN printf '%s\n' \
       '    --proxy-server=*) HAS_PROXY=1 ;;' \
       '    --proxy-bypass-list=*) HAS_BYPASS=1 ;;' \
       '    --host-resolver-rules=*) HAS_HOST_RESOLVER=1 ;;' \
+      '    --renderer-process-limit=*) HAS_RENDERER_LIMIT=1 ;;' \
       '  esac' \
       'done' \
+      'IS_LOW_MEM=0' \
+      'case "$(printf "%s" "${DESK_LOW_MEM:-${CLOUDDIVE_LOW_MEM:-0}}" | tr "[:upper:]" "[:lower:]")" in' \
+      '  1|true|yes|on) IS_LOW_MEM=1 ;;' \
+      'esac' \
+      'if [ "$IS_LOW_MEM" -eq 0 ] && [ "$(printf "%s" "${DESK_PROFILE:-${CLOUDDIVE_PROFILE:-}}" | tr "[:upper:]" "[:lower:]")" = "lite" ]; then' \
+      '  IS_LOW_MEM=1' \
+      'fi' \
+      'if [ "$IS_LOW_MEM" -eq 1 ]; then' \
+      '  if [ "$HAS_RENDERER_LIMIT" -eq 0 ]; then' \
+      '    EXTRA_ARGS+=("--renderer-process-limit=4")' \
+      '  fi' \
+      'else' \
+      '  EXTRA_ARGS+=(--disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows)' \
+      'fi' \
       'if [ "$HAS_DISABLED_FEATURES" -eq 0 ]; then' \
       '  case "${DESK_CHROME_TRANSLATE:-0}" in' \
       '    1|true) ;;' \

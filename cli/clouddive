@@ -32,7 +32,8 @@ import urllib.request
 VERSION = "1.0.0"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BACKEND = "cnb"
-VALID_BACKENDS = ("cnb", "github")
+VALID_BACKENDS = ("cnb", "github", "docker")
+DEFAULT_DOCKER_URL = "http://127.0.0.1:18866"
 DEFAULT_BOT_MODE = "isolated"
 VALID_BOT_MODES = ("shared", "isolated")
 DEFAULT_AUTO_CREATE_REPO = False
@@ -753,6 +754,8 @@ def _resolve_cnb_secrets_target(secrets_file, secrets_repo, default_filename):
 
 _INHERITABLE_PROJECT_CFG_KEYS = (
     "CLOUDDIVE_BACKEND",
+    "CLOUDDIVE_DOCKER_URL",
+    "CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP",
     "CLOUDDIVE_PORT",
     "CLOUDDIVE_STATE_TAG",
     "CLOUDDIVE_API_ENDPOINT",
@@ -1133,19 +1136,29 @@ def resolve_config_context(env=None, profile_override=None, mode_override=None, 
     is_subprofile = not explicit_config_dir and bot_mode == "isolated" and effective_profile != "default"
     config_parsed = parse_env_file(config_file) if config_file.is_file() else {}
     own_has_repo = bool(str(config_parsed.get("CLOUDDIVE_REPO") or "").strip())
+    own_has_docker = (
+        str(config_parsed.get("CLOUDDIVE_BACKEND") or "").strip().lower() == "docker"
+        and bool(str(config_parsed.get("CLOUDDIVE_DOCKER_URL") or "").strip())
+    )
+    own_configured = own_has_repo or own_has_docker
     root_has_repo = bool(str(root_cfg.get("CLOUDDIVE_REPO") or "").strip())
+    root_has_docker = (
+        str(root_cfg.get("CLOUDDIVE_BACKEND") or "").strip().lower() == "docker"
+        and bool(str(root_cfg.get("CLOUDDIVE_DOCKER_URL") or "").strip())
+    )
+    root_configured = root_has_repo or root_has_docker
 
     if explicit_config_dir or is_subprofile:
         inherited_from_root = False
         initialized = config_file.is_file()
     elif is_default_project:
         inherited_from_root = False
-        initialized = config_file.is_file() and own_has_repo
+        initialized = config_file.is_file() and own_configured
     else:
-        if own_has_repo:
+        if own_configured:
             inherited_from_root = False
             initialized = True
-        elif root_has_repo:
+        elif root_configured:
             inherited_from_root = True
             initialized = True
         else:
@@ -1243,7 +1256,43 @@ def parse_backend_choice(raw, *, default=DEFAULT_BACKEND):
         return "cnb"
     if val in ("2", "github", "gh", "codespaces", "codespace"):
         return "github"
+    if val in ("3", "docker"):
+        return "docker"
     return normalize_backend(val)
+
+
+def validate_docker_url(raw, *, allow_insecure_http=False, label="--docker-url"):
+    """Validate standalone Docker gateway URL.
+
+    Allows http:// only on loopback (127.0.0.1, localhost, [::1]) unless
+    allow_insecure_http=True is explicitly enabled; remote hosts require https://.
+    """
+    val = _validate_single_line(raw, label)
+    if not val:
+        raise CloudDiveError(
+            f"{label} is required for docker backend (e.g. http://127.0.0.1:18866 or https://desk.example.com)."
+        )
+    if any(ch.isspace() for ch in val):
+        raise CloudDiveError(f"Invalid {label} '{val}': must not contain whitespace.")
+    parsed = urllib.parse.urlparse(val)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise CloudDiveError(
+            f"Invalid {label} '{val}'. Expected http://127.0.0.1:<port> or an https:// URL."
+        )
+    if parsed.username or parsed.password:
+        raise CloudDiveError(f"Invalid {label}: credentials must not be embedded in URL.")
+    if parsed.query or parsed.fragment:
+        raise CloudDiveError(f"Invalid {label}: URL must not include query parameters or fragments.")
+    host = (parsed.hostname or "").strip().lower()
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if scheme == "http" and not is_loopback and not allow_insecure_http:
+        raise CloudDiveError(
+            f"Refusing insecure remote HTTP URL '{val}' for docker backend. "
+            "Put an HTTPS reverse proxy in front (see docker/Caddyfile.example) and use https://, "
+            "or explicitly opt in with --allow-insecure-http / CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP=1."
+        )
+    return val.rstrip("/")
 
 
 def normalize_live_provider(raw, *, default="qwen"):
@@ -1449,7 +1498,7 @@ def collect_effective_chat_env(cfg, *, env_override=None):
 
 def _format_unconfigured_repo_error():
     return (
-        "CLOUDDIVE_REPO is not configured yet. Choose one of the two supported backends to initialize:\n"
+        "CLOUDDIVE_REPO is not configured yet. Choose one of the supported backends to initialize:\n"
         "  Option 1 · CNB (China free direct):\n"
         f"    1) Create CNB token: {CNB_TOKEN_CREATE_URL}\n"
         f"       Required scopes: {', '.join(CNB_REQUIRED_SCOPES)}\n"
@@ -1463,7 +1512,10 @@ def _format_unconfigured_repo_error():
         f"       (Without `gh`, create a pre-scoped PAT: {GITHUB_TOKEN_CREATE_URL})\n"
         "    2) Run: clouddive init --backend github --repo <user>/<private-repo> --generate-keys\n"
         "       (or auto-create a private repo: clouddive init --backend github --create-repo --auto-create --generate-keys)\n"
-        "  Or run the interactive 3-step setup wizard: `clouddive init` (and verify anytime with `clouddive doctor`)."
+        "  Option 3 · Self-Hosted Standalone Docker:\n"
+        "    1) Deploy on your machine/VPS: `./docker/deploy.sh up`\n"
+        "    2) Connect CLI: `clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token <token>`\n"
+        "  Or run the interactive setup wizard: `clouddive init` (and verify anytime with `clouddive doctor`)."
     )
 
 
@@ -1545,6 +1597,8 @@ def load_config(
     cfg = {
         "CLOUDDIVE_BACKEND": DEFAULT_BACKEND,
         "CLOUDDIVE_REPO": "",
+        "CLOUDDIVE_DOCKER_URL": "",
+        "CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP": "",
         "CLOUDDIVE_PORT": DEFAULT_PORT,
         "CLOUDDIVE_STATE_TAG": DEFAULT_STATE_TAG,
         "CLOUDDIVE_API_ENDPOINT": DEFAULT_API_ENDPOINT,
@@ -1639,6 +1693,8 @@ def load_config(
         cfg["CLOUDDIVE_REPO"] = repo_override.strip()
 
     cfg["CLOUDDIVE_REPO"] = cfg["CLOUDDIVE_REPO"].strip().strip("/")
+    cfg["CLOUDDIVE_DOCKER_URL"] = str(cfg.get("CLOUDDIVE_DOCKER_URL") or "").strip().rstrip("/")
+    cfg["CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP"] = str(cfg.get("CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP") or "").strip()
     cfg["CLOUDDIVE_API_ENDPOINT"] = cfg["CLOUDDIVE_API_ENDPOINT"].rstrip("/") or DEFAULT_API_ENDPOINT
     cfg["CLOUDDIVE_GITHUB_API_ENDPOINT"] = (
         cfg["CLOUDDIVE_GITHUB_API_ENDPOINT"].rstrip("/") or DEFAULT_GITHUB_API_ENDPOINT
@@ -1728,6 +1784,23 @@ def require_config(cfg, need_api_token=True, need_repo=True):
             f"`clouddive {proj_flag}profile mode shared`."
         )
     backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    if backend == "docker":
+        raw_url = str(cfg.get("CLOUDDIVE_DOCKER_URL") or "").strip()
+        if not raw_url:
+            raise CloudDiveError(
+                "CLOUDDIVE_DOCKER_URL is not configured for docker backend. "
+                "Run `clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token <token>` "
+                "(or set CLOUDDIVE_DOCKER_URL in ~/.config/clouddive/config.env)."
+            )
+        allow_insecure = parse_bool_flag(cfg.get("CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP"), default=False)
+        validate_docker_url(raw_url, allow_insecure_http=allow_insecure, label="CLOUDDIVE_DOCKER_URL")
+        if need_api_token and not cfg.get("CLOUDDIVE_API_TOKEN"):
+            raise CloudDiveError(
+                "CLOUDDIVE_API_TOKEN is missing for docker backend. "
+                "Run `clouddive init --backend docker --docker-url <url> --api-token <token>` "
+                "or set CLOUDDIVE_API_TOKEN in ~/.config/clouddive/secrets.env (chmod 0600)."
+            )
+        return
     if need_repo and not cfg.get("CLOUDDIVE_REPO"):
         raise CloudDiveError(_format_unconfigured_repo_error())
     if backend == "github":
@@ -2350,11 +2423,12 @@ def format_short_sha(sha):
 
 
 def evaluate_version_drift(remote_version, remote_sha=None, *, local_version=VERSION, backend="cnb"):
-    restart_cmd = (
-        "clouddive down --backend github && clouddive up --backend github"
-        if backend == "github"
-        else "clouddive down && clouddive up"
-    )
+    if backend == "docker":
+        restart_cmd = "./docker/deploy.sh update"
+    elif backend == "github":
+        restart_cmd = "clouddive down --backend github && clouddive up --backend github"
+    else:
+        restart_cmd = "clouddive down && clouddive up"
     rv = remote_version.strip() if isinstance(remote_version, str) else ""
     rsha = remote_sha.strip() if isinstance(remote_sha, str) else ""
     if not rv:
@@ -3281,8 +3355,324 @@ class GitHubBackend:
         return {"backend": "github", "sn": target_name, "codespaceName": target_name, "http": st, "status": info}
 
 
+class DockerBackend:
+    name = "docker"
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+
+    def _base_url(self):
+        allow_insecure = parse_bool_flag(self.cfg.get("CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP"), default=False)
+        return validate_docker_url(
+            self.cfg.get("CLOUDDIVE_DOCKER_URL") or "",
+            allow_insecure_http=allow_insecure,
+            label="CLOUDDIVE_DOCKER_URL",
+        )
+
+    def _sn(self, base_url):
+        parsed = urllib.parse.urlparse(base_url)
+        host = (parsed.hostname or "local").replace(":", "_")
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return f"docker-{host}-{port}"
+
+    def resolve_active(self):
+        base_url = self._base_url()
+        sn = self._sn(base_url)
+        state = {
+            "backend": "docker",
+            "repo": "",
+            "docker_url": base_url,
+            "sn": sn,
+            "base_url": base_url,
+            "webide_url": "",
+        }
+        save_state(self.cfg, state)
+        return state
+
+    def up(self, *, branch=None, wait=300, machine=None, location=None, cpus=None, resolution=None, skip_bootstrap_sync=False, log_stderr=False):
+        cfg = self.cfg
+        base_url = self._base_url()
+        sn = self._sn(base_url)
+        is_local_gw = any(h in base_url for h in ("127.0.0.1", "localhost", "[::1]"))
+        poll_interval = 0.05 if is_local_gw else 0.5
+        deadline = time.monotonic() + max(5, int(wait or 60))
+
+        try:
+            hst, hdata = http_json("GET", f"{base_url}/health", timeout=10)
+        except Exception as exc:
+            raise CloudDiveError(
+                f"Cannot reach CloudDive Docker gateway at {base_url}/health ({exc}). "
+                "Verify the container is running (e.g. `./docker/deploy.sh up`) and URL/proxy are reachable."
+            )
+        if hst != 200 or not isinstance(hdata, dict) or not hdata.get("ok"):
+            raise CloudDiveError(
+                f"CloudDive Docker gateway at {base_url}/health returned unexpected HTTP {hst}: {hdata}"
+            )
+
+        woke_desktop = False
+        if hdata.get("desktopSleeping"):
+            if log_stderr:
+                print(f"CloudDive desktop at {base_url} is sleeping; waking on demand...", file=sys.stderr)
+            wst, wdata = http_json("POST", f"{base_url}/desktop/wake", token=cfg["CLOUDDIVE_API_TOKEN"], body={}, timeout=60)
+            if wst == 401:
+                raise CloudDiveError(
+                    "CloudDive Docker gateway rejected CLOUDDIVE_API_TOKEN (HTTP 401). "
+                    "Verify the token matches CLOUDDIVE_API_TOKEN in the server's .env."
+                )
+            if wst != 200 or not isinstance(wdata, dict) or not wdata.get("ok"):
+                raise CloudDiveError(f"Failed to wake sleeping Docker desktop at {base_url}: HTTP {wst} {wdata}")
+            woke_desktop = True
+
+        health = hdata
+        runtime_grace_deadline = None
+        while time.monotonic() < deadline:
+            try:
+                hst, cur_h = http_json("GET", f"{base_url}/health", timeout=8)
+                if hst == 200 and isinstance(cur_h, dict) and cur_h.get("ok"):
+                    health = cur_h
+                    if cur_h.get("ready") and not cur_h.get("desktopSleeping"):
+                        if _health_services_ready(cur_h):
+                            break
+                        now = time.monotonic()
+                        if runtime_grace_deadline is None:
+                            runtime_grace_deadline = min(deadline, now + (0.3 if is_local_gw else 8.0))
+                        if now >= runtime_grace_deadline:
+                            break
+            except Exception:
+                pass
+            time.sleep(poll_interval)
+
+        if health.get("desktopSleeping"):
+            raise CloudDiveError(f"Timed out waiting for sleeping Docker desktop at {base_url} to wake up.")
+
+        active = {
+            "backend": "docker",
+            "repo": "",
+            "docker_url": base_url,
+            "sn": sn,
+            "base_url": base_url,
+            "webide_url": "",
+            "started_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        save_state(cfg, active)
+
+        sst, status_data = gateway_api(cfg, active, "GET", "/status", timeout=20)
+        if sst == 401:
+            raise CloudDiveError(
+                "CloudDive Docker gateway rejected CLOUDDIVE_API_TOKEN (HTTP 401). "
+                "Verify the token matches CLOUDDIVE_API_TOKEN in the server's .env."
+            )
+        tst, ticket_data = gateway_api(cfg, active, "POST", "/viewer-ticket", {}, timeout=30)
+        if tst == 401:
+            raise CloudDiveError("CloudDive Docker gateway rejected CLOUDDIVE_API_TOKEN on /viewer-ticket (HTTP 401).")
+
+        viewer_url = ""
+        if tst == 200 and isinstance(ticket_data, dict) and ticket_data.get("viewerPath"):
+            viewer_url = base_url + ticket_data["viewerPath"]
+
+        return {
+            "ok": True,
+            "backend": "docker",
+            "startedNew": False,
+            "wokeDesktop": woke_desktop,
+            "repo": "",
+            "dockerUrl": base_url,
+            "sn": sn,
+            "baseUrl": base_url,
+            "webideUrl": "",
+            "viewerUrl": viewer_url,
+            "health": health,
+            "status": status_data if sst == 200 else {},
+        }
+
+    def status(self):
+        cfg = self.cfg
+        base_url = self._base_url()
+        sn = self._sn(base_url)
+        try:
+            hst, hdata = http_json("GET", f"{base_url}/health", timeout=8)
+        except Exception as exc:
+            return {
+                "backend": "docker",
+                "repo": "",
+                "dockerUrl": base_url,
+                "runningCount": 0,
+                "workspaces": [],
+                "error": str(exc),
+            }
+        if hst != 200 or not isinstance(hdata, dict) or not hdata.get("ok"):
+            return {
+                "backend": "docker",
+                "repo": "",
+                "dockerUrl": base_url,
+                "runningCount": 0,
+                "workspaces": [],
+                "error": f"HTTP {hst}",
+            }
+
+        entry = {
+            "sn": sn,
+            "baseUrl": base_url,
+            "dockerUrl": base_url,
+            "profile": hdata.get("profile", "standard"),
+            "lowMem": bool(hdata.get("lowMem")),
+            "desktopSleeping": bool(hdata.get("desktopSleeping")),
+        }
+        try:
+            sst, sdata = http_json("GET", f"{base_url}/status", token=cfg["CLOUDDIVE_API_TOKEN"], timeout=10)
+            entry["gatewayStatus"] = sdata if sst == 200 else {"http": sst}
+        except Exception as exc:
+            entry["gatewayStatus"] = {"error": str(exc)}
+        _attach_gateway_version_info(base_url, entry, backend="docker")
+        return {
+            "backend": "docker",
+            "repo": "",
+            "dockerUrl": base_url,
+            "runningCount": 1,
+            "workspaces": [entry],
+        }
+
+    def down(self, *, no_save=False, keep_record=False, force=False, log_stderr=False):
+        cfg = self.cfg
+        base_url = self._base_url()
+        sn = self._sn(base_url)
+        if log_stderr:
+            print(f"Putting CloudDive Docker desktop at {base_url} to sleep (freeing X11/Chrome memory)...", file=sys.stderr)
+        st, res = http_json("POST", f"{base_url}/desktop/sleep", token=cfg["CLOUDDIVE_API_TOKEN"], body={}, timeout=30)
+        if st == 401:
+            raise CloudDiveError("CloudDive Docker gateway rejected CLOUDDIVE_API_TOKEN (HTTP 401).")
+        if st != 200 or not isinstance(res, dict) or not res.get("ok"):
+            raise CloudDiveError(f"Failed to sleep Docker desktop at {base_url}: HTTP {st} {res}")
+        return {
+            "ok": True,
+            "backend": "docker",
+            "action": "desktop-sleep",
+            "desktopSleeping": True,
+            "alreadySleeping": bool(res.get("alreadySleeping")),
+            "dockerUrl": base_url,
+            "sn": sn,
+            "stopped": [],
+            "deleted": [],
+            "remainingRunning": 1,
+            "containerStopHint": (
+                "Desktop is sleeping (X11/Chrome stopped to save memory; gateway stays awake for instant wake). "
+                "To stop the container on the server, run `./docker/deploy.sh down` (or `docker compose down`)."
+            ),
+        }
+
+    def archives(self):
+        base_url = self._base_url()
+        return {
+            "ok": True,
+            "backend": "docker",
+            "localVolume": True,
+            "dockerUrl": base_url,
+            "repo": "",
+            "tag": "",
+            "archives": [],
+            "message": (
+                "Standalone Docker backend persists /workspace directly on the mounted local volume in real time; "
+                "remote encrypted archives are not used."
+            ),
+        }
+
+    def logs(self, *, sn="", stage=""):
+        base_url = self._base_url()
+        alive, health = _probe_gateway_health(base_url, timeout=5)
+        return {
+            "ok": True,
+            "backend": "docker",
+            "dockerUrl": base_url,
+            "sn": sn or self._sn(base_url),
+            "reachable": alive,
+            "health": health,
+            "hint": "View live container logs on the Docker host with `./docker/deploy.sh logs` or `docker compose logs -f`.",
+        }
+
+
+def verify_docker_gateway(docker_url, api_token, *, timeout=8):
+    """Read-only probe of standalone Docker gateway /health and Bearer /status."""
+    base = str(docker_url or "").strip().rstrip("/")
+    tok = str(api_token or "").strip()
+    try:
+        hst, hdata = http_json("GET", f"{base}/health", timeout=timeout)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reachable": False,
+            "authOk": False,
+            "networkError": True,
+            "httpStatus": None,
+            "message": f"Cannot reach Docker gateway at {base}/health ({exc}).",
+        }
+    if hst != 200 or not isinstance(hdata, dict) or not hdata.get("ok"):
+        return {
+            "ok": False,
+            "reachable": False,
+            "authOk": False,
+            "httpStatus": hst,
+            "message": f"Unexpected /health response from {base} (HTTP {hst}).",
+        }
+    try:
+        sst, sdata = http_json("GET", f"{base}/status", token=tok, timeout=timeout)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reachable": True,
+            "authOk": False,
+            "networkError": True,
+            "httpStatus": None,
+            "version": hdata.get("version"),
+            "profile": hdata.get("profile", "standard"),
+            "lowMem": bool(hdata.get("lowMem")),
+            "desktopSleeping": bool(hdata.get("desktopSleeping")),
+            "message": f"Docker gateway /health reachable, but /status check failed ({exc}).",
+        }
+    if sst == 401:
+        return {
+            "ok": False,
+            "reachable": True,
+            "authOk": False,
+            "httpStatus": 401,
+            "version": hdata.get("version"),
+            "profile": hdata.get("profile", "standard"),
+            "lowMem": bool(hdata.get("lowMem")),
+            "desktopSleeping": bool(hdata.get("desktopSleeping")),
+            "message": "Docker gateway reachable, but CLOUDDIVE_API_TOKEN was rejected (HTTP 401).",
+        }
+    if sst != 200 or not isinstance(sdata, dict) or not sdata.get("ok"):
+        return {
+            "ok": False,
+            "reachable": True,
+            "authOk": False,
+            "httpStatus": sst,
+            "version": hdata.get("version"),
+            "profile": hdata.get("profile", "standard"),
+            "lowMem": bool(hdata.get("lowMem")),
+            "desktopSleeping": bool(hdata.get("desktopSleeping")),
+            "message": f"Docker gateway /status returned HTTP {sst}.",
+        }
+    ver = hdata.get("version") or sdata.get("version") or ""
+    prof = hdata.get("profile") or sdata.get("profile") or "standard"
+    sleeping = bool(hdata.get("desktopSleeping"))
+    state_txt = "sleeping" if sleeping else "awake"
+    return {
+        "ok": True,
+        "reachable": True,
+        "authOk": True,
+        "httpStatus": 200,
+        "version": ver,
+        "profile": prof,
+        "lowMem": bool(hdata.get("lowMem")),
+        "desktopSleeping": sleeping,
+        "message": f"Docker gateway healthy & authenticated (version={ver or 'unknown'}, profile={prof}, desktop={state_txt}).",
+    }
+
+
 def get_backend(cfg):
     backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    if backend == "docker":
+        return DockerBackend(cfg)
     if backend == "github":
         return GitHubBackend(cfg)
     return CnbBackend(cfg)
@@ -3298,10 +3688,14 @@ def _active_cache_key(cfg):
         return ("cnb", "", DEFAULT_PROJECT, "default")
     meta = cfg.get("_profile_meta") or {}
     backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
-    repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip().lower()
+    target = (
+        str(cfg.get("CLOUDDIVE_DOCKER_URL") or "").strip().rstrip("/").lower()
+        if backend == "docker"
+        else str(cfg.get("CLOUDDIVE_REPO") or "").strip().lower()
+    )
     project = str(meta.get("project") or DEFAULT_PROJECT).strip() or DEFAULT_PROJECT
     profile = str(meta.get("profile") or "default").strip() or "default"
-    return (backend, repo, project, profile)
+    return (backend, target, project, profile)
 
 
 def invalidate_active_cache(cfg=None):
@@ -3666,7 +4060,8 @@ def _finish_cnb_init(out, target, *, endpoint, env, token, api_token, archive_ke
             out["nextStep"] = "Verify the destination is private before merging YAML, then check the runtime .cnb.yml import."
 
 
-def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=None, api_endpoint=None,
+def op_init(cfg, *, backend=None, repo=None, docker_url=None, allow_insecure_http=False,
+            port=None, state_tag=None, branch=None, api_endpoint=None,
             cnb_token=None, github_token=None, machine=None, location=None, cpus=None, resolution=None,
             lang=None, tz=None,
             api_token=None, archive_key=None,
@@ -3700,7 +4095,10 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
 
     prev_backend_raw = str(existing_cfg.get("CLOUDDIVE_BACKEND") or "").strip()
     prev_backend = normalize_backend(prev_backend_raw) if prev_backend_raw else DEFAULT_BACKEND
-    config_initialized = paths["config_file"].is_file() and bool((existing_cfg.get("CLOUDDIVE_REPO") or "").strip())
+    config_initialized = paths["config_file"].is_file() and (
+        bool((existing_cfg.get("CLOUDDIVE_REPO") or "").strip())
+        or (prev_backend == "docker" and bool((existing_cfg.get("CLOUDDIVE_DOCKER_URL") or "").strip()))
+    )
     explicit_backend = bool(backend) or bool(cfg.get("_backend_override"))
 
     final_backend = normalize_backend(
@@ -3769,11 +4167,11 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
 
     if interactive:
         _say("=== CloudDive Interactive Setup Wizard ===")
-        _say("[Step 1/3] Cloud Backend & Private Repository")
+        _say("[Step 1/3] Backend Selection")
         if not explicit_backend and not config_initialized:
             for attempt in range(3):
                 raw_choice = _prompt_line(
-                    "Select cloud backend [1=cnb (China free, default) / 2=github (Codespaces free 60h/mo)] [cnb]: ",
+                    "Select backend [1=cnb (China free, default) / 2=github (Codespaces free 60h/mo) / 3=docker (Self-hosted)] [cnb]: ",
                     quiet_stdout=quiet_stdout,
                 )
                 try:
@@ -3782,7 +4180,126 @@ def op_init(cfg, *, backend=None, repo=None, port=None, state_tag=None, branch=N
                 except CloudDiveError as err:
                     if attempt == 2:
                         raise
-                    _say(f"  {err} Enter 1/cnb or 2/github.")
+                    _say(f"  {err} Enter 1/cnb, 2/github, or 3/docker.")
+
+    if final_backend == "docker":
+        final_allow_insecure = bool(allow_insecure_http) or parse_bool_flag(
+            existing_cfg.get("CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP") or env.get("CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP"),
+            default=False,
+        )
+        final_docker_url = (
+            str(docker_url or "").strip()
+            or str(existing_cfg.get("CLOUDDIVE_DOCKER_URL") or "").strip()
+            or str(env.get("CLOUDDIVE_DOCKER_URL") or "").strip()
+        )
+        final_api_token = (
+            str(api_token or "").strip()
+            or str(existing_sec.get("CLOUDDIVE_API_TOKEN") or "").strip()
+            or str(env.get("CLOUDDIVE_API_TOKEN") or "").strip()
+        )
+        if interactive:
+            default_url_prompt = final_docker_url or DEFAULT_DOCKER_URL
+            if not docker_url:
+                uval = _prompt_line(
+                    f"Docker gateway URL (http://127.0.0.1:18866 or https://<your-domain>) [{default_url_prompt}]: ",
+                    quiet_stdout=quiet_stdout,
+                )
+                final_docker_url = uval or default_url_prompt
+            _say("\n[Step 2/3] Gateway API Token")
+            if not api_token:
+                tprompt = (
+                    "CLOUDDIVE_API_TOKEN from server .env (Enter to keep existing): "
+                    if final_api_token
+                    else "CLOUDDIVE_API_TOKEN from server .env: "
+                )
+                tval = _prompt_secret(tprompt, quiet_stdout=quiet_stdout)
+                if tval:
+                    final_api_token = tval
+        if not final_docker_url:
+            raise CloudDiveError(
+                "Docker gateway URL is required for --backend docker "
+                "(e.g. --docker-url http://127.0.0.1:18866 or --docker-url https://desk.example.com)."
+            )
+        final_docker_url = validate_docker_url(
+            final_docker_url,
+            allow_insecure_http=final_allow_insecure,
+            label="--docker-url",
+        )
+        if not final_api_token:
+            raise CloudDiveError(
+                "CLOUDDIVE_API_TOKEN is required for --backend docker. "
+                "Pass --api-token matching CLOUDDIVE_API_TOKEN in the server's .env."
+            )
+
+        gw_verification = None
+        if not skip_verify:
+            if interactive:
+                _say("\n[Step 3/3] Probing Docker Gateway (/health & Bearer auth)")
+            gw_verification = verify_docker_gateway(final_docker_url, final_api_token)
+            if interactive:
+                if gw_verification.get("ok"):
+                    _say(f"  ✓ {gw_verification['message']}")
+                else:
+                    _say(f"  ⚠ WARNING: {gw_verification['message']}")
+            elif not gw_verification.get("ok"):
+                if gw_verification.get("httpStatus") == 401:
+                    raise CloudDiveError(
+                        f"Docker gateway at {final_docker_url} rejected CLOUDDIVE_API_TOKEN (HTTP 401). "
+                        "Check CLOUDDIVE_API_TOKEN in the server's .env."
+                    )
+                raise CloudDiveError(
+                    f"{gw_verification.get('message', 'Docker gateway probe failed.')} "
+                    "Start the server first (`./docker/deploy.sh up`) or pass --no-verify to save config anyway."
+                )
+
+        config_lines = [
+            "# CloudDive non-secret configuration",
+            "CLOUDDIVE_BACKEND=docker",
+            f"CLOUDDIVE_DOCKER_URL={final_docker_url}",
+        ]
+        if final_allow_insecure:
+            config_lines.append("CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP=1")
+        persisted_bot_mode_raw = existing_cfg.get("CLOUDDIVE_BOT_MODE") or ""
+        if not is_subprofile and persisted_bot_mode_raw:
+            config_lines.append(f"CLOUDDIVE_BOT_MODE={normalize_bot_mode(persisted_bot_mode_raw)}")
+        for live_cfg_key in LIVE_CONFIG_ENV_KEYS:
+            if existing_cfg.get(live_cfg_key):
+                config_lines.append(f"{live_cfg_key}={existing_cfg[live_cfg_key].strip()}")
+        write_secure_file(paths["config_file"], "\n".join(config_lines) + "\n", mode=0o600)
+
+        secrets_lines = ["# CloudDive local secrets (chmod 0600 — never commit to Git)"]
+        if existing_sec.get("CNB_TOKEN"):
+            secrets_lines.append(f"CNB_TOKEN={existing_sec['CNB_TOKEN'].strip()}")
+        if existing_sec.get("GITHUB_TOKEN"):
+            secrets_lines.append(f"GITHUB_TOKEN={existing_sec['GITHUB_TOKEN'].strip()}")
+        secrets_lines.append(f"CLOUDDIVE_API_TOKEN={final_api_token}")
+        for live_sec_key in LIVE_SECRET_ENV_KEYS:
+            if existing_sec.get(live_sec_key):
+                secrets_lines.append(f"{live_sec_key}={existing_sec[live_sec_key].strip()}")
+        write_secure_file(paths["secrets_file"], "\n".join(secrets_lines) + "\n", mode=0o600)
+
+        eff_mode_out = normalize_bot_mode(
+            persisted_bot_mode_raw or ("" if is_default_project else root_cfg.get("CLOUDDIVE_BOT_MODE", "")),
+            default=meta.get("bot_mode", DEFAULT_BOT_MODE),
+        )
+        out = {
+            "ok": True,
+            "project": project_name,
+            "identity": identity,
+            "botMode": eff_mode_out,
+            "backend": "docker",
+            "repo": "",
+            "dockerUrl": final_docker_url,
+            "allowInsecureHttp": bool(final_allow_insecure),
+            "configFile": str(paths["config_file"]),
+            "secretsFile": str(paths["secrets_file"]),
+            "hasApiToken": True,
+        }
+        if gw_verification is not None:
+            out["gatewayVerification"] = gw_verification
+        if isinstance(_keys_sink, dict):
+            _keys_sink["api_token"] = final_api_token
+        return out
 
     final_api = (api_endpoint or existing_cfg.get("CLOUDDIVE_API_ENDPOINT") or DEFAULT_API_ENDPOINT).strip().rstrip("/")
     final_gh_api = (
@@ -4586,6 +5103,8 @@ def op_doctor(cfg, *, skip_network=False):
     meta = cfg.get("_profile_meta") or {}
     backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
     repo = str(cfg.get("CLOUDDIVE_REPO") or "").strip()
+    docker_url = str(cfg.get("CLOUDDIVE_DOCKER_URL") or "").strip()
+    docker_allow_insecure = parse_bool_flag(cfg.get("CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP"), default=False)
     project = meta.get("project", DEFAULT_PROJECT)
     profile = meta.get("profile", "default")
     identity = meta.get("identity", format_identity(project, profile))
@@ -4618,7 +5137,8 @@ def op_doctor(cfg, *, skip_network=False):
         and not meta.get("initialized")
     )
 
-    # 1. Config & repository check
+    # 1. Config & repository/endpoint check
+    docker_url_valid = False
     if uninitialized_isolated:
         is_def_proj = project in ("", DEFAULT_PROJECT)
         proj_flag = "" if is_def_proj else f"--project {project} "
@@ -4636,6 +5156,44 @@ def op_doctor(cfg, *, skip_network=False):
                 f"or switch to `clouddive {proj_flag}profile mode shared`."
             ),
         })
+    elif backend == "docker":
+        if not docker_url:
+            checks.append({
+                "id": "config",
+                "name": "Configuration & Docker Gateway",
+                "status": "fail",
+                "initialized": False,
+                "backend": "docker",
+                "dockerUrl": "",
+                "message": "CLOUDDIVE_DOCKER_URL is not configured for docker backend.",
+                "fix": "Run `clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token <token>`.",
+            })
+        else:
+            try:
+                validated_url = validate_docker_url(
+                    docker_url, allow_insecure_http=docker_allow_insecure, label="CLOUDDIVE_DOCKER_URL"
+                )
+                docker_url_valid = True
+                checks.append({
+                    "id": "config",
+                    "name": "Configuration & Docker Gateway",
+                    "status": "pass",
+                    "initialized": True,
+                    "backend": "docker",
+                    "dockerUrl": validated_url,
+                    "message": f"Configured backend=docker, url={validated_url} (identity={identity}, mode={bot_mode}).",
+                })
+            except CloudDiveError as url_err:
+                checks.append({
+                    "id": "config",
+                    "name": "Configuration & Docker Gateway",
+                    "status": "fail",
+                    "initialized": True,
+                    "backend": "docker",
+                    "dockerUrl": docker_url,
+                    "message": _clean(str(url_err)),
+                    "fix": "Configure an HTTPS reverse proxy (docker/Caddyfile.example) and pass an https:// URL, or pass --allow-insecure-http explicitly.",
+                })
     elif not repo:
         checks.append({
             "id": "config",
@@ -4681,9 +5239,54 @@ def op_doctor(cfg, *, skip_network=False):
             "message": f"Configured backend={backend}, repo={repo} (identity={identity}, mode={bot_mode}).",
         })
 
-    # 2. Platform token presence + read-only verification
+    # 2. Platform token / Docker gateway presence + read-only verification
     token_verification = None
-    if backend == "github":
+    if backend == "docker":
+        if not docker_url_valid:
+            checks.append({
+                "id": "docker_gateway",
+                "name": "Docker Gateway Health & Auth",
+                "status": "fail",
+                "backend": "docker",
+                "reachable": False,
+                "authOk": False,
+                "message": "Skipped Docker gateway probe because CLOUDDIVE_DOCKER_URL is missing or invalid.",
+                "fix": "Run `clouddive init --backend docker --docker-url <url> --api-token <token>`.",
+            })
+        elif skip_network:
+            checks.append({
+                "id": "docker_gateway",
+                "name": "Docker Gateway Health & Auth",
+                "status": "pass",
+                "backend": "docker",
+                "verified": False,
+                "message": f"Docker gateway URL configured ({docker_url}; live probe skipped).",
+            })
+        else:
+            token_verification = verify_docker_gateway(docker_url, cfg.get("CLOUDDIVE_API_TOKEN") or "")
+            chk = {
+                "id": "docker_gateway",
+                "name": "Docker Gateway Health & Auth",
+                "backend": "docker",
+                "reachable": bool(token_verification.get("reachable")),
+                "authOk": bool(token_verification.get("authOk")),
+                "verified": bool(token_verification.get("ok")),
+                "httpStatus": token_verification.get("httpStatus"),
+                "version": token_verification.get("version"),
+                "profile": token_verification.get("profile"),
+                "desktopSleeping": token_verification.get("desktopSleeping"),
+                "message": _clean(token_verification.get("message", "")),
+            }
+            if token_verification.get("ok"):
+                chk["status"] = "pass"
+            else:
+                chk["status"] = "fail"
+                if token_verification.get("httpStatus") == 401:
+                    chk["fix"] = "Update CLOUDDIVE_API_TOKEN via `clouddive init --backend docker --docker-url <url> --api-token <token>`."
+                else:
+                    chk["fix"] = "Start the container on your host (`./docker/deploy.sh up`) or check URL/firewall."
+            checks.append(chk)
+    elif backend == "github":
         gh_tok = str(cfg.get("GITHUB_TOKEN") or "").strip()
         if not gh_tok:
             checks.append({
@@ -4953,7 +5556,10 @@ def op_doctor(cfg, *, skip_network=False):
                 "fix": f"chmod 600 {sec_check_path}",
             })
     else:
-        has_any_token = has_api_token and bool(cfg.get("GITHUB_TOKEN") if backend == "github" else cfg.get("CNB_TOKEN"))
+        has_any_token = has_api_token and (
+            backend == "docker"
+            or bool(cfg.get("GITHUB_TOKEN") if backend == "github" else cfg.get("CNB_TOKEN"))
+        )
         checks.append({
             "id": "secrets_permissions",
             "name": "Secrets File Permissions",
@@ -4993,7 +5599,7 @@ def op_doctor(cfg, *, skip_network=False):
         "orca": {"present": bool(orca_path), "path": orca_path or "", "required": False, "note": "Optional for `--orca-tab`"},
     }
     missing_recommended = []
-    if not git_path:
+    if backend != "docker" and not git_path:
         missing_recommended.append("git")
     if not node_path:
         missing_recommended.append("node")
@@ -5224,7 +5830,8 @@ def op_doctor(cfg, *, skip_network=False):
         "botMode": bot_mode,
         "backend": backend,
         "repo": repo,
-        "initialized": bool(repo) and not uninitialized_isolated,
+        **({"dockerUrl": docker_url} if backend == "docker" else {}),
+        "initialized": (bool(docker_url) if backend == "docker" else bool(repo)) and not uninitialized_isolated,
         "configFile": str(paths["config_file"]),
         "secretsFile": str(paths["secrets_file"]),
         "image": image_summary,
@@ -9762,6 +10369,8 @@ def op_profile_init(
     name,
     backend=None,
     repo=None,
+    docker_url=None,
+    allow_insecure_http=False,
     port=None,
     state_tag=None,
     branch=None,
@@ -9817,6 +10426,49 @@ def op_profile_init(
         or root_cfg.get("CLOUDDIVE_BACKEND")
         or DEFAULT_BACKEND
     )
+
+    if final_backend == "docker":
+        profile_env = dict(env)
+        for k in (
+            "CLOUDDIVE_CONFIG_DIR",
+            "CLOUDDIVE_CONFIG_FILE",
+            "CLOUDDIVE_SECRETS_FILE",
+            "CLOUDDIVE_LOCAL_SECRETS_FILE",
+        ):
+            profile_env.pop(k, None)
+        profile_cfg = {
+            "CLOUDDIVE_BACKEND": "docker",
+            "_paths": {
+                "home_dir": home_dir,
+                "project_home": project_home,
+                "config_dir": profile_dir,
+                "config_file": profile_dir / "config.env",
+                "secrets_file": profile_dir / "secrets.env",
+                "state_file": profile_dir / "state.json",
+            },
+            "_env": profile_env,
+            "_is_subprofile": True,
+            "_profile_meta": {
+                "project": project_name,
+                "profile": profile_name,
+                "identity": identity,
+                "is_default_project": is_default_project,
+            },
+        }
+        out = op_init(
+            profile_cfg,
+            backend="docker",
+            docker_url=docker_url,
+            allow_insecure_http=allow_insecure_http,
+            api_token=api_token,
+            interactive=interactive,
+            skip_verify=skip_verify,
+        )
+        out["project"] = project_name
+        out["profile"] = profile_name
+        out["identity"] = identity
+        out["profileDir"] = str(profile_dir)
+        return out
 
     env_sf_raw = str(env.get("CLOUDDIVE_SECRETS_FILE") or "").strip()
     env_cnb_secrets_file = (
@@ -10670,7 +11322,13 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None,
         cached = _get_cached_active(cfg)
         if cached and cached.get("base_url") and cached.get("sn"):
             healthy, hdata = _probe_gateway_health(cached["base_url"], timeout=6)
-            if healthy and isinstance(hdata, dict) and hdata.get("ready") and _health_services_ready(hdata):
+            if (
+                healthy
+                and isinstance(hdata, dict)
+                and hdata.get("ready")
+                and not hdata.get("desktopSleeping")
+                and _health_services_ready(hdata)
+            ):
                 try:
                     sst, status_data = gateway_api(cfg, cached, "GET", "/status", timeout=15)
                     tst, ticket_data = gateway_api(cfg, cached, "POST", "/viewer-ticket", {}, timeout=20)
@@ -10704,6 +11362,9 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None,
                     }
                     if backend_name == "cnb":
                         fast_res["businessId"] = cached.get("business_id", "")
+                    elif backend_name == "docker":
+                        fast_res["dockerUrl"] = cached.get("docker_url") or base_url
+                        fast_res["wokeDesktop"] = False
                     else:
                         fast_res["codespaceName"] = cached.get("codespace_name") or cached["sn"]
                         fast_res["machine"] = cached.get("machine", "")
@@ -10750,7 +11411,16 @@ def _sync_active_cache_from_status(cfg, status_res):
         return
     prev = (_ACTIVE_WORKSPACE_CACHE.get(_active_cache_key(cfg)) or {}).get("active") or {}
     sn = target.get("sn") or target.get("codespaceName") or ""
-    if backend_name == "github":
+    if backend_name == "docker":
+        active = {
+            "backend": "docker",
+            "repo": "",
+            "docker_url": str(target["baseUrl"]).rstrip("/"),
+            "sn": sn,
+            "base_url": str(target["baseUrl"]).rstrip("/"),
+            "webide_url": "",
+        }
+    elif backend_name == "github":
         active = {
             "backend": "github",
             "repo": status_res.get("repo") or cfg.get("CLOUDDIVE_REPO", ""),
@@ -11593,6 +12263,22 @@ def op_packages_sync(cfg, *, active=None):
 
 
 def op_save(cfg, *, restart_chrome=True, force=False, reason="manual", active=None):
+    backend = normalize_backend(cfg.get("CLOUDDIVE_BACKEND"))
+    if backend == "docker":
+        require_config(cfg, need_api_token=False)
+        base_url = DockerBackend(cfg)._base_url()
+        return {
+            "ok": True,
+            "skipped": True,
+            "backend": "docker",
+            "localVolume": True,
+            "dockerUrl": base_url,
+            "reason": "docker-local-volume",
+            "message": (
+                "Standalone Docker backend persists /workspace directly on the mounted local volume in real time; "
+                "no remote encrypted archive upload is needed."
+            ),
+        }
     require_config(cfg)
     _active, st, data = _call_gateway_with_active_cache(
         cfg,
@@ -11639,8 +12325,8 @@ MCP_TOOLS = [
     {
         "name": "clouddive_up",
         "description": (
-            "Start (or reuse) the persistent CloudDive cloud desktop & headed Chrome workspace "
-            "(supports both CNB and GitHub Codespaces backends), restore encrypted state, wait for readiness, "
+            "Start, wake (if sleeping on standalone Docker), or reuse the persistent CloudDive desktop & headed Chrome workspace "
+            "(supports CNB, GitHub Codespaces, and standalone Docker backends), restore state, wait for readiness, "
             "and return gateway and Live Viewer URLs."
         ),
         "inputSchema": {
@@ -12048,7 +12734,7 @@ MCP_TOOLS = [
     },
     {
         "name": "clouddive_save",
-        "description": "Gracefully close Chrome and upload an encrypted snapshot of Chrome profile + /workspace to private Release (CNB or GitHub).",
+        "description": "Gracefully close Chrome and upload an encrypted snapshot of Chrome profile + /workspace to private Release (CNB or GitHub); on standalone Docker backend, confirms local /workspace volume persistence.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -12060,7 +12746,7 @@ MCP_TOOLS = [
     },
     {
         "name": "clouddive_down",
-        "description": "Save encrypted state, stop, and destroy the running CloudDive workspace.",
+        "description": "Save encrypted state and destroy the running workspace (CNB/GitHub), or put the desktop to sleep to free memory on standalone Docker backend.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -12073,7 +12759,7 @@ MCP_TOOLS = [
     },
     {
         "name": "clouddive_archives",
-        "description": "List encrypted state snapshots stored in the private Release (CNB or GitHub).",
+        "description": "List encrypted state snapshots stored in the private Release (CNB or GitHub), or report local /workspace volume persistence on standalone Docker backend.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -12465,6 +13151,7 @@ def cmd_init(cfg, args):
     )
     has_direct_flags = bool(
         create_repo
+        or getattr(args, "docker_url", None)
         or (args.repo and (args.cnb_token or args.github_token or args.generate_keys))
     )
     interactive = (
@@ -12486,6 +13173,8 @@ def cmd_init(cfg, args):
             name=meta["profile"],
             backend=target_backend,
             repo=args.repo,
+            docker_url=getattr(args, "docker_url", None),
+            allow_insecure_http=bool(getattr(args, "allow_insecure_http", False)),
             port=args.port,
             state_tag=args.state_tag,
             branch=args.branch,
@@ -12526,6 +13215,8 @@ def cmd_init(cfg, args):
         cfg,
         backend=target_backend,
         repo=args.repo,
+        docker_url=getattr(args, "docker_url", None),
+        allow_insecure_http=bool(getattr(args, "allow_insecure_http", False)),
         port=args.port,
         state_tag=args.state_tag,
         branch=args.branch,
@@ -12558,6 +13249,16 @@ def cmd_init(cfg, args):
     else:
         print("\nCloudDive configuration saved:")
         print(f"  Backend:      {out['backend']}")
+        if out.get("backend") == "docker":
+            print(f"  Docker URL:   {out.get('dockerUrl', '')}")
+            if out.get("gatewayVerification"):
+                print(f"  Gateway:      {out['gatewayVerification'].get('message', '')}")
+            print(f"  Config file:  {out['configFile']}")
+            print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
+            print("\nNext steps:")
+            print("  1. Verify connection:  clouddive doctor")
+            print("  2. Wake & open desktop: clouddive up && clouddive viewer --window")
+            return
         print(f"  Mode:         {out.get('botMode', DEFAULT_BOT_MODE)} (autoCreate={'on' if out.get('autoCreateRepo') else 'off'})")
         print(f"  Repo:         {out['repo']}")
         if out.get("renamedDueToCollision"):
@@ -12629,9 +13330,14 @@ def cmd_doctor(cfg, args):
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
+        target_label = (
+            f"URL: {out.get('dockerUrl') or '(not configured)'}"
+            if out.get("backend") == "docker"
+            else f"Repo: {out['repo'] or '(not configured)'}"
+        )
         print(
             f"CloudDive Doctor | Status: {out['status'].upper()} | Backend: {out['backend']} "
-            f"| Mode: {out['botMode']} | Identity: {out['identity']} | Repo: {out['repo'] or '(not configured)'}"
+            f"| Mode: {out['botMode']} | Identity: {out['identity']} | {target_label}"
         )
         if out.get("cpus") is not None or out.get("resolution") or out.get("machine"):
             spec_parts = []
@@ -12674,7 +13380,11 @@ def cmd_up(cfg, args):
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
     else:
-        print(f"CloudDive READY [{out.get('backend', 'cnb')}] ({'new workspace' if out['startedNew'] else 'reused running workspace'})")
+        if out.get("backend") == "docker":
+            state_lbl = "woke sleeping desktop" if out.get("wokeDesktop") else "standalone Docker ready"
+        else:
+            state_lbl = "new workspace" if out["startedNew"] else "reused running workspace"
+        print(f"CloudDive READY [{out.get('backend', 'cnb')}] ({state_lbl})")
         print(
             f"  Mode:       {out.get('botMode', DEFAULT_BOT_MODE)} "
             f"(identity={out.get('identity', out.get('profile', 'default'))}, "
@@ -12692,7 +13402,10 @@ def cmd_up(cfg, args):
                 print(f"  Note:       '{prov_res.get('requestedRepo', '')}' was already in use; auto-selected '{prov_res.get('repo', out['repo'])}'.")
             if prov_res.get("imageHint"):
                 print(f"  Image Note: {prov_res['imageHint']}")
-        print(f"  Repo:       {out['repo']}")
+        if out.get("backend") == "docker":
+            print(f"  Docker URL: {out.get('dockerUrl') or out['baseUrl']}")
+        else:
+            print(f"  Repo:       {out['repo']}")
         print(f"  SN:         {out['sn']}")
         if out.get("machine"):
             print(f"  Machine:    {out['machine']}")
@@ -12724,16 +13437,24 @@ def cmd_status(cfg, args):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         extra = f" | Stopped: {result['stoppedCount']}" if "stoppedCount" in result else ""
+        target_lbl = (
+            f"URL: {result.get('dockerUrl', '')}"
+            if result.get("backend") == "docker"
+            else f"Repo: {result['repo']}"
+        )
         print(
             f"Backend: {result.get('backend', 'cnb')} | Mode: {result.get('botMode', DEFAULT_BOT_MODE)} "
             f"| Identity: {result.get('identity', result.get('profile', 'default'))} "
             f"| Project: {result.get('project', DEFAULT_PROJECT)} | Profile: {result.get('profile', 'default')} "
-            f"| Repo: {result['repo']} | Running workspaces: {result['runningCount']}{extra}"
+            f"| {target_lbl} | Running workspaces: {result['runningCount']}{extra}"
         )
         for e in result["workspaces"]:
             gs = e.get("gatewayStatus", {})
             res_txt = f" res={gs['resolution']}" if gs.get("resolution") else ""
             cpu_txt = f" cpus={gs['cpus']}" if gs.get("cpus") is not None else ""
+            prof_val = e.get("profile") or gs.get("profile")
+            prof_txt = f" profile={prof_val}" if prof_val else ""
+            sleep_txt = " desktop=sleeping" if (e.get("desktopSleeping") or gs.get("desktopSleeping")) else ""
             ver_val = e.get("remoteVersion") or gs.get("version")
             sha_val = format_short_sha(e.get("remoteImageSha") or gs.get("imageSha") or "")
             ver_txt = ""
@@ -12750,7 +13471,7 @@ def cmd_status(cfg, args):
                 audio_txt = " audio=ready"
             print(
                 f"  - sn={e['sn']} host={e['baseUrl']} ready={gs.get('ready')} "
-                f"chrome={gs.get('chrome')} viewer={gs.get('viewer')}{audio_txt}{res_txt}{cpu_txt}{ver_txt} "
+                f"chrome={gs.get('chrome')} viewer={gs.get('viewer')}{audio_txt}{prof_txt}{sleep_txt}{res_txt}{cpu_txt}{ver_txt} "
                 f"idleMs={gs.get('idleMs')} idleTimeoutMs={gs.get('idleTimeoutMs')} "
                 f"restoreFailed={gs.get('restoreFailed')}"
             )
@@ -13720,6 +14441,11 @@ def cmd_down(cfg, args):
     out = op_down(cfg, no_save=args.no_save, keep_record=args.keep_record, force=args.force, log_stderr=not args.json)
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
+    elif out.get("action") == "desktop-sleep":
+        state_msg = "already sleeping" if out.get("alreadySleeping") else "put to sleep"
+        print(f"Docker desktop {state_msg} ({out.get('dockerUrl', '')}).")
+        if out.get("containerStopHint"):
+            print(f"  Note: {out['containerStopHint']}")
     elif out.get("alreadyStopped"):
         print("No running workspace found.")
     else:
@@ -13737,6 +14463,8 @@ def cmd_archives(cfg, args):
     out = op_archives(cfg)
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
+    elif out.get("localVolume"):
+        print(out.get("message", "Standalone Docker backend persists /workspace directly on the local volume."))
     else:
         print(f"Encrypted archives in {out['repo']} (release {out['tag']}): {len(out['archives'])}")
         for a in out["archives"]:
@@ -13895,6 +14623,14 @@ def _print_profile_init_result(out):
     if proj != DEFAULT_PROJECT:
         print(f"  Project:      {proj}")
     print(f"  Backend:      {out['backend']}")
+    if out.get("backend") == "docker":
+        print(f"  Docker URL:   {out.get('dockerUrl', '')}")
+        if out.get("gatewayVerification"):
+            print(f"  Gateway:      {out['gatewayVerification'].get('message', '')}")
+        print(f"  Config file:  {out['configFile']}")
+        print(f"  Secrets file: {out['secretsFile']} (chmod 0600)")
+        print(f"Ready: clouddive {proj_cmd_prefix}up --profile {out['profile']}")
+        return
     print(f"  Repo:         {out['repo']}")
     if out.get("renamedDueToCollision"):
         print(f"  Note:         '{out.get('requestedRepo', '')}' was already in use; auto-selected '{out['repo']}' to avoid collision.")
@@ -13967,6 +14703,7 @@ def cmd_profile_init(cfg, args):
         sys.stdin.isatty()
         and not args.non_interactive
         and not create_repo
+        and not getattr(args, "docker_url", None)
         and not (target_repo and (args.cnb_token or args.github_token or args.generate_keys))
     )
     out = op_profile_init(
@@ -13974,6 +14711,8 @@ def cmd_profile_init(cfg, args):
         name=args.name,
         backend=target_backend,
         repo=target_repo,
+        docker_url=getattr(args, "docker_url", None),
+        allow_insecure_http=bool(getattr(args, "allow_insecure_http", False)),
         port=args.port,
         state_tag=args.state_tag,
         branch=args.branch,
@@ -13996,6 +14735,7 @@ def cmd_profile_init(cfg, args):
         secrets_file=getattr(args, "secrets_file", None),
         image=getattr(args, "image", None),
         owner=getattr(args, "owner", None),
+        skip_verify=bool(getattr(args, "skip_verify", False)),
     )
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -14304,10 +15044,10 @@ def cmd_mcp(cfg, _args):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="clouddive",
-        description="CloudDive: on-demand persistent cloud desktop & browser CLI + stdio MCP server (CNB & GitHub Codespaces)",
+        description="CloudDive: on-demand persistent cloud desktop & browser CLI + stdio MCP server (CNB, GitHub Codespaces, and standalone Docker)",
     )
     p.add_argument("--version", action="version", version=f"clouddive {VERSION}")
-    p.add_argument("--backend", choices=["cnb", "github"], default=None, help="Cloud backend to use (cnb or github; defaults to config or cnb)")
+    p.add_argument("--backend", choices=list(VALID_BACKENDS), default=None, help="Backend to use (cnb, github, or docker; defaults to config or cnb)")
     p.add_argument("--repo", default=None, help="Override private repository slug (org/repo or owner/repo)")
     p.add_argument("--project", default=None, help="Service/app project namespace (e.g. orca, cindy, codex; overrides CLOUDDIVE_PROJECT)")
     p.add_argument("--profile", default=None, help="Bot/workspace profile name (overrides CLOUDDIVE_PROFILE)")
@@ -14332,9 +15072,9 @@ def build_parser():
         if include_backend:
             subparser.add_argument(
                 "--backend",
-                choices=["cnb", "github"],
+                choices=list(VALID_BACKENDS),
                 default=argparse.SUPPRESS,
-                help="Cloud backend to use (cnb or github; defaults to config or cnb)",
+                help="Backend to use (cnb, github, or docker; defaults to config or cnb)",
             )
         subparser.add_argument(
             "--profile",
@@ -14352,8 +15092,10 @@ def build_parser():
 
     p_init = sub.add_parser("init", help="Initialize ~/.config/clouddive/config.env and secrets.env (0600) via 3-step wizard or flags")
     add_profile_args(p_init, include_backend=False)
-    p_init.add_argument("--backend", dest="init_backend", choices=["cnb", "github"], default=None, help="Target backend (cnb or github)")
+    p_init.add_argument("--backend", dest="init_backend", choices=list(VALID_BACKENDS), default=None, help="Target backend (cnb, github, or docker)")
     p_init.add_argument("--repo", dest="repo", default=argparse.SUPPRESS, help="Private repository slug (e.g. your-org/my-clouddive or your-user/my-clouddive)")
+    p_init.add_argument("--docker-url", dest="docker_url", default=None, help="Standalone Docker gateway URL (http://127.0.0.1:18866 or https://<your-domain>)")
+    p_init.add_argument("--allow-insecure-http", dest="allow_insecure_http", action="store_true", help="Explicitly allow non-loopback http:// URL for docker backend (not recommended; prefer HTTPS reverse proxy)")
     p_init.add_argument("--create-repo", dest="create_repo", action="store_true", help="Automatically verify/create a remote PRIVATE repo, push bootstrap config (.cnb.yml / .devcontainer/devcontainer.json), and sync CNB or GitHub Codespaces secrets when available")
     p_init.add_argument("--bot", "--name", dest="bot_name", default=None, help="Bot name used to derive the private repository slug (<owner>/clouddive-[<project>-]<bot>) with --create-repo")
     p_init.add_argument("--owner", dest="owner", default=None, help="Owner / CNB organization slug used to derive the private repo name with --create-repo (defaults to existing config or authenticated user)")
@@ -14377,7 +15119,7 @@ def build_parser():
     p_init.add_argument("--api-token", default=None)
     p_init.add_argument("--archive-key", default=None)
     p_init.add_argument("--generate-keys", action="store_true", help="Generate random API token and archive encryption key")
-    p_init.add_argument("--skip-verify", dest="skip_verify", action="store_true", help="Skip interactive token verification and automatic CNB secrets sync")
+    p_init.add_argument("--skip-verify", "--no-verify", dest="skip_verify", action="store_true", help="Skip live token/gateway verification and automatic CNB secrets sync")
     p_init.add_argument("--interactive", action="store_true", help="Force the 3-step interactive setup wizard")
     p_init.add_argument("--non-interactive", action="store_true")
     p_init.add_argument("--force", action="store_true", help="Allow replacing a different CNB archive key. Back up old keys first.")
@@ -14455,8 +15197,10 @@ def build_parser():
     p_pr_in = pr_sub.add_parser("init", help="Initialize an isolated per-bot profile under <project_home>/profiles/<name>/")
     add_project_arg(p_pr_in)
     p_pr_in.add_argument("name", help="Profile name (e.g. coder, ops, researcher; ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$)")
-    p_pr_in.add_argument("--backend", dest="init_backend", choices=["cnb", "github"], default=None, help="Target backend (cnb or github)")
+    p_pr_in.add_argument("--backend", dest="init_backend", choices=list(VALID_BACKENDS), default=None, help="Target backend (cnb, github, or docker)")
     p_pr_in.add_argument("--repo", dest="init_repo", default=None, help="Private repository slug for this isolated profile (auto-derived as <owner>/clouddive-[<project>-]<name> with --create-repo)")
+    p_pr_in.add_argument("--docker-url", dest="docker_url", default=None, help="Standalone Docker gateway URL for this isolated profile (http://127.0.0.1:18866 or https://<your-domain>)")
+    p_pr_in.add_argument("--allow-insecure-http", dest="allow_insecure_http", action="store_true", help="Explicitly allow non-loopback http:// URL for docker backend (not recommended)")
     p_pr_in.add_argument("--create-repo", dest="create_repo", action="store_true", help="Automatically verify/create a remote PRIVATE repo, push bootstrap config (.cnb.yml / .devcontainer/devcontainer.json), and sync CNB or GitHub Codespaces secrets when available")
     p_pr_in.add_argument("--owner", dest="owner", default=None, help="Owner / CNB organization slug used to derive the private repo name with --create-repo (defaults to existing config or authenticated user)")
     p_pr_in.add_argument("--secrets-repo", dest="secrets_repo", default=None, help="CNB secrets repository slug (e.g. <owner>/secrets; overrides CLOUDDIVE_SECRETS_REPO and default <owner>/secrets)")
@@ -14477,6 +15221,7 @@ def build_parser():
     p_pr_in.add_argument("--api-token", default=None)
     p_pr_in.add_argument("--archive-key", default=None)
     p_pr_in.add_argument("--generate-keys", action="store_true", help="Generate dedicated random API token and archive encryption key")
+    p_pr_in.add_argument("--skip-verify", "--no-verify", dest="skip_verify", action="store_true", help="Skip live token/gateway verification")
     p_pr_in.add_argument("--non-interactive", action="store_true")
     p_pr_in.add_argument("--force", action="store_true", help="Allow replacing a different CNB archive key. Back up old keys first.")
     p_pr_in.add_argument("--json", action="store_true")
@@ -14500,7 +15245,7 @@ def build_parser():
     p_pr_rm.add_argument("--json", action="store_true")
     p_pr_rm.set_defaults(func=cmd_profile_delete)
 
-    p_up = sub.add_parser("up", help="Start (or reuse) cloud workspace (CNB or GitHub Codespaces), restore state, wait until ready")
+    p_up = sub.add_parser("up", help="Start, wake, or reuse workspace (CNB, GitHub Codespaces, or standalone Docker), wait until ready")
     add_profile_args(p_up)
     p_up.add_argument("--branch", default=None)
     p_up.add_argument("--wait", type=int, default=300)
