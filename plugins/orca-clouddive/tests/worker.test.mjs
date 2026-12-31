@@ -4,7 +4,7 @@ import path from 'node:path';
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing';
 import * as worker from '../src/worker.mjs';
 
-describe('CloudDive Orca Plugin v0.6.0 worker', () => {
+describe('CloudDive Orca Plugin v0.6.1 worker', () => {
   test('activates cleanly, bridges KV/secrets/RPC/models/async-jobs with zero Orca host refusals', async () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'clouddive-orca-test-'));
     const prevHome = process.env.CLOUDDIVE_PLUGIN_HOME;
@@ -41,7 +41,17 @@ describe('CloudDive Orca Plugin v0.6.0 worker', () => {
       assert.equal(host.data().secrets.github_token, 'ghp_test_secret_token_123456');
       assert.equal(host.data().secrets.github_sync_pat, 'ghp_test_secret_token_123456');
 
-      // 2. ui/list_statuses returns v0.6.0 shape and updates Orca statusBar
+      // Deleting secrets via clouddive.secrets.delete removes primary + mirror cleanly
+      const delCnb = await w.request('clouddive.secrets.delete', { key: 'cnb_token' });
+      assert.equal(delCnb.ok, true);
+      const delGh = await w.request('clouddive.secrets.delete', { key: 'github_token' });
+      assert.equal(delGh.ok, true);
+      const afterDel = await w.request('clouddive.secrets.status');
+      assert.equal(afterDel.find((s) => s.key === 'cnb_token')?.saved, false);
+      assert.equal(afterDel.find((s) => s.key === 'github_token')?.saved, false);
+      assert.equal(afterDel.find((s) => s.key === 'github_sync_pat')?.saved, false);
+
+      // 2. ui/list_statuses returns v0.6.1 shape and updates Orca statusBar
       const stEnv = await w.request('clouddive.rpc', {
         method: 'ui/list_statuses',
         params: {},

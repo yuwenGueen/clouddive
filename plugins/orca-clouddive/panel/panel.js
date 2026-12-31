@@ -1,6 +1,6 @@
-/* CloudDive Cindy Plugin Right-Side Quick Config & Multi-Host Control Panel v0.6.0
+/* CloudDive Cindy Plugin Right-Side Quick Config & Multi-Host Control Panel v0.6.1
  * Strict CSP & Security:
- *   - External script only; zero inline scripts/handlers; zero innerHTML.
+ *   - External script only; zero inline scripts/handlers; DOM-only rendering (textContent / createElement).
  *   - Zero external viewer links (only whitelisted CNB/GitHub token console links).
  *   - Automatically adapts to Cindy Light/Dark theme + optional user override (auto/light/dark).
  */
@@ -35,6 +35,75 @@
     { id: 'openai', label: 'OpenAI Realtime', region: '海外线路', model: 'gpt-realtime', voices: ['alloy', 'verse', 'marin', 'cedar'] },
     { id: 'custom', label: '自定义 Realtime WS', region: '任意 wss:// 提供商', model: 'gpt-realtime', voices: ['alloy', 'echo', 'shimmer', 'Aoede'] },
   ];
+
+  const SCENARIO_TEMPLATES = [
+    {
+      id: 'site-login-organize',
+      icon: '🔐',
+      titleZh: '扫码接管办业务',
+      titleEn: 'Login & Extract',
+      descZh: '登录后台整理数据，遇验证码自动交接',
+      descEn: 'Sign into web portals with seamless takeover',
+      promptZh: '打开 CloudDive 云桌面，在云端浏览器打开我接下来发给你的网站后台；遇到登录、扫码或验证码时自动暂停并移交画面给我操作，我交还控制权后帮我把页面里的核心数据整理成清单或表格。',
+      promptEn: 'Launch my CloudDive cloud desktop and open the web portal I share next. Pause and hand over the screen whenever login, QR scan, or CAPTCHA is needed; once I return control, extract and organize the key data into a clean summary.',
+    },
+    {
+      id: 'deep-web-research',
+      icon: '🔎',
+      titleZh: '跨站深度调研',
+      titleEn: 'Web Research',
+      descZh: '真实浏览器多站查阅，汇总带图简报',
+      descEn: 'Browse multiple sites & compile a brief',
+      promptZh: '用 CloudDive 云端浏览器针对我接下来给的主题做跨站点调研：打开多个来源翻页检索、核对一手页面内容并保留关键截图，最后汇总成带链接来源的结构化简报。',
+      promptEn: 'Use the CloudDive cloud browser to research the topic I give next across multiple websites: browse primary pages, capture key screenshots, and compile a structured brief with source links.',
+    },
+    {
+      id: 'sandbox-run-repo',
+      icon: '🧪',
+      titleZh: '沙盒跑开源项目',
+      titleEn: 'Sandbox Repo',
+      descZh: '隔离 Linux 跑代码测试，不污染本机',
+      descEn: 'Clone & test repos in isolated Linux',
+      promptZh: '在 CloudDive 云端 Linux 沙盒里拉取我接下来提供的开源仓库，安装依赖并运行测试或本地预览服务（不污染我的本机环境），把运行结果和遇到的问题汇报给我。',
+      promptEn: 'In my isolated CloudDive Linux sandbox, clone the open-source repository I share next, install dependencies, and run its tests or local preview without touching my local machine, then report the results.',
+    },
+    {
+      id: 'web-change-watch',
+      icon: '📡',
+      titleZh: '网页动态巡检',
+      titleEn: 'Page Watch',
+      descZh: '核对目标网页公告、价格与最新变化',
+      descEn: 'Check target pages for new changes',
+      promptZh: '用 CloudDive 云端浏览器打开我关注的网页，检查页面最新动态、价格或公告变化，并对比列出本次发现的重点更新；若没有变化直接简短告知。',
+      promptEn: 'Open my target webpage in the CloudDive cloud browser, check for new announcements, pricing, or content updates, and summarize only what changed.',
+    },
+  ];
+
+  async function copyTextToClipboard(text) {
+    const clean = String(text || '');
+    if (!clean) return false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(clean);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = clean;
+      ta.setAttribute('readonly', 'true');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      ta.style.pointerEvents = 'none';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+      ta.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
 
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const ICONS = {
@@ -248,10 +317,13 @@
     doctorData: null,
     // Connect tab state
     secrets: {},
+    ghLogin: '',
     connectBackend: 'cnb',
+    connectBackendTouched: false,
     rotatingToken: false,
     tokenDraft: '',
     repoMode: 'attach', // attach | create
+    scenariosOpen: true,
     discoveredAccount: '',
     discoveredOwner: '',
     discoveredOwners: [],
@@ -351,6 +423,20 @@
     const entry = state.secrets?.[key];
     if (typeof entry === 'boolean') return entry;
     return Boolean(entry && (entry.saved || entry.hostAvailable));
+  }
+
+  function isGhCliReady() {
+    const entry = state.secrets?.github_token;
+    return Boolean(entry && typeof entry === 'object' && entry.hostAvailable);
+  }
+
+  function isGhPatSaved() {
+    const entry = state.secrets?.github_token;
+    return Boolean(entry === true || (entry && typeof entry === 'object' && entry.saved));
+  }
+
+  function isCnbAnySaved() {
+    return Boolean(isSecretSaved('cnb_token') || isSecretSaved('cnb_git_token'));
   }
 
   function applyTheme(mode = state.panelTheme) {
@@ -486,26 +572,83 @@
     }
 
     if (!p) {
+      const ghCli = isGhCliReady();
+      const cnbSaved = isSecretSaved('cnb_token');
+      const ghTag = state.ghLogin ? ` (@${state.ghLogin})` : '';
+      if (ghCli && !cnbSaved) {
+        dot.className = 'cd-dot is-on';
+        statusText.textContent = t('本机 GitHub 已就绪', 'GitHub ready');
+        monitor.classList.add('is-sleeping');
+        monitorCenter.textContent = t('免填令牌开机', 'Ready to launch');
+        body.appendChild(el('div', { className: 'cd-hero-name-row' }, [
+          el('span', { className: 'cd-hero-name', text: t('连接你的云电脑', 'Connect CloudDive') }),
+        ]));
+        body.appendChild(el('div', {
+          className: 'cd-hero-sub',
+          text: t(
+            `已复用本机 GitHub 登录${ghTag}，免填令牌即可直接开机；也可改用国内免费直连的 CNB`,
+            `Local GitHub login${ghTag} ready—launch without a token, or switch to free CNB`,
+          ),
+        }));
+        body.appendChild(el('div', { className: 'cd-hero-btns' }, [
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-hero primary',
+            text: t('用本机 GitHub 连接', 'Connect GitHub'),
+            onClick: () => {
+              state.connectBackendTouched = true;
+              resetConnectDiscoveryForBackend('github');
+              state.tab = 'connect';
+              renderAll();
+              void maybeDiscoverRepos({ force: true });
+            },
+          }),
+          el('button', {
+            type: 'button',
+            className: 'cd-btn-hero',
+            text: t('改用 CNB（免费）', 'Use CNB (Free)'),
+            onClick: () => {
+              state.connectBackendTouched = true;
+              resetConnectDiscoveryForBackend('cnb');
+              state.tab = 'connect';
+              renderAll();
+            },
+          }),
+        ]));
+        return;
+      }
+
       dot.className = 'cd-dot is-warn';
       statusText.textContent = t('待连接平台', 'Setup required');
       monitor.classList.add('is-sleeping');
-      monitorCenter.textContent = t('3 步快速开始', '3-step setup');
+      monitorCenter.textContent = t('2 步快速开始', '2-step setup');
       body.appendChild(el('div', { className: 'cd-hero-name-row' }, [
         el('span', { className: 'cd-hero-name', text: t('连接你的云电脑', 'Connect CloudDive') }),
       ]));
-      body.appendChild(el('div', { className: 'cd-hero-sub', text: t('选平台 → 贴 1 个令牌 → 选/建仓，30 秒开机', 'Pick platform → paste token → select repo') }));
+      body.appendChild(el('div', { className: 'cd-hero-sub', text: t('选平台连接账号 → 接入或新建私有仓，30 秒开机', 'Pick platform → connect repo → launch in 30s') }));
       body.appendChild(el('div', { className: 'cd-hero-btns' }, [
         el('button', {
           type: 'button',
           className: 'cd-btn-hero primary',
           text: t('连接 CNB（推荐）', 'Connect CNB'),
-          onClick: () => { state.connectBackend = 'cnb'; state.tab = 'connect'; renderAll(); },
+          onClick: () => {
+            state.connectBackendTouched = true;
+            resetConnectDiscoveryForBackend('cnb');
+            state.tab = 'connect';
+            renderAll();
+          },
         }),
         el('button', {
           type: 'button',
           className: 'cd-btn-hero',
           text: t('用 GitHub', 'Use GitHub'),
-          onClick: () => { state.connectBackend = 'github'; state.tab = 'connect'; renderAll(); },
+          onClick: () => {
+            state.connectBackendTouched = true;
+            resetConnectDiscoveryForBackend('github');
+            state.tab = 'connect';
+            renderAll();
+            void maybeDiscoverRepos({ force: true });
+          },
         }),
       ]));
       return;
@@ -821,6 +964,12 @@
 
   // ---- 3. Tab Bar ----
   function renderTabBar() {
+    const hasProfiles = state.profiles.length > 0;
+    const nav = document.querySelector('.cd-seg-tabs');
+    if (nav) nav.hidden = !hasProfiles;
+    if (!hasProfiles && state.tab !== 'connect') {
+      state.tab = 'connect';
+    }
     const tabs = ['control', 'connect', 'models', 'prefs'];
     for (const id of tabs) {
       const btn = document.getElementById(`tab-btn-${id}`);
@@ -1014,6 +1163,42 @@
       }, [el('span', { text: r.replace('x', '×') })]))),
     );
     pane.appendChild(specCard);
+
+    // Collapsible "Try these workflows" scenario templates (4 compact click-to-copy cards)
+    const scenariosFold = el('details', {
+      className: 'cd-fold cd-scenarios-fold',
+      id: 'scenarios-fold',
+      open: state.scenariosOpen,
+      onToggle: (e) => {
+        state.scenariosOpen = Boolean(e.currentTarget?.open);
+      },
+    }, [
+      el('summary', { text: t('试试这些场景（点击复制指令）', 'Try these workflows (click to copy)') }),
+      el('div', { className: 'cd-fold-body' }, [
+        el('div', { className: 'cd-scenario-grid' }, SCENARIO_TEMPLATES.map((tpl) => el('button', {
+          type: 'button',
+          className: 'cd-scenario-card',
+          dataset: { scenarioId: tpl.id },
+          onClick: async () => {
+            const prompt = isZh() ? tpl.promptZh : tpl.promptEn;
+            const copied = await copyTextToClipboard(prompt);
+            showToast(
+              copied
+                ? t('已复制，粘贴到对话即可发送', 'Copied! Paste into chat to send')
+                : t('复制失败，请手动输入或重试', 'Copy failed, please try again'),
+              copied ? 'ok' : 'err',
+            );
+          },
+        }, [
+          el('div', { className: 'cd-scenario-head' }, [
+            el('span', { className: 'cd-scenario-ico', text: tpl.icon }),
+            el('span', { className: 'cd-scenario-title', text: isZh() ? tpl.titleZh : tpl.titleEn }),
+          ]),
+          el('div', { className: 'cd-scenario-desc', text: isZh() ? tpl.descZh : tpl.descEn }),
+        ]))),
+      ]),
+    ]);
+    pane.appendChild(scenariosFold);
   }
 
   // ---- Pane 2: 连接 / 新增云主机 ----
@@ -1021,22 +1206,30 @@
     const pane = document.getElementById('pane-connect');
     pane.textContent = '';
     const isCnb = state.connectBackend !== 'github';
-    const hasToken = isCnb ? isSecretSaved('cnb_token') : isSecretSaved('github_token');
+    const ghCli = isGhCliReady();
+    const ghPat = isGhPatSaved();
+    const hasToken = isCnb ? isSecretSaved('cnb_token') : (ghCli || ghPat);
     const hasProfiles = state.profiles.length > 0;
+    const ghTag = state.ghLogin ? ` (@${state.ghLogin})` : '';
 
     // Compact connected bar when user already has profiles & token saved (keeps Step 3 above the fold!)
-    const connectedTag = state.discoveredAccount || state.discoveredOwner;
+    const connectedTag = state.discoveredAccount || state.discoveredOwner || (!isCnb ? state.ghLogin : '');
+    const canClearActiveSecret = isCnb ? isCnbAnySaved() : ghPat;
     if (hasProfiles && hasToken && !state.rotatingToken) {
+      const stripLabel = !isCnb && ghCli && !ghPat
+        ? `● ${t('已复用本机 GitHub 登录', 'Reusing local GitHub login')}${connectedTag ? ` (@${connectedTag})` : ''}`
+        : `● ${t('已连接', 'Connected')} ${isCnb ? 'CNB' : 'GitHub'}${connectedTag ? ` (@${connectedTag})` : ''}`;
       pane.appendChild(
         el('div', { className: 'cd-card', style: 'gap:6px' }, [
           el('div', { className: 'cd-connected-strip' }, [
-            el('span', { text: `● ${t('已连接', 'Connected')} ${isCnb ? 'CNB' : 'GitHub'}${connectedTag ? ` (@${connectedTag})` : ''}` }),
-            el('div', { style: 'display:inline-flex;gap:10px' }, [
+            el('span', { text: stripLabel }),
+            el('div', { style: 'display:inline-flex;gap:10px;flex-wrap:wrap;justify-content:flex-end' }, [
               el('button', {
                 type: 'button',
                 className: 'cd-link',
                 text: isCnb ? t('切 GitHub', 'Switch GitHub') : t('切 CNB', 'Switch CNB'),
                 onClick: () => {
+                  state.connectBackendTouched = true;
                   resetConnectDiscoveryForBackend(isCnb ? 'github' : 'cnb');
                   renderConnectPane();
                   void maybeDiscoverRepos({ force: true });
@@ -1045,9 +1238,18 @@
               el('button', {
                 type: 'button',
                 className: 'cd-link',
-                text: t('换令牌', 'Rotate Token'),
+                text: !isCnb && ghCli && !ghPat ? t('填备用 PAT', 'Use PAT') : t('换令牌', 'Rotate Token'),
                 onClick: () => { state.rotatingToken = true; renderConnectPane(); },
               }),
+              canClearActiveSecret
+                ? el('button', {
+                    type: 'button',
+                    className: 'cd-link is-danger',
+                    text: isCnb ? t('清除令牌', 'Clear Token') : t('清除 PAT', 'Clear PAT'),
+                    disabled: state.busy,
+                    onClick: () => void handleClearToken(isCnb ? 'cnb' : 'github'),
+                  })
+                : null,
             ]),
           ]),
         ]),
@@ -1065,6 +1267,7 @@
               type: 'button',
               className: `cd-backend-card${isCnb ? ' is-selected' : ''}`,
               onClick: () => {
+                state.connectBackendTouched = true;
                 resetConnectDiscoveryForBackend('cnb');
                 renderConnectPane();
                 void maybeDiscoverRepos({ force: true });
@@ -1080,15 +1283,45 @@
               type: 'button',
               className: `cd-backend-card${!isCnb ? ' is-selected' : ''}`,
               onClick: () => {
+                state.connectBackendTouched = true;
                 resetConnectDiscoveryForBackend('github');
                 renderConnectPane();
                 void maybeDiscoverRepos({ force: true });
               },
             }, [
-              el('div', { style: 'font-weight:650', text: 'GitHub' }),
-              el('span', { className: 'cd-hint', text: t('Codespaces · 海外额度', 'Codespaces · Global') }),
+              el('div', { style: 'display:flex;justify-content:space-between;align-items:center;font-weight:650' }, [
+                el('span', { text: 'GitHub' }),
+                ghCli ? el('span', { className: 'cd-pill ok', text: t('免填令牌', 'gh Ready') }) : null,
+              ]),
+              el('span', {
+                className: 'cd-hint',
+                text: ghCli
+                  ? t(`已复用本机登录${ghTag}`, `Local gh login${ghTag}`)
+                  : t('Codespaces · 海外额度', 'Codespaces · Global'),
+              }),
             ]),
           ]),
+          isCnb && !hasToken && ghCli
+            ? el('div', { className: 'cd-banner info', style: 'margin-top:0' }, [
+                el('span', {
+                  text: t(
+                    `已检测到本机 GitHub 登录${ghTag}，切到 GitHub 可免填令牌直接开机`,
+                    `Local GitHub login${ghTag} detected — switch to GitHub with zero token setup`,
+                  ),
+                }),
+                el('button', {
+                  type: 'button',
+                  className: 'cd-link cd-nowrap',
+                  text: t('改用 GitHub →', 'Use GitHub →'),
+                  onClick: () => {
+                    state.connectBackendTouched = true;
+                    resetConnectDiscoveryForBackend('github');
+                    renderConnectPane();
+                    void maybeDiscoverRepos({ force: true });
+                  },
+                }),
+              ])
+            : null,
         ]),
       );
 
@@ -1096,18 +1329,53 @@
       const step2 = el('div', { className: 'cd-card' }, [
         el('div', { className: 'cd-step-head' }, [
           el('span', { className: `cd-step-num${hasToken && !state.rotatingToken ? ' is-done' : ''}`, text: '2' }),
-          el('span', { className: 'cd-card-title', text: t('连接账号令牌', 'Connect Token') }),
-          el('span', { className: 'cd-hint', style: 'margin-left:auto', text: t('存一次，多台复用', 'Saved once') }),
+          el('span', { className: 'cd-card-title', text: !isCnb && ghCli && !state.rotatingToken ? t('GitHub 账号已就绪', 'GitHub Ready') : t('连接账号令牌', 'Connect Token') }),
+          el('span', { className: 'cd-hint', style: 'margin-left:auto', text: !isCnb && ghCli && !state.rotatingToken ? t('免填令牌', 'Auto-reused') : t('存一次，多台复用', 'Saved once') }),
         ]),
       ]);
       if (hasToken && !state.rotatingToken) {
+        const connectedText = isCnb
+          ? `● ${t('已保存 CNB_TOKEN', 'Saved CNB_TOKEN')}`
+          : ghCli
+            ? `● ${t('已复用本机 GitHub 登录', 'Reusing local GitHub login')}${connectedTag ? ` (@${connectedTag})` : ''}${t('（免填令牌）', ' (no token needed)')}`
+            : `● ${t('已保存 GitHub 备用 PAT', 'Saved GitHub fallback PAT')}`;
         step2.appendChild(
           el('div', { className: 'cd-connected-strip' }, [
-            el('span', { text: `● ${t('已保存', 'Saved')} ${isCnb ? 'CNB_TOKEN' : 'GitHub Token'}` }),
-            el('button', { type: 'button', className: 'cd-link', text: t('更换', 'Change'), onClick: () => { state.rotatingToken = true; renderConnectPane(); } }),
+            el('span', { text: connectedText }),
+            el('div', { style: 'display:inline-flex;gap:10px;flex-wrap:wrap;justify-content:flex-end' }, [
+              el('button', {
+                type: 'button',
+                className: 'cd-link',
+                text: !isCnb && ghCli ? t('改用备用 PAT', 'Use PAT') : t('更换', 'Change'),
+                onClick: () => { state.rotatingToken = true; renderConnectPane(); },
+              }),
+              canClearActiveSecret
+                ? el('button', {
+                    type: 'button',
+                    className: 'cd-link is-danger',
+                    text: isCnb ? t('清除令牌', 'Clear Token') : t('清除 PAT', 'Clear PAT'),
+                    disabled: state.busy,
+                    onClick: () => void handleClearToken(isCnb ? 'cnb' : 'github'),
+                  })
+                : null,
+            ]),
           ]),
         );
       } else {
+        if (isCnb && !isSecretSaved('cnb_token') && isSecretSaved('cnb_git_token')) {
+          step2.appendChild(
+            el('div', { className: 'cd-banner warn', style: 'margin-top:0' }, [
+              el('span', { text: t('检测到残留 CNB 同步副本，可点击清除令牌补删。', 'Leftover CNB sync copy found; click Clear Token to remove it.') }),
+              el('button', {
+                type: 'button',
+                className: 'cd-btn-mini danger',
+                text: t('清除令牌', 'Clear Token'),
+                disabled: state.busy,
+                onClick: () => void handleClearToken('cnb'),
+              }),
+            ]),
+          );
+        }
         const tokInput = el('input', {
           type: 'password',
           className: 'cd-input',
@@ -1169,7 +1437,7 @@
         value: nameVal,
         maxlength: MAX_NAME_LEN,
         spellcheck: 'false',
-        placeholder: t('例如：小温主力、电商运营、海外测试', 'e.g. Main, Dev, Overseas'),
+        placeholder: t('例如：主力云桌面、日常办公、海外测试', 'e.g. Cloud Host, Work, Dev'),
         onInput: (e) => {
           const v = clampChars(e.target.value, MAX_NAME_LEN);
           if (e.target.value !== v) e.target.value = v;
@@ -1224,20 +1492,6 @@
           return isCloudDivePrefixedLeaf(splitRepoSlug(slug).leaf);
         }).length;
 
-        // Layer 1: Choose Namespace / Org first so narrow list only needs to display short repo names!
-        step3.appendChild(
-          el('div', { className: 'cd-field-head' }, [
-            el('span', { text: isCnb ? t('① 选择组织 / 仓层', '① Organization / Namespace') : t('① 选择账号 / 组织', '① Owner / Organization') }),
-            el('button', {
-              type: 'button',
-              className: 'cd-link',
-              text: t('刷新扫描', 'Rescan'),
-              disabled: state.discoverLoading,
-              onClick: () => void maybeDiscoverRepos({ force: true }),
-            }),
-          ]),
-        );
-
         const nsOptions = namespaces.map((n) => {
           const countHint = state.onlyCloudDivePrefix
             ? t(`${n.prefixed} / 共 ${n.total} 仓`, `${n.prefixed}/${n.total}`)
@@ -1256,20 +1510,28 @@
             }),
           );
         }
-        step3.appendChild(
-          el('select', {
-            className: 'cd-select',
-            style: 'width:100%',
-            'aria-label': t('选择仓库所属组织', 'Select repository namespace'),
-            onChange: (e) => {
-              state.selectedOwnerFilter = e.target.value;
-              if (e.target.value && e.target.value !== '__all__') {
-                state.newRepoOwner = e.target.value;
-              }
-              renderConnectPane();
-            },
-          }, nsOptions),
-        );
+        const orgHeadNode = el('div', { className: 'cd-field-head' }, [
+          el('span', { text: isCnb ? t('① 选择组织 / 仓层', '① Organization / Namespace') : t('① 选择账号 / 组织', '① Owner / Organization') }),
+          el('button', {
+            type: 'button',
+            className: 'cd-link',
+            text: t('刷新扫描', 'Rescan'),
+            disabled: state.discoverLoading,
+            onClick: () => void maybeDiscoverRepos({ force: true }),
+          }),
+        ]);
+        const orgSelectNode = el('select', {
+          className: 'cd-select',
+          style: 'width:100%',
+          'aria-label': t('选择仓库所属组织', 'Select repository namespace'),
+          onChange: (e) => {
+            state.selectedOwnerFilter = e.target.value;
+            if (e.target.value && e.target.value !== '__all__') {
+              state.newRepoOwner = e.target.value;
+            }
+            renderConnectPane();
+          },
+        }, nsOptions);
 
         // Prefix filter toggle (default ON: only clouddive-* repos; click to show all repos in selected namespace)
         const prefixToggle = el('input', {
@@ -1282,23 +1544,27 @@
             renderConnectPane();
           },
         });
-        step3.appendChild(
-          el('label', { className: 'cd-filter-bar', for: 'toggle-clouddive-prefix' }, [
-            el('div', { className: 'cd-filter-bar-text' }, [
-              el('span', {
-                className: 'cd-filter-bar-title',
-                text: t('仅看 clouddive- 开头仓库', 'Only clouddive-* repos'),
-              }),
-              el('span', {
-                className: 'cd-filter-bar-sub',
-                text: state.onlyCloudDivePrefix
-                  ? t(`已过滤出 ${prefixedCount} 个（关闭可查看全部 ${nsRepos.length} 个）`, `${prefixedCount} shown (toggle off for all ${nsRepos.length})`)
-                  : t(`已展开当前仓层全部 ${nsRepos.length} 个私有仓`, `Showing all ${nsRepos.length} private repos`),
-              }),
-            ]),
-            prefixToggle,
+        const prefixBarNode = el('label', { className: 'cd-filter-bar', for: 'toggle-clouddive-prefix' }, [
+          el('div', { className: 'cd-filter-bar-text' }, [
+            el('span', {
+              className: 'cd-filter-bar-title',
+              text: t('仅看 clouddive- 开头仓库', 'Only clouddive-* repos'),
+            }),
+            el('span', {
+              className: 'cd-filter-bar-sub',
+              text: state.onlyCloudDivePrefix
+                ? t(`已过滤出 ${prefixedCount} 个（关闭可查看全部 ${nsRepos.length} 个）`, `${prefixedCount} shown (toggle off for all ${nsRepos.length})`)
+                : t(`已展开当前仓层全部 ${nsRepos.length} 个私有仓`, `Showing all ${nsRepos.length} private repos`),
+            }),
           ]),
-        );
+          prefixToggle,
+        ]);
+
+        if (hasProfiles) {
+          step3.appendChild(orgHeadNode);
+          step3.appendChild(orgSelectNode);
+          step3.appendChild(prefixBarNode);
+        }
 
         const listBox = el('div', { className: 'cd-repo-list' });
         const selectedHintEl = el('span', { className: 'cd-hint', style: 'word-break:break-all' });
@@ -1395,7 +1661,7 @@
 
         step3.appendChild(
           el('div', { className: 'cd-field-head' }, [
-            el('span', { text: t('② 选择私有仓', '② Select Private Repo') }),
+            el('span', { text: hasProfiles ? t('② 选择私有仓', '② Select Private Repo') : t('选择私有仓', 'Select Private Repo') }),
             el('span', {
               className: 'cd-hint',
               text: state.onlyCloudDivePrefix
@@ -1405,33 +1671,56 @@
           ]),
         );
 
-        step3.appendChild(
-          el('input', {
-            type: 'search',
-            className: 'cd-input',
-            value: state.repoSearch,
-            spellcheck: 'false',
-            placeholder: t('按仓库名关键词筛选…', 'Filter by repo name…'),
-            onInput: (e) => {
-              state.repoSearch = e.target.value;
-              renderRepoRows();
-            },
-          }),
-        );
+        if (hasProfiles || nsRepos.length > 5) {
+          step3.appendChild(
+            el('input', {
+              type: 'search',
+              className: 'cd-input',
+              value: state.repoSearch,
+              spellcheck: 'false',
+              placeholder: t('按仓库名关键词筛选…', 'Filter by repo name…'),
+              onInput: (e) => {
+                state.repoSearch = e.target.value;
+                renderRepoRows();
+              },
+            }),
+          );
+        }
 
         renderRepoRows();
         step3.appendChild(listBox);
 
-        const footRow = el('div', { className: 'cd-card-head', style: 'align-items:flex-start' }, [
-          selectedHintEl,
-          el('button', {
-            type: 'button',
-            className: 'cd-link cd-nowrap',
-            text: t('手动填仓名', 'Enter manually'),
-            onClick: () => { state.manualAttachRepo = true; renderConnectPane(); },
-          }),
-        ]);
-        step3.appendChild(footRow);
+        if (hasProfiles) {
+          const footRow = el('div', { className: 'cd-card-head', style: 'align-items:flex-start' }, [
+            selectedHintEl,
+            el('button', {
+              type: 'button',
+              className: 'cd-link cd-nowrap',
+              text: t('手动填仓名', 'Enter manually'),
+              onClick: () => { state.manualAttachRepo = true; renderConnectPane(); },
+            }),
+          ]);
+          step3.appendChild(footRow);
+        } else {
+          step3.appendChild(selectedHintEl);
+          step3.appendChild(
+            el('details', { className: 'cd-fold cd-advanced-fold' }, [
+              el('summary', { text: t('高级筛选（仓层 / clouddive- 前缀 / 手动填仓名）', 'Advanced filters (org / prefix / manual slug)') }),
+              el('div', { className: 'cd-fold-body' }, [
+                orgHeadNode,
+                orgSelectNode,
+                prefixBarNode,
+                el('button', {
+                  type: 'button',
+                  className: 'cd-link',
+                  style: 'align-self:flex-start',
+                  text: t('手动填写仓库路径 →', 'Enter repo slug manually →'),
+                  onClick: () => { state.manualAttachRepo = true; renderConnectPane(); },
+                }),
+              ]),
+            ]),
+          );
+        }
       } else {
         step3.appendChild(
           el('div', { className: 'cd-input-row' }, [
@@ -1465,7 +1754,7 @@
         }
       }
     } else {
-      // Create New Private Repo (mirrors 2-layer Org + clouddive- prefix switch design)
+      // Create New Private Repo (mirrors 2-layer Org + clouddive- prefix switch design; folded in 0-profile cold start)
       const namespaces = collectRepoNamespaces();
       const ownerList = namespaces.map((n) => n.owner);
       const activeOwner = String(state.newRepoOwner || state.discoveredOwner || ownerList[0] || '').trim();
@@ -1491,7 +1780,8 @@
         );
       }
 
-      step3.appendChild(
+      const createDetailNodes = [];
+      createDetailNodes.push(
         el('div', { className: 'cd-field-head' }, [
           el('span', { text: isCnb ? t('① 选择所属组织 / 仓层', '① CNB Organization / Namespace') : t('① 选择所属账号 / 组织', '① GitHub Owner / Org') }),
           el('button', {
@@ -1518,7 +1808,7 @@
           });
         });
         ownerOpts.push(el('option', { value: '__manual__', text: t('手动输入其他组织/子组织…', 'Enter another org manually…') }));
-        step3.appendChild(
+        createDetailNodes.push(
           el('select', {
             className: 'cd-select',
             style: 'width:100%',
@@ -1535,7 +1825,7 @@
           }, ownerOpts),
         );
       } else {
-        step3.appendChild(
+        createDetailNodes.push(
           el('div', { className: 'cd-input-row' }, [
             el('input', {
               type: 'text',
@@ -1579,7 +1869,7 @@
           renderConnectPane();
         },
       });
-      step3.appendChild(
+      createDetailNodes.push(
         el('label', { className: 'cd-filter-bar', for: 'toggle-create-prefix' }, [
           el('div', { className: 'cd-filter-bar-text' }, [
             el('span', { className: 'cd-filter-bar-title', text: t('固定 clouddive- 前缀（推荐）', 'Use clouddive- prefix (rec)') }),
@@ -1594,7 +1884,7 @@
         ]),
       );
 
-      step3.appendChild(
+      createDetailNodes.push(
         el('div', { className: 'cd-field-head' }, [
           el('span', { text: state.newRepoUsePrefix ? t('② 仓库后缀名（自动防重）', '② Repo Suffix') : t('② 自定义私有仓名称', '② Custom Private Repo Name') }),
           el('button', {
@@ -1611,7 +1901,7 @@
 
       if (state.newRepoUsePrefix) {
         const suffixVal = stripCloudDivePrefix(state.newRepoLeaf);
-        step3.appendChild(
+        createDetailNodes.push(
           el('div', { className: 'cd-prefix-input-wrap' }, [
             el('span', { className: 'cd-prefix-tag', text: 'clouddive-' }),
             el('input', {
@@ -1630,7 +1920,7 @@
           ]),
         );
       } else {
-        step3.appendChild(
+        createDetailNodes.push(
           el('input', {
             type: 'text',
             className: 'cd-input',
@@ -1648,15 +1938,29 @@
       }
 
       const fullLeafPreview = resolveCreateRepoLeaf();
-      step3.appendChild(
-        el('div', {
-          id: 'create-repo-preview',
-          className: 'cd-repo-preview',
-          text: activeOwner && fullLeafPreview
-            ? t(`将创建私有仓：${activeOwner}/${fullLeafPreview}`, `Will create private repo: ${activeOwner}/${fullLeafPreview}`)
-            : t('选择组织并填写仓名后一键初始化私有仓', 'Pick org & enter repo name to initialize'),
-        }),
-      );
+      const previewNode = el('div', {
+        id: 'create-repo-preview',
+        className: 'cd-repo-preview',
+        text: activeOwner && fullLeafPreview
+          ? t(`将创建私有仓：${activeOwner}/${fullLeafPreview}`, `Will create private repo: ${activeOwner}/${fullLeafPreview}`)
+          : t('选择组织并填写仓名后一键初始化私有仓', 'Pick org & enter repo name to initialize'),
+      });
+
+      if (hasProfiles) {
+        for (const node of createDetailNodes) step3.appendChild(node);
+        step3.appendChild(previewNode);
+      } else {
+        step3.appendChild(previewNode);
+        step3.appendChild(
+          el('details', {
+            className: 'cd-fold cd-advanced-fold',
+            open: Boolean(!activeOwner || state.needsOrgCreation || state.manualOwnerInput),
+          }, [
+            el('summary', { text: t('高级选项（自定义组织、仓名与前缀）', 'Advanced (custom org, repo name & prefix)') }),
+            el('div', { className: 'cd-fold-body' }, createDetailNodes),
+          ]),
+        );
+      }
     }
 
     if (
@@ -2194,12 +2498,29 @@
         rpc.rpcCall('ui/list_statuses', {}, 20000),
       ]);
       if (sec) state.secrets = sec;
+      const activeIsCnb = state.connectBackend !== 'github';
+      const activeHasCred = activeIsCnb ? isSecretSaved('cnb_token') : (isGhCliReady() || isGhPatSaved());
+      if (!activeHasCred) {
+        state.discoveredAccount = '';
+        state.discoveredOwner = '';
+        state.discoveredOwners = [];
+        state.discoveredRepos = [];
+        state.selectedRepo = '';
+        state.pendingEmptyAttach = null;
+        if (!activeIsCnb) state.ghLogin = '';
+      }
       if (res) {
         state.profiles = Array.isArray(res.profiles) ? res.profiles : [];
         if (Number(res.maxConcurrentHosts) > 0) state.maxConcurrentHosts = Number(res.maxConcurrentHosts);
         state.defaultProfileId = res.defaultProfileId || state.profiles[0]?.id || '';
         state.boundDesktopProfileId = res.boundDesktopProfileId || state.defaultProfileId;
         state.defaultBackend = res.defaultBackend || 'cnb';
+        if (res.backends?.github?.login) {
+          state.ghLogin = String(res.backends.github.login).trim();
+        }
+        if (!state.connectBackendTouched && (res.defaultBackend === 'github' || res.defaultBackend === 'cnb')) {
+          state.connectBackend = res.defaultBackend;
+        }
         state.statusbarAutoDot = res.statusbarAutoDot !== false;
         state.autoOverlay = res.autoOverlay !== false;
         state.hybridEmbeddedChat = res.hybridEmbeddedChat || 'visible';
@@ -2212,7 +2533,7 @@
         }
         if (!state.profiles.length && state.tab === 'control') {
           state.tab = 'connect';
-          state.newMachineName = isOrca() ? t('Orca 主力', 'Orca Main') : t('小温主力', 'Main');
+          state.newMachineName = isOrca() ? t('Orca 主力', 'Orca Main') : t('主力云桌面', 'Cloud Host');
         }
       }
     } catch (err) {
@@ -2640,6 +2961,7 @@
       state.tokenDraft = '';
       state.rotatingToken = false;
       state.secrets = (await shared.fetchSecretsStatus().catch(() => null)) || state.secrets;
+      rpc.postMessage({ type: 'settings-changed' });
       showToast(t(`令牌已安全存入 ${hostName()} 加密库`, 'Token saved securely'), 'ok');
       await maybeDiscoverRepos({ force: true });
     } catch (err) {
@@ -2647,6 +2969,60 @@
     } finally {
       state.busy = false;
       renderConnectPane();
+    }
+  }
+
+  async function handleClearToken(backend) {
+    const clean = backend === 'github' ? 'github' : 'cnb';
+    if (state.busy) return;
+    if (clean === 'github' && !isGhPatSaved()) return;
+    const ok = await requestTwoStepDeleteConfirm({
+      title: clean === 'cnb' ? t('清除 CNB 访问令牌？', 'Clear CNB Token?') : t('清除 GitHub 备用 PAT？', 'Clear GitHub Fallback PAT?'),
+      targetName: clean === 'cnb' ? 'CNB_TOKEN' : 'GitHub PAT',
+      targetSub: clean === 'cnb'
+        ? t('主令牌 cnb_token + 同步副本 cnb_git_token', 'cnb_token + cnb_git_token')
+        : t('备用 PAT github_token + 同步副本 github_sync_pat', 'github_token + github_sync_pat'),
+      desc: clean === 'cnb'
+        ? t(
+            `将从 ${hostName()} 加密库移除 CNB 访问令牌及其同步副本（不会删除云端私有仓或加密存档），清除后可重新输入令牌或测试首次连接体验。`,
+            `Removes your CNB token and sync copy from ${hostName()}'s vault. Cloud repos and encrypted archives stay intact.`,
+          )
+        : t(
+            `将从 ${hostName()} 加密库移除你主动保存的 GitHub 备用 PAT（不影响本机 gh CLI 登录态与云端仓库）。`,
+            `Removes your saved GitHub fallback PAT from ${hostName()}'s vault without affecting local gh login or cloud repos.`,
+          ),
+      checkLabel: clean === 'cnb'
+        ? t('第 2 步：我确认清除本地保存的 CNB 访问令牌', 'Step 2: Confirm clearing the saved CNB token')
+        : t('第 2 步：我确认清除本地保存的 GitHub 备用 PAT', 'Step 2: Confirm clearing the saved GitHub PAT'),
+      confirmLabel: clean === 'cnb' ? t('确认清除令牌', 'Clear Token') : t('确认清除 PAT', 'Clear PAT'),
+    });
+    if (!ok) return;
+    state.busy = true;
+    renderConnectPane();
+    try {
+      const res = clean === 'cnb'
+        ? await shared.deleteSecretPair('cnb_token', 'cnb_git_token', { isZh: isZh() })
+        : await shared.deleteSecretPair('github_token', 'github_sync_pat', { isZh: isZh() });
+      state.tokenDraft = '';
+      state.rotatingToken = false;
+      state.secrets = (await shared.fetchSecretsStatus().catch(() => null)) || state.secrets;
+      resetConnectDiscoveryForBackend(clean);
+      if (clean === 'github' && !isGhCliReady()) {
+        state.ghLogin = '';
+      }
+      rpc.postMessage({ type: 'settings-changed' });
+      if (!res.ok) {
+        throw new Error(res.error || (clean === 'cnb' ? t('清除 CNB 令牌失败', 'Failed to clear CNB token') : t('清除 GitHub PAT 失败', 'Failed to clear GitHub PAT')));
+      }
+      showToast(
+        clean === 'cnb' ? t('CNB 访问令牌已清除', 'CNB token cleared') : t('GitHub 备用 PAT 已清除', 'GitHub fallback PAT cleared'),
+        'ok',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      renderAll();
     }
   }
 
@@ -2682,6 +3058,7 @@
       state.discoveredOwners = ownersMerged;
       state.discoveredOwner = suggested;
       state.discoveredAccount = String(repoRes?.account?.login || ownerRes?.login || suggested || '').trim();
+      if (!isCnb && state.discoveredAccount) state.ghLogin = state.discoveredAccount;
       state.needsOrgCreation = Boolean((ownerRes?.needsOrgCreation || repoRes?.needsOrgCreation) && ownersMerged.length === 0);
       if (!state.newRepoOwner && suggested) state.newRepoOwner = suggested;
 
@@ -3140,7 +3517,7 @@
 
   function localizeStaticDom() {
     document.documentElement.lang = isZh() ? 'zh-CN' : 'en';
-    document.title = t('CloudDive 云桌面', 'CloudDive Desktop');
+    document.title = t('CloudDive 控制台', 'CloudDive Console');
     const setText = (id, zh, en) => {
       const node = document.getElementById(id);
       if (node) node.textContent = t(zh, en);

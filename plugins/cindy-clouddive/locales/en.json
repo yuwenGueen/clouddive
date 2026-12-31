@@ -3,7 +3,7 @@
   "description": "Launch your own cloud Linux desktop and browser on demand inside Cindy—no CLI needed. Supports named multi-hosts, adaptive FPS, and multi-AI / live voice models.",
   "whenToUse": "When the user wants a cloud browser to visit or sign into websites, drive Linux desktop apps, run isolated cloud shell commands, complete human QR/CAPTCHA handoffs, or manage CloudDive desktop instances.",
   "panel": {
-    "title": "CloudDive Desktop"
+    "title": "CloudDive Console"
   },
   "network": {
     "secrets": {

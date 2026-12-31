@@ -3,8 +3,8 @@
   "minCindyVersion": "0.1.202",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "0.6.0",
-  "releaseNotes": "v0.6.0：全新「使用」右侧四栏快捷面板（控制 / 连接 / 模型 / 偏好），清爽插件详情页、浅深色外观切换、在线/离线双圆点自动标注、10 字限长多主机命名与热切、CPU 核数自适应帧率（2C→20 / 4·8C→30 / 16C+→60fps）、按主机过滤多 AI 模型与自定义提供商连通校验、独立实时语音模型热注入与握手校验，以及零外链确认弹窗内置秒开云桌面（严格 < 1.0.0，零新增权限）。",
+  "version": "0.6.1",
+  "releaseNotes": "v0.6.1：优化新用户首次上手体验。未配置时云桌面改用「首次使用 · 快速连接」引导卡（不再透传内部 Agent 报错），检测到本机已登录 GitHub 时支持一键启动或切 CNB；恢复插件详情页「配置」区基础连接（选平台、保存 CNB 令牌、一键接入或新建私仓）；区分「CloudDive 控制台」与「CloudDive 云桌面」入口名称；0 档案时精简折叠低频专家项并清除私人默认名；新增 5 条原生推荐任务与控制页「试试这些场景」快捷模板。",
   "description": "不用装命令行，在 Cindy 里按需拉起专属云端 Linux 桌面和浏览器，支持多云主机命名、自适应高帧率与多 AI / 独立语音模型。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "icon": "assets/icon.png",
@@ -24,10 +24,87 @@
   "showTaskPreferences": false,
   "settingsHtml": "ui/settings.html",
   "panel": {
-    "title": "CloudDive 云桌面",
+    "title": "CloudDive 控制台",
     "html": "ui/panel.html",
     "position": "tab"
   },
+  "recommendations": [
+    {
+      "id": "site-login-organize",
+      "label": "登录后台网站并整理数据",
+      "prompt": "打开 CloudDive 云桌面，在云端浏览器打开我接下来发给你的网站后台；遇到登录、扫码或验证码时自动暂停并移交画面给我操作，我交还控制权后帮我把页面里的核心数据整理成清单或表格。",
+      "locales": {
+        "zh-CN": {
+          "label": "登录后台网站并整理数据",
+          "prompt": "打开 CloudDive 云桌面，在云端浏览器打开我接下来发给你的网站后台；遇到登录、扫码或验证码时自动暂停并移交画面给我操作，我交还控制权后帮我把页面里的核心数据整理成清单或表格。"
+        },
+        "en": {
+          "label": "Sign into a web portal & organize data",
+          "prompt": "Launch my CloudDive cloud desktop and open the web portal I share next. Pause and hand over the screen whenever login, QR scan, or CAPTCHA is needed; once I return control, extract and organize the key data into a clean summary."
+        }
+      }
+    },
+    {
+      "id": "deep-web-research",
+      "label": "跨站浏览器深度调研出报告",
+      "prompt": "用 CloudDive 云端浏览器针对我接下来给的主题做跨站点调研：打开多个来源翻页检索、核对一手页面内容并保留关键截图，最后汇总成带链接来源的结构化简报。",
+      "locales": {
+        "zh-CN": {
+          "label": "跨站浏览器深度调研出报告",
+          "prompt": "用 CloudDive 云端浏览器针对我接下来给的主题做跨站点调研：打开多个来源翻页检索、核对一手页面内容并保留关键截图，最后汇总成带链接来源的结构化简报。"
+        },
+        "en": {
+          "label": "Cross-site browser research & brief",
+          "prompt": "Use the CloudDive cloud browser to research the topic I give next across multiple websites: browse primary pages, capture key screenshots, and compile a structured brief with source links."
+        }
+      }
+    },
+    {
+      "id": "sandbox-run-repo",
+      "label": "隔离云端沙盒试跑开源项目",
+      "prompt": "在 CloudDive 云端 Linux 沙盒里拉取我接下来提供的开源仓库，安装依赖并运行测试或本地预览服务（不污染我的本机环境），把运行结果和遇到的问题汇报给我。",
+      "locales": {
+        "zh-CN": {
+          "label": "隔离云端沙盒试跑开源项目",
+          "prompt": "在 CloudDive 云端 Linux 沙盒里拉取我接下来提供的开源仓库，安装依赖并运行测试或本地预览服务（不污染我的本机环境），把运行结果和遇到的问题汇报给我。"
+        },
+        "en": {
+          "label": "Run an open-source repo in a cloud sandbox",
+          "prompt": "In my isolated CloudDive Linux sandbox, clone the open-source repository I share next, install dependencies, and run its tests or local preview without touching my local machine, then report the results."
+        }
+      }
+    },
+    {
+      "id": "web-change-watch",
+      "label": "巡检指定网页最新变化",
+      "prompt": "用 CloudDive 云端浏览器打开我关注的网页，检查页面最新动态、价格或公告变化，并对比列出本次发现的重点更新；若没有变化直接简短告知。",
+      "locales": {
+        "zh-CN": {
+          "label": "巡检指定网页最新变化",
+          "prompt": "用 CloudDive 云端浏览器打开我关注的网页，检查页面最新动态、价格或公告变化，并对比列出本次发现的重点更新；若没有变化直接简短告知。"
+        },
+        "en": {
+          "label": "Check a webpage for updates",
+          "prompt": "Open my target webpage in the CloudDive cloud browser, check for new announcements, pricing, or content updates, and summarize only what changed."
+        }
+      }
+    },
+    {
+      "id": "cloud-desktop-open",
+      "label": "一键打开我的专属云电脑",
+      "prompt": "帮我打开 CloudDive 云电脑并展开实时桌面画面，准备就绪后告诉我当前主机规格与运行状态。",
+      "locales": {
+        "zh-CN": {
+          "label": "一键打开我的专属云电脑",
+          "prompt": "帮我打开 CloudDive 云电脑并展开实时桌面画面，准备就绪后告诉我当前主机规格与运行状态。"
+        },
+        "en": {
+          "label": "Open my cloud desktop now",
+          "prompt": "Start my CloudDive cloud desktop, open the live desktop view, and tell me the active host specs and status once ready."
+        }
+      }
+    }
+  ],
   "mobile": {
     "channels": [
       "clouddive-plugin-v1"

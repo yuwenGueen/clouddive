@@ -1,6 +1,6 @@
 /* global BroadcastChannel, fetch, crypto, document, window */
-// CloudDive Cindy Plugin Shared UI Runtime v0.6.0
-// Shared runtime helpers for ui/settings.html (BroadcastChannel RPC, secret setup & guide modals):
+// CloudDive Cindy Plugin Shared UI Runtime v0.6.1
+// Shared runtime helpers for ui/settings.html & ui/panel.html (BroadcastChannel RPC, secret setup & guide modals):
 //   - BroadcastChannel RPC handshake/retry + request generation guard
 //   - Dual-write credential verification & safe init-secret guard (never silently rotates existing gateway token)
 //   - Unified `?` visual guide modal controller (including collapsed CNB least-privilege scope list)
@@ -10,7 +10,7 @@
   'use strict';
 
   const CHANNEL_NAME = 'clouddive-plugin-v1';
-  const PLUGIN_VERSION = '0.6.0';
+  const PLUGIN_VERSION = '0.6.1';
 
   function isOrcaHost() {
     return Boolean(typeof window !== 'undefined' && window.orca && window.orca.plugin && typeof window.orca.plugin.request === 'function');
@@ -710,6 +710,8 @@
           map[item.key] = {
             saved: Boolean(item.saved),
             hostAvailable: Boolean(item.hostAvailable),
+            hostManagedSetup: Boolean(item.hostManagedSetup),
+            ...(typeof item.tail === 'string' && item.tail ? { tail: item.tail } : {}),
           };
         }
       }
@@ -792,6 +794,86 @@
       mirrorOk: r2.ok,
       partialFailure,
       missingKey: r1.ok && !r2.ok ? mirrorKey : !r1.ok && r2.ok ? primaryKey : '',
+      ...(error ? { error } : {}),
+    };
+  }
+
+  async function deleteSingleSecret(key) {
+    const cleanKey = String(key || '').trim();
+    if (!cleanKey) return { ok: false, status: 0, error: 'Empty secret key' };
+    try {
+      if (isOrcaHost()) {
+        const res = await window.orca.plugin.request('clouddive.secrets.delete', { key: cleanKey }, { timeoutMs: 15000 });
+        return {
+          ok: Boolean(res?.ok),
+          status: res?.ok ? 200 : 500,
+          ...(!res?.ok ? { error: res?.error || 'Failed to delete secret' } : {}),
+        };
+      }
+      const resp = await fetch(`/secrets/${encodeURIComponent(cleanKey)}`, {
+        method: 'DELETE',
+      });
+      const ok = Boolean(resp.ok || resp.status === 200 || resp.status === 204 || resp.status === 404);
+      return {
+        ok,
+        status: resp.status,
+        ...(!ok ? { error: `HTTP ${resp.status}` } : {}),
+      };
+    } catch (err) {
+      return { ok: false, status: 0, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async function deleteSecretPair(primaryKey, mirrorKey, { isZh = true } = {}) {
+    const cleanPrimary = String(primaryKey || '').trim();
+    const cleanMirror = String(mirrorKey || '').trim();
+    if (!cleanPrimary) {
+      return {
+        ok: false,
+        primaryOk: false,
+        mirrorOk: false,
+        partialFailure: false,
+        remainingKey: '',
+        error: isZh ? '缺少要清除的凭证键名' : 'Missing secret key to clear',
+      };
+    }
+    const r1 = await deleteSingleSecret(cleanPrimary);
+    if (!cleanMirror) {
+      return {
+        ok: r1.ok,
+        primaryOk: r1.ok,
+        mirrorOk: true,
+        partialFailure: false,
+        remainingKey: r1.ok ? '' : cleanPrimary,
+        ...(r1.ok ? {} : { error: r1.error || `${cleanPrimary} delete failed` }),
+      };
+    }
+    const r2 = await deleteSingleSecret(cleanMirror);
+    const ok = r1.ok && r2.ok;
+    const partialFailure = r1.ok !== r2.ok;
+    const remainingKey = r1.ok && !r2.ok ? cleanMirror : !r1.ok && r2.ok ? cleanPrimary : '';
+    let error = '';
+    if (!ok) {
+      if (r1.ok && !r2.ok) {
+        error = isZh
+          ? `局部清除失败：${cleanPrimary} 已清除，但同步副本 ${cleanMirror} 清除失败（${r2.error || '未知错误'}），请再次点击「清除令牌」补删。`
+          : `Partial clear failure: ${cleanPrimary} cleared, but mirror ${cleanMirror} failed (${r2.error || 'error'}). Click Clear again to retry.`;
+      } else if (!r1.ok && r2.ok) {
+        error = isZh
+          ? `局部清除失败：${cleanMirror} 已清除，但主凭证 ${cleanPrimary} 清除失败（${r1.error || '未知错误'}），请再次点击「清除令牌」补删。`
+          : `Partial clear failure: ${cleanMirror} cleared, but primary ${cleanPrimary} failed (${r1.error || 'error'}). Click Clear again to retry.`;
+      } else {
+        error = isZh
+          ? `清除失败：${cleanPrimary}（${r1.error || '错误'}）与 ${cleanMirror}（${r2.error || '错误'}）均未清除。`
+          : `Clear failed for both ${cleanPrimary} (${r1.error || 'error'}) and ${cleanMirror} (${r2.error || 'error'}).`;
+      }
+    }
+    return {
+      ok,
+      primaryOk: r1.ok,
+      mirrorOk: r2.ok,
+      partialFailure,
+      remainingKey,
       ...(error ? { error } : {}),
     };
   }
@@ -1174,6 +1256,8 @@
     fetchSecretsStatus,
     saveSingleSecret,
     saveSecretPair,
+    deleteSingleSecret,
+    deleteSecretPair,
     ensureInitSecretsReady,
     formatPreferenceSyncMessage,
     createGuideModalController,

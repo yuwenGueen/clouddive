@@ -10,35 +10,55 @@
       color-scheme: light dark;
       --cd-bg: var(--color-background-primary, #f7f8fa);
       --cd-card: var(--color-background-secondary, #ffffff);
+      --cd-subtle: rgba(15, 23, 42, 0.045);
       --cd-border: var(--color-border-primary, rgba(15, 23, 42, 0.12));
       --cd-text: var(--color-text-primary, #0f172a);
       --cd-muted: var(--color-text-secondary, #475569);
       --cd-brand: #1949E7;
+      --cd-brand-hover: #153dc4;
+      --cd-ok: #15803d;
+      --cd-ok-soft: rgba(22, 163, 74, 0.12);
     }
     @media (prefers-color-scheme: dark) {
       :root {
         --cd-bg: var(--color-background-primary, #0b0e14);
         --cd-card: var(--color-background-secondary, #131926);
+        --cd-subtle: rgba(255, 255, 255, 0.05);
         --cd-border: var(--color-border-primary, rgba(255, 255, 255, 0.12));
         --cd-text: var(--color-text-primary, #e2e8f0);
         --cd-muted: var(--color-text-secondary, #94a3b8);
+        --cd-brand: #3b82f6;
+        --cd-brand-hover: #2563eb;
+        --cd-ok: #4ade80;
+        --cd-ok-soft: rgba(34, 197, 94, 0.16);
       }
     }
     html[data-theme="dark"] {
       --cd-bg: var(--color-background-primary, #0b0e14);
       --cd-card: var(--color-background-secondary, #131926);
+      --cd-subtle: rgba(255, 255, 255, 0.05);
       --cd-border: var(--color-border-primary, rgba(255, 255, 255, 0.12));
       --cd-text: var(--color-text-primary, #e2e8f0);
       --cd-muted: var(--color-text-secondary, #94a3b8);
+      --cd-brand: #3b82f6;
+      --cd-brand-hover: #2563eb;
+      --cd-ok: #4ade80;
+      --cd-ok-soft: rgba(34, 197, 94, 0.16);
     }
     html[data-theme="light"] {
       --cd-bg: var(--color-background-primary, #f7f8fa);
       --cd-card: var(--color-background-secondary, #ffffff);
+      --cd-subtle: rgba(15, 23, 42, 0.045);
       --cd-border: var(--color-border-primary, rgba(15, 23, 42, 0.12));
       --cd-text: var(--color-text-primary, #0f172a);
       --cd-muted: var(--color-text-secondary, #475569);
+      --cd-brand: #1949E7;
+      --cd-brand-hover: #153dc4;
+      --cd-ok: #15803d;
+      --cd-ok-soft: rgba(22, 163, 74, 0.12);
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     html, body {
       margin: 0;
       padding: 0;
@@ -57,7 +77,6 @@
       border: 0;
       background: #0b0e14;
     }
-    #frame[hidden] { display: none; }
     #overlay {
       position: fixed;
       inset: 0;
@@ -65,14 +84,15 @@
       align-items: center;
       justify-content: center;
       padding: 20px;
+      overflow-y: auto;
       background: var(--cd-bg);
     }
-    #overlay[hidden] { display: none; }
     .card {
       width: min(440px, 100%);
-      max-height: min(86vh, 620px);
-      padding: 20px;
-      border-radius: 14px;
+      margin: auto;
+      max-height: min(90vh, 640px);
+      padding: 22px 20px;
+      border-radius: 16px;
       border: 1px solid var(--cd-border);
       background: var(--cd-card);
       display: flex;
@@ -80,7 +100,60 @@
       align-items: center;
       gap: 12px;
       text-align: center;
-      overflow: hidden;
+      overflow-y: auto;
+      box-shadow: 0 6px 24px rgba(15, 23, 42, 0.06);
+    }
+    .guide-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--cd-ok-soft);
+      color: var(--cd-ok);
+      font-size: 11.5px;
+      font-weight: 600;
+      max-width: 100%;
+    }
+    .guide-badge-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      flex: 0 0 auto;
+    }
+    .guide-steps {
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 12px;
+      border-radius: 12px;
+      border: 1px solid var(--cd-border);
+      background: var(--cd-subtle);
+      text-align: left;
+    }
+    .guide-step {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 12.5px;
+      line-height: 1.48;
+      color: var(--cd-text);
+    }
+    .guide-step-num {
+      flex: 0 0 auto;
+      width: 18px;
+      height: 18px;
+      margin-top: 1px;
+      border-radius: 50%;
+      background: var(--cd-brand);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
     }
     .picker-wrap {
       width: 100%;
@@ -90,7 +163,6 @@
       min-height: 0;
       text-align: left;
     }
-    .picker-wrap[hidden] { display: none; }
     .picker-select {
       width: 100%;
       height: 32px;
@@ -103,7 +175,6 @@
       font-size: 12.5px;
       outline: none;
     }
-    .picker-select[hidden] { display: none; }
     .picker-select:focus { border-color: var(--cd-brand); }
     .picker-search {
       width: 100%;
@@ -181,11 +252,10 @@
       border-top-color: var(--cd-brand);
       animation: spin 0.8s linear infinite;
     }
-    .spinner[hidden] { display: none; }
     @keyframes spin { to { transform: rotate(360deg); } }
     .title {
-      font-size: 14.5px;
-      font-weight: 600;
+      font-size: 15px;
+      font-weight: 650;
       color: var(--cd-text);
     }
     .desc {
@@ -193,26 +263,30 @@
       color: var(--cd-muted);
       margin: 0;
       overflow-wrap: anywhere;
+      line-height: 1.55;
     }
     .actions {
+      width: 100%;
       display: flex;
       gap: 8px;
       flex-wrap: wrap;
       justify-content: center;
       margin-top: 4px;
     }
-    .actions[hidden] { display: none; }
     .btn {
-      height: 32px;
+      height: 34px;
       padding: 0 14px;
-      border-radius: 8px;
+      border-radius: 9px;
       border: 1px solid var(--cd-border);
       background: transparent;
       color: var(--cd-text);
       font: inherit;
       font-size: 12.5px;
-      font-weight: 500;
+      font-weight: 550;
       cursor: pointer;
+    }
+    .btn:hover:not(:disabled) {
+      border-color: var(--cd-brand);
     }
     .btn.primary {
       background: var(--cd-brand);
@@ -220,7 +294,17 @@
       color: #fff;
       font-weight: 600;
     }
+    .btn.primary:hover:not(:disabled) {
+      background: var(--cd-brand-hover);
+      border-color: var(--cd-brand-hover);
+    }
     .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    @media (max-width: 360px) {
+      #overlay { padding: 12px; }
+      .card { padding: 16px 14px; }
+      .actions { flex-direction: column; }
+      .btn { width: 100%; }
+    }
   </style>
 </head>
 <body>
@@ -235,14 +319,21 @@
   <div id="overlay" role="status" aria-live="polite">
     <div class="card">
       <div class="spinner" id="spinner"></div>
+      <div class="guide-badge" id="guideBadge" hidden>
+        <span class="guide-badge-dot"></span>
+        <span id="guideBadgeText"></span>
+      </div>
       <div class="title" id="title">正在连接 CloudDive 云桌面…</div>
       <p class="desc" id="desc">已开机时秒级进入，休眠时自动唤醒并恢复存档。</p>
+      <div class="guide-steps" id="guideSteps" hidden></div>
       <div class="picker-wrap" id="pickerWrap" hidden>
         <select class="picker-select" id="pickerOwnerSelect" aria-label="选择仓库所属组织" hidden></select>
         <input type="search" class="picker-search" id="pickerSearch" placeholder="搜索私有仓名称…" autocomplete="off" spellcheck="false" hidden>
         <div class="picker-list" id="pickerList"></div>
       </div>
       <div class="actions" id="actions" hidden>
+        <button type="button" class="btn primary" id="quickBackendBtn" hidden></button>
+        <button type="button" class="btn" id="altBackendBtn" hidden></button>
         <button type="button" class="btn primary" id="createNewBtn" hidden>＋ 新建独立私仓并唤醒</button>
         <button type="button" class="btn primary" id="retryBtn">重试连接 / 唤醒</button>
       </div>
@@ -255,13 +346,18 @@
     const frameEl = document.getElementById('frame');
     const overlayEl = document.getElementById('overlay');
     const spinnerEl = document.getElementById('spinner');
+    const guideBadgeEl = document.getElementById('guideBadge');
+    const guideBadgeTextEl = document.getElementById('guideBadgeText');
     const titleEl = document.getElementById('title');
     const descEl = document.getElementById('desc');
+    const guideStepsEl = document.getElementById('guideSteps');
     const pickerWrapEl = document.getElementById('pickerWrap');
     const pickerOwnerSelectEl = document.getElementById('pickerOwnerSelect');
     const pickerSearchEl = document.getElementById('pickerSearch');
     const pickerListEl = document.getElementById('pickerList');
     const actionsEl = document.getElementById('actions');
+    const quickBackendBtn = document.getElementById('quickBackendBtn');
+    const altBackendBtn = document.getElementById('altBackendBtn');
     const createNewBtn = document.getElementById('createNewBtn');
     const retryBtn = document.getElementById('retryBtn');
 
@@ -278,10 +374,28 @@
     let slowTimer = null;
     let pendingCandidates = [];
     let pendingBackend = '';
+    let setupState = null; // { backends, userMessage, focusCnb }
+
+    const INTERNAL_AGENT_RE = /connect_account|get_settings_link|clouddive_up|clouddive_manage|严禁对\s*CNB|NEVER\s+call\s+connect_account/i;
 
     function isZh() {
       const loc = app?.getHostContext?.()?.locale || 'zh-CN';
       return /^zh\b/i.test(loc);
+    }
+
+    function t(zh, en) {
+      return isZh() ? zh : en;
+    }
+
+    function sanitizeHumanMessage(raw) {
+      const msg = String(raw || '').trim();
+      if (!msg || INTERNAL_AGENT_RE.test(msg)) {
+        return t(
+          '云桌面尚未完成连接配置。请在插件详情页「配置」区或「CloudDive 控制台」连接平台后点击重试。',
+          'CloudDive is not connected yet. Connect a platform in the plugin Settings section or CloudDive Console, then retry.',
+        );
+      }
+      return msg;
     }
 
     function applyHostContext() {
@@ -331,14 +445,139 @@
       }
     }
 
+    function resetOverlayBlocks() {
+      guideBadgeEl.hidden = true;
+      guideStepsEl.hidden = true;
+      guideStepsEl.textContent = '';
+      pickerWrapEl.hidden = true;
+      quickBackendBtn.hidden = true;
+      altBackendBtn.hidden = true;
+      createNewBtn.hidden = true;
+      retryBtn.hidden = false;
+    }
+
     function showLoading(title, desc) {
+      setupState = null;
       overlayEl.hidden = false;
       spinnerEl.hidden = false;
-      pickerWrapEl.hidden = true;
-      createNewBtn.hidden = true;
+      resetOverlayBlocks();
       actionsEl.hidden = true;
       titleEl.textContent = title;
       descEl.textContent = desc;
+    }
+
+    function renderGuideSteps(lines) {
+      guideStepsEl.textContent = '';
+      if (!Array.isArray(lines) || !lines.length) {
+        guideStepsEl.hidden = true;
+        return;
+      }
+      guideStepsEl.hidden = false;
+      lines.forEach((line, idx) => {
+        const row = document.createElement('div');
+        row.className = 'guide-step';
+        const num = document.createElement('span');
+        num.className = 'guide-step-num';
+        num.textContent = String(idx + 1);
+        const text = document.createElement('span');
+        text.textContent = line;
+        row.appendChild(num);
+        row.appendChild(text);
+        guideStepsEl.appendChild(row);
+      });
+    }
+
+    function showSetupGuide({ backends = {}, userMessage = '', focusCnb = false } = {}) {
+      setupState = { backends, userMessage, focusCnb };
+      pendingCandidates = [];
+      pendingBackend = '';
+      overlayEl.hidden = false;
+      spinnerEl.hidden = true;
+      resetOverlayBlocks();
+      actionsEl.hidden = false;
+
+      const gh = backends?.github || {};
+      const cnb = backends?.cnb || {};
+      const ghReady = Boolean(gh.ghCliAvailable || gh.patReady);
+      const cnbReady = Boolean(cnb.tokenReady && cnb.gitSyncReady);
+      const ghLogin = String(gh.login || '').trim();
+      const ghTag = ghLogin ? ` (@${ghLogin})` : '';
+
+      titleEl.textContent = t('首次使用 · 快速连接', 'Quick Start');
+
+      if (ghReady && !focusCnb) {
+        guideBadgeEl.hidden = false;
+        guideBadgeTextEl.textContent = gh.ghCliAvailable
+          ? t(`已复用本机 GitHub 登录${ghTag}，免填令牌`, `Local GitHub login${ghTag} ready — no token needed`)
+          : t(`已检测到 GitHub 凭证${ghTag}`, `GitHub credentials ready${ghTag}`);
+        descEl.textContent = sanitizeHumanMessage(
+          userMessage ||
+            t(
+              '可直接用当前 GitHub 一键启动云桌面；如需国内免费直连，也可改用 CNB。',
+              'Launch immediately with your GitHub account, or switch to CNB for free China-direct compute.',
+            ),
+        );
+        quickBackendBtn.hidden = false;
+        quickBackendBtn.disabled = busy;
+        quickBackendBtn.dataset.backend = 'github';
+        quickBackendBtn.textContent = ghLogin
+          ? t(`使用当前 GitHub (@${ghLogin}) 启动`, `Launch with GitHub (@${ghLogin})`)
+          : t('使用当前 GitHub 启动', 'Launch with GitHub');
+        altBackendBtn.hidden = false;
+        altBackendBtn.disabled = busy;
+        altBackendBtn.dataset.mode = 'cnb-guide';
+        altBackendBtn.textContent = t('改用 CNB（国内免费直连）', 'Use CNB instead (Free)');
+        retryBtn.hidden = true;
+        return;
+      }
+
+      if (cnbReady && !focusCnb) {
+        guideBadgeEl.hidden = false;
+        guideBadgeTextEl.textContent = t('CNB 访问令牌已就绪', 'CNB token ready');
+        descEl.textContent = t(
+          '点击下方按钮立即自动发现或新建私有仓并启动云桌面。',
+          'Click below to attach or create your private repo and boot.',
+        );
+        quickBackendBtn.hidden = false;
+        quickBackendBtn.disabled = busy;
+        quickBackendBtn.dataset.backend = 'cnb';
+        quickBackendBtn.textContent = t('使用 CNB 立即启动', 'Launch with CNB');
+        retryBtn.hidden = true;
+        return;
+      }
+
+      // CNB setup guide (or neither backend ready)
+      descEl.textContent = focusCnb
+        ? t(
+            'CNB 提供国内免费直连算力，只需保存 1 个访问令牌即可自动开机：',
+            'CNB offers free China-direct compute. Save one access token to get started:',
+          )
+        : t(
+            '首次打开云桌面只需 2 步完成连接，后续随时一键秒开：',
+            'Two quick steps to connect your cloud desktop for the first time:',
+          );
+
+      renderGuideSteps([
+        t(
+          '打开侧边栏「插件 → CloudDive 云桌面」，在下方「配置」区（或点上方「使用」打开「CloudDive 控制台」）保存 CNB 令牌。',
+          'Open Plugins → CloudDive, then save your CNB token in Settings below (or click Use for CloudDive Console).',
+        ),
+        t(
+          '保存完成后回到这里，点击下方「已配好，重新连接」立即开机。',
+          'Return here and click Reconnect below to launch your cloud desktop.',
+        ),
+      ]);
+
+      retryBtn.hidden = false;
+      retryBtn.disabled = busy;
+      retryBtn.className = 'btn primary';
+      retryBtn.textContent = t('已配好，重新连接', 'Done, Reconnect');
+      if (ghReady && focusCnb) {
+        altBackendBtn.hidden = false;
+        altBackendBtn.disabled = busy;
+        altBackendBtn.dataset.mode = 'back-github';
+        altBackendBtn.textContent = t('返回使用 GitHub 启动', 'Back to GitHub Launch');
+      }
     }
 
     function splitSlug(slug) {
@@ -365,7 +604,7 @@
       if (!matched.length) {
         const empty = document.createElement('div');
         empty.className = 'desc';
-        empty.textContent = isZh() ? '没有匹配的私有仓。' : 'No matching private repos.';
+        empty.textContent = t('没有匹配的私有仓。', 'No matching private repos.');
         pickerListEl.appendChild(empty);
         return;
       }
@@ -388,7 +627,7 @@
         main.appendChild(metaEl);
         const goEl = document.createElement('span');
         goEl.className = 'picker-item-go';
-        goEl.textContent = isZh() ? '接入并唤醒 →' : 'Connect →';
+        goEl.textContent = t('接入并唤醒 →', 'Connect →');
         btn.appendChild(main);
         btn.appendChild(goEl);
         btn.addEventListener('click', () => {
@@ -404,10 +643,12 @@
     }
 
     function showRepoPicker({ candidates = [], backend = '', msg = '' } = {}) {
+      setupState = null;
       pendingCandidates = Array.isArray(candidates) ? candidates : [];
       pendingBackend = String(backend || '').trim();
       overlayEl.hidden = false;
       spinnerEl.hidden = true;
+      resetOverlayBlocks();
       pickerWrapEl.hidden = pendingCandidates.length === 0;
       const owners = [...new Set(pendingCandidates.map((c) => splitSlug(c.slug).owner).filter(Boolean))];
       if (pickerOwnerSelectEl) {
@@ -416,7 +657,7 @@
         if (owners.length >= 2) {
           const allOpt = document.createElement('option');
           allOpt.value = '__all__';
-          allOpt.textContent = isZh() ? `全部组织（${pendingCandidates.length}）` : `All orgs (${pendingCandidates.length})`;
+          allOpt.textContent = t(`全部组织（${pendingCandidates.length}）`, `All orgs (${pendingCandidates.length})`);
           pickerOwnerSelectEl.appendChild(allOpt);
           for (const ow of owners) {
             const cnt = pendingCandidates.filter((c) => splitSlug(c.slug).owner === ow).length;
@@ -429,36 +670,40 @@
       }
       pickerSearchEl.hidden = pendingCandidates.length <= 5;
       pickerSearchEl.value = '';
-      pickerSearchEl.placeholder = isZh() ? '搜索私有仓名称…' : 'Search private repo…';
+      pickerSearchEl.placeholder = t('搜索私有仓名称…', 'Search private repo…');
       actionsEl.hidden = false;
       createNewBtn.hidden = false;
       createNewBtn.disabled = false;
-      createNewBtn.textContent = isZh() ? '＋ 新建独立私仓并唤醒' : '+ Create New Private Repo';
+      createNewBtn.textContent = t('＋ 新建独立私仓并唤醒', '+ Create New Private Repo');
+      retryBtn.hidden = false;
       retryBtn.className = 'btn';
-      retryBtn.textContent = isZh() ? '重新扫描' : 'Rescan';
-      titleEl.textContent = isZh()
-        ? `选择要接入的云主机仓库（${pendingCandidates.length}）`
-        : `Choose a CloudDive Repo (${pendingCandidates.length})`;
+      retryBtn.textContent = t('重新扫描', 'Rescan');
+      titleEl.textContent = t(
+        `选择要接入的云主机仓库（${pendingCandidates.length}）`,
+        `Choose a CloudDive Repo (${pendingCandidates.length})`,
+      );
       descEl.textContent =
-        msg ||
-        (isZh()
-          ? '检测到已有 CloudDive 私有仓（加密存档均保留），点选一个即可恢复并唤醒，或新建独立私仓。'
-          : 'Select an existing CloudDive private repo to restore & boot, or create a new private repo.');
+        (msg ? sanitizeHumanMessage(msg) : '') ||
+        t(
+          '检测到已有 CloudDive 私有仓（加密存档均保留），点选一个即可恢复并唤醒，或新建独立私仓。',
+          'Select an existing CloudDive private repo to restore & boot, or create a new private repo.',
+        );
       renderRepoPickerList('');
     }
 
     function showError(msg) {
+      setupState = null;
       pendingCandidates = [];
       pendingBackend = '';
       overlayEl.hidden = false;
       spinnerEl.hidden = true;
-      pickerWrapEl.hidden = true;
-      createNewBtn.hidden = true;
+      resetOverlayBlocks();
       actionsEl.hidden = false;
+      retryBtn.hidden = false;
       retryBtn.className = 'btn primary';
-      titleEl.textContent = isZh() ? '暂时无法连接云桌面' : 'Could not connect to CloudDive';
-      descEl.textContent = msg || (isZh() ? '请点击重试或检查插件凭证配置。' : 'Click Retry or check plugin credentials.');
-      retryBtn.textContent = isZh() ? '重试连接 / 唤醒' : 'Retry / Wake';
+      titleEl.textContent = t('暂时无法连接云桌面', 'Could not connect to CloudDive');
+      descEl.textContent = sanitizeHumanMessage(msg);
+      retryBtn.textContent = t('重试连接 / 唤醒', 'Retry / Wake');
     }
 
     function parseToolPayload(res) {
@@ -522,6 +767,8 @@
       busy = true;
       retryBtn.disabled = true;
       createNewBtn.disabled = true;
+      quickBackendBtn.disabled = true;
+      altBackendBtn.disabled = true;
       clearTimeout(slowTimer);
       if (activeAbort) {
         try { activeAbort.abort(); } catch {}
@@ -532,19 +779,21 @@
         frameEl.hidden = true;
         showLoading(
           createNew
-            ? (isZh() ? '正在新建独立私仓并唤醒云桌面…' : 'Creating private repo & booting…')
+            ? t('正在新建独立私仓并唤醒云桌面…', 'Creating private repo & booting…')
             : repo
-              ? (isZh() ? `正在接入 ${repo} 并唤醒云桌面…` : `Connecting ${repo} & booting…`)
-              : (isZh() ? '正在连接 CloudDive 云桌面…' : 'Connecting to CloudDive…'),
-          isZh() ? '已开机时秒级进入，休眠时自动唤醒并恢复存档。' : 'Instant when running; auto-wakes if hibernated.',
+              ? t(`正在接入 ${repo} 并唤醒云桌面…`, `Connecting ${repo} & booting…`)
+              : backend === 'github'
+                ? t('正在使用 GitHub 启动云桌面…', 'Launching with GitHub…')
+                : t('正在连接 CloudDive 云桌面…', 'Connecting to CloudDive…'),
+          t('已开机时秒级进入，休眠时自动唤醒并恢复存档。', 'Instant when running; auto-wakes if hibernated.'),
         );
       }
 
       slowTimer = setTimeout(() => {
         if (!disposed && busy) {
           showLoading(
-            isZh() ? '正在唤醒休眠中的云电脑…' : 'Waking hibernated cloud desktop…',
-            isZh() ? '正在拉起容器并恢复加密存档，通常需要 15～25 秒。' : 'Booting container and restoring encrypted snapshot (~15–25s).',
+            t('正在唤醒休眠中的云电脑…', 'Waking hibernated cloud desktop…'),
+            t('正在拉起容器并恢复加密存档，通常需要 15～25 秒。', 'Booting container and restoring encrypted snapshot (~15–25s).'),
           );
         }
       }, 2200);
@@ -571,6 +820,15 @@
             busy = false;
             return await ensureDesktop({ forceReload: true });
           }
+          if (data?.errorCode === 'PROFILE_NOT_CONFIGURED') {
+            activeProfile = '';
+            showSetupGuide({
+              backends: data?.backends || {},
+              userMessage: data?.userMessage || data?.error || '',
+              focusCnb: backend === 'cnb',
+            });
+            return;
+          }
           if (
             data?.errorCode === 'MULTIPLE_EXISTING_REPOS' ||
             data?.errorCode === 'EXISTING_REPO_DISCOVERY_AMBIGUOUS'
@@ -581,17 +839,17 @@
               backend: data.backend || backend || '',
               msg:
                 data.errorCode === 'EXISTING_REPO_DISCOVERY_AMBIGUOUS'
-                  ? (data.error || '')
+                  ? (data.userMessage || data.error || '')
                   : '',
             });
             return;
           }
-          throw new Error(data?.error || (isZh() ? '云桌面暂未就绪，请重试。' : 'Cloud desktop is not ready.'));
+          throw new Error(data?.userMessage || data?.error || t('云桌面暂未就绪，请重试。', 'Cloud desktop is not ready.'));
         }
         lastCheckedAt = Date.now();
         const src = buildIframeSrc(data.viewerUrl);
         if (!src) {
-          throw new Error(isZh() ? '返回的云桌面地址无效。' : 'Invalid cloud desktop URL.');
+          throw new Error(t('返回的云桌面地址无效。', 'Invalid cloud desktop URL.'));
         }
         const sameLive = !forceReload && activeSn && data.sn && activeSn === data.sn && !frameEl.hidden;
         activeSn = String(data.sn || '');
@@ -609,6 +867,8 @@
         busy = false;
         retryBtn.disabled = false;
         createNewBtn.disabled = false;
+        quickBackendBtn.disabled = false;
+        altBackendBtn.disabled = false;
       }
     }
 
@@ -618,15 +878,29 @@
     pickerSearchEl?.addEventListener('input', () => {
       renderRepoPickerList(pickerSearchEl.value);
     });
+    quickBackendBtn?.addEventListener('click', () => {
+      const targetBackend = quickBackendBtn.dataset.backend === 'github' ? 'github' : 'cnb';
+      void ensureDesktop({ forceReload: true, backend: targetBackend });
+    });
+    altBackendBtn?.addEventListener('click', () => {
+      if (!setupState) return;
+      const mode = altBackendBtn.dataset.mode;
+      showSetupGuide({
+        backends: setupState.backends,
+        userMessage: setupState.userMessage,
+        focusCnb: mode === 'cnb-guide',
+      });
+    });
     createNewBtn?.addEventListener('click', () => {
       void ensureDesktop({ forceReload: true, createNew: true, backend: pendingBackend || undefined });
     });
     retryBtn.addEventListener('click', () => {
-      void ensureDesktop({ forceReload: true });
+      const retryBackend = setupState?.focusCnb ? 'cnb' : '';
+      void ensureDesktop({ forceReload: true, ...(retryBackend ? { backend: retryBackend } : {}) });
     });
 
     async function boot() {
-      const nextApp = new App({ name: 'CloudDive Desktop Live', version: '0.6.0' }, {}, { autoResize: false });
+      const nextApp = new App({ name: 'CloudDive Desktop Live', version: '0.6.1' }, {}, { autoResize: false });
       nextApp.onhostcontextchanged = () => {
         applyHostContext();
       };
@@ -656,7 +930,7 @@
         await ensureDesktop();
       } catch (err) {
         if (disposed) return;
-        showError(err instanceof Error ? err.message : (isZh() ? '无法连接 Cindy 宿主，请点重试。' : 'Could not connect to Cindy host.'));
+        showError(err instanceof Error ? err.message : t('无法连接 Cindy 宿主，请点重试。', 'Could not connect to Cindy host.'));
       }
     }
 

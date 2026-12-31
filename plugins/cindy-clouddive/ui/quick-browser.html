@@ -208,7 +208,7 @@
     </div>
 
     <div id="emptyBox" class="empty-box" hidden>
-      <div id="emptyText">尚未配置云桌面。请点插件页蓝色「使用」在右侧面板完成连接，或直接一键启动。</div>
+      <div id="emptyText">尚未配置云桌面。请先在插件详情页「配置」区或「CloudDive 控制台」完成连接，或直接一键启动。</div>
       <div class="row">
         <button type="button" class="btn primary mini" id="emptyLaunchBtn">一键启动</button>
       </div>
@@ -258,7 +258,7 @@
         down: '关机',
         retry: '重试',
         emptyLaunch: '一键启动',
-        emptyHint: '尚未配置云桌面。请点插件页蓝色「使用」在右侧面板完成连接，或直接一键启动。',
+        emptyHint: '尚未配置云桌面。请先在插件详情页「配置」区或「CloudDive 控制台」完成连接，或直接一键启动。',
         opening: '正在内置打开云桌面…',
         waking: '正在唤醒云桌面…',
         saving: '正在执行加密存档…',
@@ -290,7 +290,7 @@
         down: 'Shut Down',
         retry: 'Retry',
         emptyLaunch: 'Quick Launch',
-        emptyHint: 'No cloud desktop configured yet. Click Use on the plugin page to connect in the right panel, or click Quick Launch.',
+        emptyHint: 'No cloud desktop configured yet. Connect in the plugin Settings section or CloudDive Console, or click Quick Launch.',
         opening: 'Opening built-in cloud desktop…',
         waking: 'Waking cloud desktop…',
         saving: 'Saving encrypted archive…',
@@ -529,7 +529,7 @@
         if (seq !== loadSeq || disposed) return;
         const payload = parseToolPayload(res);
         if (res.isError || payload.ok === false) {
-          throw new Error(payload.error || s.loadFailed);
+          throw new Error(payload.userMessage || payload.error || s.loadFailed);
         }
         renderState(payload);
       } catch (err) {
@@ -556,7 +556,7 @@
         if (disposed) return null;
         const data = parseToolPayload(res);
         if (res.isError || data.ok === false) {
-          throw new Error(data.error || 'Action failed');
+          throw new Error(data.userMessage || data.error || 'Action failed');
         }
         if (successText) setStatus(successText, 'ok');
         await loadState(payloadArgs.profile || selectedProfileId);
@@ -606,7 +606,7 @@
         app = null;
       }
       connected = false;
-      const nextApp = new App({ name: 'CloudDive Quick Control', version: '0.6.0' }, {}, { autoResize: true });
+      const nextApp = new App({ name: 'CloudDive Quick Control', version: '0.6.1' }, {}, { autoResize: true });
       nextApp.onhostcontextchanged = () => {
         applyHostContext();
       };
@@ -627,7 +627,7 @@
         loadingBox.hidden = true;
         errorBox.hidden = false;
         errorText.textContent = tr().connectFailed;
-        statePill.textContent = isZh() ? '离线' : 'Offline';
+        statePill.textContent = /^zh\b/i.test(locale) ? '离线' : 'Offline';
       }
     }
 

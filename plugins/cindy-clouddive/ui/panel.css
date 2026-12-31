@@ -513,6 +513,15 @@ html, body {
   gap: 8px;
 }
 .cd-banner.err { background: var(--cd-err-soft); color: var(--cd-err); }
+.cd-banner.info {
+  background: var(--cd-brand-soft);
+  color: var(--cd-brand);
+  font-weight: 550;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 
 /* Inline 10-char rename */
 .cd-rename-wrap {
@@ -906,6 +915,9 @@ html, body {
   border: 0;
   padding: 0;
   cursor: pointer;
+}
+.cd-link.is-danger {
+  color: var(--cd-err);
 }
 .cd-help-q {
   display: inline-flex;
@@ -1483,4 +1495,66 @@ details.cd-fold .cd-fold-body {
 .cd-btn-danger-solid:disabled {
   opacity: 0.42;
   cursor: not-allowed;
+}
+
+/* Scenario Templates ("Try these workflows") */
+.cd-scenarios-fold .cd-fold-body {
+  gap: 7px;
+}
+.cd-scenario-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.cd-scenario-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--cd-border);
+  background: var(--cd-subtle);
+  color: var(--cd-text-1);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+.cd-scenario-card:hover {
+  border-color: var(--cd-brand);
+  background: var(--cd-brand-soft);
+}
+.cd-scenario-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+.cd-scenario-ico {
+  font-size: 13px;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+.cd-scenario-title {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--cd-text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cd-scenario-desc {
+  font-size: 10.5px;
+  line-height: 1.38;
+  color: var(--cd-text-2);
+}
+.cd-advanced-fold {
+  background: var(--cd-subtle);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.cd-advanced-fold summary {
+  font-size: 11px;
 }

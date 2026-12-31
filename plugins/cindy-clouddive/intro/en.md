@@ -1,12 +1,12 @@
-Open your own cloud Linux desktop and browser right inside Cindy—no CLI needed.
+Open your own cloud Linux desktop and browser right inside Cindy—no CLI setup, and your local machine stays clean.
 
-**Get started in 30 seconds**
-1. Click **Use** to open the right-side panel and choose **CNB** (free, China-direct) or **GitHub**.
-2. Paste one **CNB token** (click `?` for the scope guide; local `gh` login skips GitHub PAT), name your cloud host (up to 10 chars), and attach or create a private repo.
-3. Say **"Open my cloud desktop"** in chat, or click the top-right 🌐 button / press `⌘+⌥+⇧+D` anytime to open the built-in desktop.
+**Get started in 2 steps**
+1. In **Settings** below, choose **CNB** (free, China-direct—paste one token) or **GitHub** (auto-reuses local `gh` login), then attach or create a private repo.
+2. Click the top-right 🌐 button (or press `⌘+⌥+⇧+D`), or just ask in chat.
 
-**Key capabilities**
-- **Multi-host isolation**: Run multiple named cloud hosts with isolated archives; green/gray online dots auto-sync across the panel and Cindy's bottom-right statusbar.
-- **CPU-adaptive FPS**: Automatically matches `20 / 30 / 60 fps` to core count and resolution (with live manual override).
-- **Multi-AI & Independent Live Voice**: CNB hosts include free `hy4-flash` chat out of the box; filterable by host with custom provider support and connection checks, plus independent realtime voice configuration (Qwen-Omni / GLM / Gemini / OpenAI / custom `wss://`).
-- **Seamless takeover & auto-archive**: Solve QR codes or CAPTCHAs directly in the live desktop, click **Return Control**, and shut down with automatic encrypted archival.
+**Try saying**
+- "Open my cloud desktop and export data from this web portal—pause for me if QR login is needed."
+- "Use the cloud browser to compare these three pricing pages and build a table with screenshots."
+- "Clone and test this GitHub repo inside the isolated cloud sandbox without touching my machine."
+
+Click **Use** above to open **CloudDive Console** for multi-host management, FPS presets, and AI / Live Voice models.

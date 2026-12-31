@@ -29,16 +29,16 @@ function resolveJsonPointer(obj, pointer) {
   return cur;
 }
 
-test('manifest v0.6.0 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
+test('manifest v0.6.1 (< 1.0.0), zero permission expansion, assets, templates, panel, mcpApps, recommendations, secretBindings, manuals, and locales satisfy Cindy v3 contracts', () => {
   const manifest = readJson('ghost.json');
   assert.equal(manifest.schemaVersion, 3);
   assert.equal(manifest.id, 'clouddive');
-  assert.equal(manifest.version, '0.6.0');
+  assert.equal(manifest.version, '0.6.1');
   assert.equal(Number(manifest.version.split('.')[0]), 0, 'Pre-release plugin version must stay strictly < 1.0.0');
   assert.equal(typeof manifest.releaseNotes, 'string');
   assert.ok(manifest.releaseNotes.length > 10);
 
-  // Verify all plugin JS/HTML/CJS files use 0.6.0 and contain zero stale 0.5.x / 1.4.0 references
+  // Verify all plugin JS/HTML/CJS files use 0.6.1 and contain zero stale 0.5.x / 1.4.0 references
   for (const rel of [
     'main.js',
     'node/worker.cjs',
@@ -50,7 +50,7 @@ test('manifest v0.6.0 (< 1.0.0), zero permission expansion, assets, templates, p
     'ui/settings.js',
   ]) {
     const src = fs.readFileSync(path.join(PLUGIN_DIR, rel), 'utf8');
-    assert.match(src, /0\.6\.0/, `${rel} should reference version 0.6.0`);
+    assert.match(src, /0\.6\.1/, `${rel} should reference version 0.6.1`);
     assert.doesNotMatch(src, /0\.5\.(?:[0-9]|1[0-3])\b|1\.4\.0/, `${rel} must not contain stale version 0.5.0-0.5.13 or 1.4.0`);
   }
 
@@ -1633,13 +1633,13 @@ test('onboarding manuals, manifest, and main UI paths enforce zero-CLI design an
     assert.doesNotMatch(content, /btn-import|导入本机 CLI|Import Local CLI/i, `${name} must not promote CLI import`);
   }
 
-  // READMEs document right-side panel & desktop-live views and v0.6.0
+  // READMEs document right-side panel & desktop-live views and v0.6.1
   const pluginReadme = fs.readFileSync(path.join(PLUGIN_DIR, 'README.md'), 'utf8');
   const pluginsRootReadme = fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'README.md'), 'utf8');
-  assert.match(pluginReadme, /v0\.6\.0/);
+  assert.match(pluginReadme, /v0\.6\.1/);
   assert.match(pluginReadme, /ui\/panel\.html/);
   assert.match(pluginReadme, /ui\/desktop-live\.html/);
-  assert.match(pluginsRootReadme, /v0\.6\.0/);
+  assert.match(pluginsRootReadme, /v0\.6\.1/);
   assert.match(pluginsRootReadme, /mcpApps\.host\.views/);
 });
 
@@ -4192,7 +4192,7 @@ test('v0.5.3 P1: CNB zero-org returns owners=[] with needsOrgCreation, preserves
   vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui/shared.js'), 'utf8'), sharedSandbox, { filename: 'ui/shared.js' });
   const shared = win.CloudDiveUiShared;
   assert.ok(shared);
-  assert.equal(shared.PLUGIN_VERSION, '0.6.0');
+  assert.equal(shared.PLUGIN_VERSION, '0.6.1');
   assert.ok(Array.isArray(shared.CNB_MINIMAL_SCOPES) && shared.CNB_MINIMAL_SCOPES.length >= 6);
 
   // Partial write failure is caught truthfully
@@ -20600,7 +20600,7 @@ test('v0.6.0 CNB cold-start transient empty-stage status=error debounce recovers
 
 test('v0.6.0 Top-right session.header quick-launch, mobile manifest adaptation, and auto-wake on expired/hibernated desktops', async () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_DIR, 'ghost.json'), 'utf8'));
-  assert.equal(manifest.version, '0.6.0');
+  assert.equal(manifest.version, '0.6.1');
   assert.deepEqual(manifest.mobile?.channels, ['clouddive-plugin-v1']);
   assert.equal(manifest.mobile?.panel, 'ui/panel.html');
   assert.equal(manifest.panel?.html, 'ui/panel.html');
@@ -21121,12 +21121,12 @@ test('v0.6.0 Right-side panel RPCs: 10-char rename, per-profile CPU-matched FPS 
   assert.equal(dupName.ok, false);
   assert.equal(dupName.errorCode, 'DUPLICATE_LABEL');
 
-  const okRename = await rpc('ui/mutate_profiles', { action: 'rename', profileId: 'cnb-main', label: '小温开发主机10字内' });
+  const okRename = await rpc('ui/mutate_profiles', { action: 'rename', profileId: 'cnb-main', label: '通用开发主机10字内' });
   assert.equal(okRename.ok, true);
   const renamedEntry = okRename.result.profiles.find((p) => p.id === 'cnb-main');
-  assert.equal(renamedEntry.label, '小温开发主机10字内');
+  assert.equal(renamedEntry.label, '通用开发主机10字内');
   const sbAfterRename = [...h.uiUpdates].reverse().find((u) => u.id === 'statusbar-browser');
-  assert.match(sbAfterRename.state.title, /小温开发主机10字内/);
+  assert.match(sbAfterRename.state.title, /通用开发主机10字内/);
 
   // 3. Per-profile live FPS switching via ui/update_spec pushes POST /fps and persists fpsMode
   const fpsRes = await rpc('ui/update_spec', { profile: 'cnb-main', fpsMode: 60 });
@@ -22233,4 +22233,258 @@ test('v0.6.0 Comprehensive audit regression: opUp readKvConfig + isolation guard
   }
   assert.ok(manifest.tools.find((t) => t.name === 'clouddive_manage').parameters.properties.fpsMode);
   assert.ok(manifest.tools.find((t) => t.name === 'clouddive_ui_action').parameters.properties.fpsMode);
+});
+
+// ============================================================================
+// v0.6.1 Cold-Start UX, Human/Agent Error Split, Inline Settings, Entry Split & Recommendations
+// ============================================================================
+
+test('v0.6.1 Human vs Agent error split: clouddive_ui_action(ensure_live) and clouddive_ui_state return human-safe userMessage + backends(github.login) without leaking Agent directives, while clouddive_up preserves CNB anti-footgun rules', async () => {
+  const h = createBrainHarness({
+    fastTimers: true,
+    kvInitial: { default_backend: 'cnb', profiles: [] },
+    secretsInitial: [
+      { key: 'cnb_token', saved: false },
+      { key: 'cnb_git_token', saved: false },
+      { key: 'github_token', saved: false, hostAvailable: true },
+    ],
+    fetchHandler: async (req) => {
+      if (String(req.url) === 'https://api.github.com/user') {
+        return { ok: true, status: 200, body: JSON.stringify({ login: 'octodev' }) };
+      }
+      return { ok: true, status: 404, body: '{}' };
+    },
+  });
+
+  // 1. Agent tool clouddive_up still keeps anti-footgun directive for Agent
+  const upRes = await h.callTool('clouddive_up', {});
+  assert.equal(upRes.resMsg.ok, false);
+  assert.equal(upRes.resMsg.errorCode, 'PROFILE_NOT_CONFIGURED');
+  assert.match(upRes.resMsg.message, /connect_account/);
+  assert.match(upRes.resMsg.message, /get_settings_link/);
+
+  // 2. UI tool clouddive_ui_action(ensure_live) returns human-safe userMessage & backends (ZERO Agent directives!)
+  const liveErrRes = await h.callTool('clouddive_ui_action', { action: 'ensure_live' });
+  assert.equal(liveErrRes.resMsg.ok, true);
+  assert.equal(liveErrRes.resMsg.result.isError, true);
+  const liveErr = liveErrRes.resMsg.result.structuredContent;
+  assert.equal(liveErr.ok, false);
+  assert.equal(liveErr.errorCode, 'PROFILE_NOT_CONFIGURED');
+  assert.equal(typeof liveErr.userMessage, 'string');
+  assert.ok(liveErr.userMessage.length > 10);
+  assert.equal(liveErr.error, liveErr.userMessage);
+  assert.doesNotMatch(liveErr.userMessage, /connect_account|get_settings_link|clouddive_up|严禁对\s*CNB/i);
+  assert.equal(liveErr.backends?.cnb?.tokenReady, false);
+  assert.equal(liveErr.backends?.cnb?.gitSyncReady, false);
+  assert.equal(liveErr.backends?.github?.ghCliAvailable, true);
+  assert.equal(liveErr.backends?.github?.patReady, false);
+  assert.equal(liveErr.backends?.github?.login, 'octodev');
+  assert.match(liveErr.userMessage, /@octodev/);
+
+  // 3. UI tool clouddive_ui_state on 0 profiles also exposes backends.github.login and human-safe userMessage / nextStep
+  const uiStateRes = await h.callTool('clouddive_ui_state', {});
+  assert.equal(uiStateRes.resMsg.ok, true);
+  const uiState = uiStateRes.resMsg.result.structuredContent;
+  assert.equal(uiState.configured, false);
+  assert.equal(uiState.backends?.github?.ghCliAvailable, true);
+  assert.equal(uiState.backends?.github?.login, 'octodev');
+  assert.equal(typeof uiState.userMessage, 'string');
+  assert.doesNotMatch(uiState.userMessage, /connect_account|get_settings_link|clouddive_up/i);
+  assert.doesNotMatch(String(uiState.nextStep?.summary || ''), /connect_account|get_settings_link|clouddive_up/i);
+});
+
+test('v0.6.1 UI onboarding & hygiene: desktop-live Quick Start card, settings.html basic setup, entry deduplication, zero personal hardcoded names, 0-profile decluttering, scenario templates & Cindy v3 recommendations', () => {
+  const manifest = readJson('ghost.json');
+  const zhLoc = readJson('locales/zh-CN.json');
+  const enLoc = readJson('locales/en.json');
+
+  // 1. Entry deduplication: Console vs Desktop
+  const liveView = (manifest.mcpApps?.host?.views || []).find((v) => v.id === 'desktop-live');
+  assert.equal(manifest.panel?.title, 'CloudDive 控制台');
+  assert.equal(liveView?.title, 'CloudDive 云桌面');
+  assert.notEqual(manifest.panel?.title, liveView?.title);
+  assert.equal(zhLoc.panel?.title, 'CloudDive 控制台');
+  assert.equal(enLoc.panel?.title, 'CloudDive Console');
+
+  // 2. Cindy v3 recommendations (§4.21) contract validation
+  assert.ok(Array.isArray(manifest.recommendations), 'ghost.json must declare top-level recommendations');
+  assert.ok(manifest.recommendations.length >= 4 && manifest.recommendations.length <= 6);
+  const recBytes = Buffer.byteLength(JSON.stringify(manifest.recommendations), 'utf8');
+  assert.ok(recBytes <= 64 * 1024, `recommendations exceeds 64 KiB: ${recBytes}`);
+  const allowedRecLocales = new Set(['en', 'zh-CN', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de', 'pt-PT', 'pt-BR']);
+  const seenRecIds = new Set();
+  for (const rec of manifest.recommendations) {
+    assert.match(rec.id, /^[a-z0-9-]{1,64}$/, `Invalid recommendation id: ${rec.id}`);
+    assert.equal(seenRecIds.has(rec.id), false, `Duplicate recommendation id: ${rec.id}`);
+    seenRecIds.add(rec.id);
+    assert.ok(typeof rec.label === 'string' && rec.label.length >= 1 && rec.label.length <= 120);
+    assert.ok(typeof rec.prompt === 'string' && rec.prompt.length >= 1 && rec.prompt.length <= 8000);
+    assert.ok(rec.locales && typeof rec.locales === 'object' && rec.locales.en && rec.locales['zh-CN']);
+    for (const [locKey, locVal] of Object.entries(rec.locales)) {
+      assert.ok(allowedRecLocales.has(locKey), `Unsupported recommendation locale: ${locKey}`);
+      assert.ok(typeof locVal.label === 'string' && locVal.label.length >= 1 && locVal.label.length <= 120);
+      assert.ok(typeof locVal.prompt === 'string' && locVal.prompt.length >= 1 && locVal.prompt.length <= 8000);
+    }
+  }
+
+  // 3. desktop-live.html Quick Start card on PROFILE_NOT_CONFIGURED (GitHub quick-launch + CNB guide + centered layout)
+  const liveHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'desktop-live.html'), 'utf8');
+  assert.match(liveHtml, /data\?\.errorCode === 'PROFILE_NOT_CONFIGURED'/);
+  assert.match(liveHtml, /首次使用 · 快速连接/);
+  assert.match(liveHtml, /使用当前 GitHub/);
+  assert.match(liveHtml, /改用 CNB（国内免费直连）/);
+  assert.match(liveHtml, /已配好，重新连接/);
+  assert.match(liveHtml, /backend:\s*targetBackend/);
+  assert.match(liveHtml, /margin:\s*auto/);
+
+  // 4. settings.html + settings.js basic connection UI & Cindy settingsHtml rules
+  const setHtml = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.html'), 'utf8');
+  const setJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.js'), 'utf8');
+  assert.match(setHtml, /background:\s*transparent/);
+  assert.doesNotMatch(setHtml, /height:\s*100vh/i);
+  assert.doesNotMatch(setHtml, /蓝色/);
+  assert.doesNotMatch(setJs, /蓝色|blue "Use"/i);
+  assert.match(setJs, /saveSecretPair\(\s*'cnb_token'\s*,\s*'cnb_git_token'/);
+  assert.match(setJs, /\/assets\/cnb-token-guide\.jpg/);
+  assert.match(setJs, /https:\/\/cnb\.cool\/profile\/token/);
+  assert.match(setJs, /已复用本机 GitHub 登录/);
+  assert.match(setJs, /ui\/update_preferences/);
+  assert.match(setJs, /ui\/attach_existing_repo/);
+  assert.match(setJs, /ui\/init_repo/);
+  assert.match(setJs, /CloudDive 控制台/);
+  new vm.Script(setJs, { filename: 'ui/settings.js' });
+
+  // 5. panel.js 0-profile decluttering, GitHub gh accurate copy, scenario templates & zero personal hardcoded names
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
+  new vm.Script(panelJs, { filename: 'ui/panel.js' });
+  assert.match(panelJs, /nav\.hidden = !hasProfiles/);
+  assert.match(panelJs, /cd-advanced-fold/);
+  assert.match(panelJs, /已复用本机 GitHub 登录/);
+  assert.doesNotMatch(panelJs, /已保存[\s\S]{0,30}GitHub Token/);
+  assert.match(panelJs, /SCENARIO_TEMPLATES/);
+  assert.match(panelJs, /试试这些场景/);
+  assert.match(panelJs, /已复制，粘贴到对话即可发送/);
+  assert.match(panelJs, /主力云桌面/);
+
+  // 6. Zero personal name '小温' and zero wrong '蓝色「使用」' across both Cindy & Orca plugins
+  const walkTextFiles = (dir) => {
+    const out = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === 'node_modules' || ent.name === '.git' || ent.name.endsWith('.cindy')) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...walkTextFiles(full));
+      else if (/\.(js|cjs|mjs|html|css|json|md)$/i.test(ent.name)) out.push(full);
+    }
+    return out;
+  };
+  for (const root of [PLUGIN_DIR, path.join(REPO_ROOT, 'plugins', 'orca-clouddive')]) {
+    for (const file of walkTextFiles(root)) {
+      const content = fs.readFileSync(file, 'utf8');
+      assert.doesNotMatch(content, /小温/, `${path.relative(REPO_ROOT, file)} must not contain personal name 小温`);
+      assert.doesNotMatch(content, /蓝色\s*「?使用」?|蓝色\s*\*\*「使用」\*\*/, `${path.relative(REPO_ROOT, file)} must not describe Use button as blue`);
+    }
+  }
+
+  // 7. intro/zh-CN.md & intro/en.md concise 2-step & 3 examples
+  const introZh = fs.readFileSync(path.join(PLUGIN_DIR, 'intro', 'zh-CN.md'), 'utf8');
+  const introEn = fs.readFileSync(path.join(PLUGIN_DIR, 'intro', 'en.md'), 'utf8');
+  assert.match(introZh, /2 步上手/);
+  assert.match(introZh, /CloudDive 控制台/);
+  assert.match(introEn, /2 steps/i);
+  assert.match(introEn, /CloudDive Console/);
+});
+
+test('v0.6.1 Clear Token flow: shared.deleteSecretPair handles 200/204/404 & partialFailure, and settings.js + panel.js wire safe non-confirm clear controls without fake gh-cli clear buttons', async () => {
+  const deleteCalls = [];
+  const statusByKey = {
+    cnb_token: 204,
+    cnb_git_token: 404,
+    github_token: 200,
+    github_sync_pat: 204,
+  };
+  const win = {};
+  const sandbox = {
+    window: win,
+    crypto: globalThis.crypto,
+    btoa: globalThis.btoa,
+    fetch: async (url, init = {}) => {
+      const m = String(init.method || 'GET').toUpperCase();
+      if (m === 'DELETE' && String(url).startsWith('/secrets/')) {
+        const key = decodeURIComponent(String(url).slice('/secrets/'.length));
+        deleteCalls.push(key);
+        const st = statusByKey[key] ?? 204;
+        return { ok: st >= 200 && st < 300, status: st };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    },
+  };
+  vm.runInNewContext(fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'shared.js'), 'utf8'), sandbox, { filename: 'ui/shared.js' });
+  const shared = win.CloudDiveUiShared;
+  assert.equal(typeof shared.deleteSingleSecret, 'function');
+  assert.equal(typeof shared.deleteSecretPair, 'function');
+
+  // 1. 204 + 404 -> both considered cleared (ok: true, partialFailure: false)
+  const okCnb = await shared.deleteSecretPair('cnb_token', 'cnb_git_token', { isZh: true });
+  assert.equal(okCnb.ok, true);
+  assert.equal(okCnb.primaryOk, true);
+  assert.equal(okCnb.mirrorOk, true);
+  assert.equal(okCnb.partialFailure, false);
+  assert.equal(okCnb.remainingKey, '');
+  assert.deepEqual(deleteCalls, ['cnb_token', 'cnb_git_token']);
+
+  // 2. 200 + 204 -> ok
+  deleteCalls.length = 0;
+  const okGh = await shared.deleteSecretPair('github_token', 'github_sync_pat', { isZh: false });
+  assert.equal(okGh.ok, true);
+  assert.equal(okGh.partialFailure, false);
+  assert.deepEqual(deleteCalls, ['github_token', 'github_sync_pat']);
+
+  // 3. Partial failure: primary 204, mirror 500 -> partialFailure=true, remainingKey='cnb_git_token'
+  statusByKey.cnb_token = 204;
+  statusByKey.cnb_git_token = 500;
+  const part1 = await shared.deleteSecretPair('cnb_token', 'cnb_git_token', { isZh: true });
+  assert.equal(part1.ok, false);
+  assert.equal(part1.primaryOk, true);
+  assert.equal(part1.mirrorOk, false);
+  assert.equal(part1.partialFailure, true);
+  assert.equal(part1.remainingKey, 'cnb_git_token');
+  assert.match(part1.error, /局部清除失败|cnb_git_token/);
+
+  // 4. Reverse partial failure: primary 500, mirror 404 -> partialFailure=true, remainingKey='cnb_token'
+  statusByKey.cnb_token = 500;
+  statusByKey.cnb_git_token = 404;
+  const part2 = await shared.deleteSecretPair('cnb_token', 'cnb_git_token', { isZh: false });
+  assert.equal(part2.ok, false);
+  assert.equal(part2.primaryOk, false);
+  assert.equal(part2.mirrorOk, true);
+  assert.equal(part2.partialFailure, true);
+  assert.equal(part2.remainingKey, 'cnb_token');
+  assert.match(part2.error, /Partial clear failure|cnb_token/);
+
+  // 5. Static & security assertions across settings.js & panel.js
+  const setJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'settings.js'), 'utf8');
+  const panelJs = fs.readFileSync(path.join(PLUGIN_DIR, 'ui', 'panel.js'), 'utf8');
+  new vm.Script(setJs, { filename: 'ui/settings.js' });
+  new vm.Script(panelJs, { filename: 'ui/panel.js' });
+
+  for (const [name, src] of [['ui/settings.js', setJs], ['ui/panel.js', panelJs]]) {
+    assert.doesNotMatch(src, /window\.confirm\s*\(|\bconfirm\s*\(/, `${name} must never call native window.confirm`);
+    assert.doesNotMatch(src, /\binnerHTML\b/, `${name} must never reference innerHTML`);
+    assert.match(src, /deleteSecretPair\(\s*'cnb_token'\s*,\s*'cnb_git_token'/, `${name} must clear cnb_token + cnb_git_token via deleteSecretPair`);
+    assert.match(src, /deleteSecretPair\(\s*'github_token'\s*,\s*'github_sync_pat'/, `${name} must clear github_token + github_sync_pat via deleteSecretPair`);
+    assert.match(src, /清除令牌/, `${name} must provide Clear Token action`);
+    assert.match(src, /清除 PAT/, `${name} must provide Clear PAT action for saved PAT`);
+    assert.match(src, /postMessage\(\s*\{\s*type:\s*'settings-changed'\s*\}\s*\)/, `${name} must broadcast settings-changed`);
+  }
+
+  // settings.js uses inline 2-click confirm (confirmClearBackend), supports partial CNB strip, and gates GitHub Clear PAT behind ghPat
+  assert.match(setJs, /renderInlineClearControl\('cnb'/);
+  assert.match(setJs, /确认清除/);
+  assert.match(setJs, /isCnbPartial\(\)[\s\S]{0,600}renderInlineClearControl\('cnb'/);
+  assert.match(setJs, /ghPat[\s\S]{0,200}renderInlineClearControl\('github'/);
+
+  // panel.js uses existing two-step confirm modal & guards GitHub Clear PAT strictly on ghPat (never on pure gh-cli)
+  assert.match(panelJs, /const canClearActiveSecret = isCnb \? isCnbAnySaved\(\) : ghPat;/);
+  assert.match(panelJs, /if \(clean === 'github' && !isGhPatSaved\(\)\) return;/);
+  assert.match(panelJs, /handleClearToken[\s\S]{0,400}requestTwoStepDeleteConfirm/);
 });

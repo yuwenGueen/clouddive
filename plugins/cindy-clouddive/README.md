@@ -1,6 +1,6 @@
-# CloudDive Cindy Plugin (`plugins/cindy-clouddive`, v0.6.0)
+# CloudDive Cindy Plugin (`plugins/cindy-clouddive`, v0.6.1)
 
-Native **Cindy v3** plugin (`id: "clouddive"`, pre-release `v0.6.0` strictly `< 1.0.0`) designed from the ground up for **zero-profile one-step launch**, **zero-CLI consumer onboarding**, **host hybrid mode with memory-only global AI model hot-injection**, and **multi-scope isolated workspaces**, turning CloudDive into a **built-in remote Web browser & persistent Linux cloud desktop** inside Cindy across **CNB (recommended)** and **GitHub Codespaces**, backed by an **independent local plugin directory (`~/.clouddive-plugin`)** and **multi-scope isolated `VaultProvider` domains (`vaults/<scope>/`)**.
+Native **Cindy v3** plugin (`id: "clouddive"`, pre-release `v0.6.1` strictly `< 1.0.0`) designed from the ground up for **zero-profile one-step launch**, **zero-CLI consumer onboarding**, **host hybrid mode with memory-only global AI model hot-injection**, and **multi-scope isolated workspaces**, turning CloudDive into a **built-in remote Web browser & persistent Linux cloud desktop** inside Cindy across **CNB (recommended)** and **GitHub Codespaces**, backed by an **independent local plugin directory (`~/.clouddive-plugin`)** and **multi-scope isolated `VaultProvider` domains (`vaults/<scope>/`)**.
 
 ## Architecture
 
@@ -16,17 +16,18 @@ Native **Cindy v3** plugin (`id: "clouddive"`, pre-release `v0.6.0` strictly `< 
   - Standalone plugin directory defaulting to `~/.clouddive-plugin` (`CLOUDDIVE_PLUGIN_HOME` override), schema v2, `0700`/`0600` permissions, `realpathSync` confinement, and three-layer Fail-Closed isolation (`vaults/<scope>/`). Supports multi-account discovery via isolated tokens without touching global Vault. See [`docs/LOCAL_VAULT_CONTRACT.md`](./docs/LOCAL_VAULT_CONTRACT.md).
   - Hardcoded-allowlist `vault/proxy_fetch` matching `ghost.json` (`api.cnb.cool`, `api.github.com`, `*.cnb.run`, `*.app.github.dev`), rejecting custom `Host`/`Authorization` headers and `3xx` redirects, with secret scrubbing on all responses and errors.
 - **Native UI surfaces**:
-  - **Right-Side Quick Config & Multi-Host Control Panel (`panel` `position: "tab"` → `ui/panel.html`)**: opened by clicking the blue「使用 / Use」button on the plugin page (with Light/Dark/Auto theme toggle, explicit online/offline avatar dots, 10-char host naming & inline rename, CPU-adaptive FPS (`2C→20 / 4-8C→30 / 16C+→60`) & live switching, 3-step CNB/GitHub connection, host-aware filtered Chat AI models with live verification & custom OpenAI-compatible providers, independent Live Voice configuration & WS handshake probe, and Preferences).
-  - **Built-in Live Cloud Desktop (`mcpApps.host.views` global `desktop-live` → `ui/desktop-live.html`)**: zero-cooldown, zero external-link popup built-in cloud desktop opened from top-right titlebar 🌐, session header, `⌘+⌥+⇧+D`, or statusbar popover; binds cleanly to the selected host profile and auto-wakes hibernated desktops.
+  - **Right-Side CloudDive Console (`panel` `position: "tab"` → `ui/panel.html`)**: opened by clicking the「使用 / Use」button on the plugin page (decluttered 0-profile cold start with collapsible expert options, collapsible "Try these workflows" scenario templates, Light/Dark/Auto theme toggle, explicit online/offline avatar dots, 10-char host naming & inline rename, CPU-adaptive FPS (`2C→20 / 4-8C→30 / 16C+→60`) & live switching, host-aware filtered Chat AI models with live verification & custom OpenAI-compatible providers, independent Live Voice configuration & WS handshake probe, and Preferences).
+  - **Built-in Live Cloud Desktop (`mcpApps.host.views` global `desktop-live` → `ui/desktop-live.html`)**: zero-cooldown, zero external-link popup built-in cloud desktop opened from top-right titlebar 🌐, session header, `⌘+⌥+⇧+D`, or statusbar popover; renders a clean human-friendly Quick Start card on `PROFILE_NOT_CONFIGURED` (with one-click local GitHub launch or CNB guide, never exposing internal Agent directives).
   - **Statusbar Quick Control (`statusbar.trailing` popover → `ui/quick-browser.html`)**: compact MCP Apps popover (`@modelcontextprotocol/ext-apps`) with automatic online/offline dot indicator, profile switcher, live resolution chips, built-in desktop launch, and lifecycle controls.
-  - **Minimal Settings Entry (`ui/settings.html` + `mcpApps.host.settings[]`)**: clean single-card redirect pointing to the right-side panel while preserving all `node.secretBindings` & host settings compatibility.
+  - **In-Place Basic Connection Settings (`ui/settings.html` + `mcpApps.host.settings[]`)**: platform selection (CNB / GitHub with local `gh` detection), CNB token saving with inline scope guide image, one-click private repo attach/create, and compact configured overview pointing to CloudDive Console.
+  - **Native Recommendations (`ghost.json` `recommendations`)**: 5 ready-to-run cloud desktop workflows localized in `zh-CN` and `en`.
 
 ## Verification
 
 1. **Unit tests** (from repo root):
    ```bash
-   node --test tests/test_cindy_plugin.mjs tests/test_viewer_browser_bar.mjs
+   node --test tests/test_cindy_plugin.mjs tests/test_orca_plugin.mjs tests/test_viewer_browser_bar.mjs
    ```
 2. **Forge preflight & packaging** (in Cindy):
    - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive", intent: "check" })`
-   - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive" })` → outputs `clouddive-0.6.0.cindy`
+   - `ghost_forge_pack({ dir: "<abs>/plugins/cindy-clouddive" })` → outputs `clouddive-0.6.1.cindy`

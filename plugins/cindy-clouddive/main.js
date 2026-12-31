@@ -1,8 +1,8 @@
 /* global cindy, BroadcastChannel, fetch */
-// CloudDive Cindy Plugin Brain v0.6.0
+// CloudDive Cindy Plugin Brain v0.6.1
 // Browser sandbox — zero direct Node/network/fs; uses cindy.fetch (global Vault), cindy.node vault/proxy_fetch (isolated Vault), cindy.preview, cindy.ui, /kv, /secrets.
 
-const PLUGIN_VERSION = '0.6.0';
+const PLUGIN_VERSION = '0.6.1';
 const CHANNEL_NAME = 'clouddive-plugin-v1';
 const DEFAULT_VAULT_SCOPE = 'default';
 const ISOLATED_SCOPE_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -93,6 +93,9 @@ const activeInitOps = new Map(); // isolated vaultScope -> { status: 'running'|'
 let currentLocale = 'zh-CN';
 let boundDesktopProfileId = '';
 let lastStatusbarSummary = { running: false, backend: '', label: '', onlineCount: 0, autoDot: true };
+let cachedGithubLogin = '';
+let cachedGithubLoginAt = 0;
+const GITHUB_LOGIN_CACHE_TTL_MS = 60_000;
 
 function normalizeProfileLabel(raw, fallback = '') {
   const cleaned = String(raw ?? '').replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -3244,12 +3247,12 @@ function buildZeroCliNextStep({ preferredBackend, backends, secrets, hasAnyProfi
         ...base,
         code: 'INIT_PRIVATE_REPO',
         summary: t(
-          'GitHub 凭证已就绪，但尚未创建私有运行仓档案。请打开插件设置页（get_settings_link(page="ghosts", query="CloudDive")）并点蓝色「使用」展开右侧 CloudDive 面板（连接页），点击「一键创建并初始化私有仓」即可零 CLI 开机。',
-          'GitHub credentials are ready, but no private runner profile exists yet. Open CloudDive Settings (get_settings_link(page="ghosts", query="CloudDive")), click "Use" to open the right-side CloudDive panel (Connect tab), and click One-Click Create & Initialize.',
+          'GitHub 凭证已就绪，但尚未创建私有运行仓档案。请打开插件详情页（get_settings_link(page="ghosts", query="CloudDive")），在「配置」区或点上方「使用」展开「CloudDive 控制台」（连接页）一键接入或新建私有仓即可零 CLI 开机。',
+          'GitHub credentials are ready, but no private runner profile exists yet. Open CloudDive Settings (get_settings_link(page="ghosts", query="CloudDive")) to connect directly in Settings or click "Use" for CloudDive Console.',
         ),
         steps: [
-          t('打开插件详情页并点蓝色「使用」展开右侧 CloudDive 面板（控制/连接/模型/偏好）', 'Open CloudDive Settings and click "Use" to open the right-side CloudDive panel'),
-          t('在「连接」页选择 GitHub 后端并点击「一键创建并初始化私有仓」（网关口令与存档密钥将自动生成并同步）', 'Select GitHub in the Connect tab and click One-Click Create & Initialize (gateway token and archive key auto-generate)'),
+          t('打开插件详情页「配置」区，或点上方「使用」展开「CloudDive 控制台」', 'Open CloudDive Settings or click "Use" to open CloudDive Console'),
+          t('选择 GitHub 后端并一键接入或新建私有仓（网关口令与存档密钥将自动生成并同步）', 'Select GitHub and attach or create a private repo (gateway token and archive key auto-generate)'),
         ],
       };
     }
@@ -3260,13 +3263,13 @@ function buildZeroCliNextStep({ preferredBackend, backends, secrets, hasAnyProfi
         ...base,
         code: 'SETUP_CNB_TOKEN',
         summary: t(
-          '尚未配置 CNB 访问令牌与私有运行仓（无需安装 CloudDive CLI）。严禁对 CNB 配置调用 connect_account（否则会误弹 GitHub 登录窗）！请调用 get_settings_link(page="ghosts", query="CloudDive") 引导用户在插件详情页点蓝色「使用」展开右侧面板：第 1 步在「连接」页保存 CNB Token（cnb_token），第 2 步点击「一键创建并初始化私有仓」即可直接开机。',
-          'CNB token and private runner repo are not configured yet (no CloudDive CLI required). NEVER call connect_account for CNB (it pops up a GitHub login dialog)! Call get_settings_link(page="ghosts", query="CloudDive") and click "Use" to open the right-side panel: Step 1 save cnb_token in Connect; Step 2 click One-Click Create & Initialize Private Repo.',
+          '尚未配置 CNB 访问令牌与私有运行仓（无需安装 CloudDive CLI）。严禁对 CNB 配置调用 connect_account（否则会误弹 GitHub 登录窗）！请调用 get_settings_link(page="ghosts", query="CloudDive") 引导用户在插件详情页「配置」区（或点上方「使用」打开「CloudDive 控制台」）保存 CNB Token（cnb_token），随后一键接入或新建私有仓即可直接开机。',
+          'CNB token and private runner repo are not configured yet (no CloudDive CLI required). NEVER call connect_account for CNB (it pops up a GitHub login dialog)! Call get_settings_link(page="ghosts", query="CloudDive") to guide the user to save cnb_token in Settings (or click "Use" for CloudDive Console) and attach or create a private repo.',
         ),
         steps: [
-          t('调用 get_settings_link(page="ghosts", query="CloudDive") 打开「插件 → CloudDive 云桌面」详情页并点蓝色「使用」展开右侧面板（严禁调用 connect_account）', 'Call get_settings_link(page="ghosts", query="CloudDive") to open CloudDive and click "Use" for the right-side panel (NEVER call connect_account)'),
-          t('在「连接」页粘贴并保存 CNB 访问令牌（cnb_token）', 'Paste and save your CNB Access Token (cnb_token) in the Connect tab'),
-          t('选择已有私有仓一键无损接入，或点击「一键创建并初始化私有仓」（自动生成并同步网关口令与存档密钥）', 'Attach an existing private repo or click One-Click Create & Initialize Private Repo (auto-generates & syncs gateway token and archive key)'),
+          t('调用 get_settings_link(page="ghosts", query="CloudDive") 打开「插件 → CloudDive 云桌面」详情页（严禁调用 connect_account）', 'Call get_settings_link(page="ghosts", query="CloudDive") to open CloudDive Settings (NEVER call connect_account)'),
+          t('在详情页「配置」区或「CloudDive 控制台」粘贴并保存 CNB 访问令牌（cnb_token）', 'Paste and save your CNB Access Token (cnb_token) in Settings or CloudDive Console'),
+          t('选择已有私有仓一键无损接入，或点击一键新建私有仓（自动生成并同步网关口令与存档密钥）', 'Attach an existing private repo or create a new private repo (auto-generates & syncs gateway token and archive key)'),
         ],
       };
     }
@@ -3275,12 +3278,12 @@ function buildZeroCliNextStep({ preferredBackend, backends, secrets, hasAnyProfi
         ...base,
         code: 'ENABLE_CNB_GIT_SYNC',
         summary: t(
-          '已检测到 cnb_token，但尚未启用 CNB Git 同步绑定（cnb_git_token）。请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件详情页点蓝色「使用」展开右侧面板重新保存一次 CNB 令牌，随后点击「一键创建并初始化私有仓」。严禁对 CNB 调用 connect_account。',
-          'cnb_token is saved, but CNB Git sync binding (cnb_git_token) is missing. Open CloudDive via get_settings_link(page="ghosts", query="CloudDive"), click "Use", re-save your CNB Token once, then click One-Click Create & Initialize. NEVER call connect_account for CNB.',
+          '已检测到 cnb_token，但尚未启用 CNB Git 同步绑定（cnb_git_token）。请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件详情页「配置」区或「CloudDive 控制台」重新保存一次 CNB 令牌，随后接入或新建私有仓。严禁对 CNB 调用 connect_account。',
+          'cnb_token is saved, but CNB Git sync binding (cnb_git_token) is missing. Open CloudDive via get_settings_link(page="ghosts", query="CloudDive"), re-save your CNB Token once in Settings or CloudDive Console, then attach or create a private repo. NEVER call connect_account for CNB.',
         ),
         steps: [
-          t('通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件详情页并点蓝色「使用」展开右侧面板（严禁调用 connect_account）', 'Open CloudDive via get_settings_link(page="ghosts", query="CloudDive") and click "Use" (NEVER call connect_account)'),
-          t('在「连接」页重新保存一次 CNB Token，然后接入已有仓或新建私有仓', 'Re-save your CNB Token once in Connect, then attach or create a private repo'),
+          t('通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件详情页「配置」区或点上方「使用」展开「CloudDive 控制台」（严禁调用 connect_account）', 'Open CloudDive via get_settings_link(page="ghosts", query="CloudDive") (NEVER call connect_account)'),
+          t('重新保存一次 CNB Token，然后接入已有仓或新建私有仓', 'Re-save your CNB Token once, then attach or create a private repo'),
         ],
       };
     }
@@ -3288,12 +3291,12 @@ function buildZeroCliNextStep({ preferredBackend, backends, secrets, hasAnyProfi
       ...base,
       code: 'INIT_PRIVATE_REPO',
       summary: t(
-        'CNB 访问令牌已就绪！请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件详情页并点蓝色「使用」展开右侧面板（连接页），接入已有私有仓或点击「一键创建并初始化私有仓」即可完成配置并开机。严禁对 CNB 调用 connect_account。',
-        'CNB token is ready! Open CloudDive via get_settings_link(page="ghosts", query="CloudDive"), click "Use" to open the right-side panel (Connect tab), and attach or create a private repo. NEVER call connect_account for CNB.',
+        'CNB 访问令牌已就绪！请通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件详情页「配置」区或点上方「使用」展开「CloudDive 控制台」，接入已有私有仓或新建私有仓即可完成配置并开机。严禁对 CNB 调用 connect_account。',
+        'CNB token is ready! Open CloudDive via get_settings_link(page="ghosts", query="CloudDive") to attach or create a private repo in Settings or CloudDive Console. NEVER call connect_account for CNB.',
       ),
       steps: [
-        t('打开插件详情页并点蓝色「使用」展开右侧面板（严禁调用 connect_account）', 'Open CloudDive Settings and click "Use" for the right-side panel (NEVER call connect_account)'),
-        t('在「连接」页选择已有私有仓接入，或点击「一键创建并初始化私有仓」', 'Attach an existing private repo or click One-Click Create & Initialize in the Connect tab'),
+        t('打开插件详情页「配置」区或点上方「使用」展开「CloudDive 控制台」（严禁调用 connect_account）', 'Open CloudDive Settings or click "Use" for CloudDive Console (NEVER call connect_account)'),
+        t('选择已有私有仓接入，或一键新建私有仓', 'Attach an existing private repo or create a new private repo'),
       ],
     };
   }
@@ -9987,6 +9990,10 @@ async function opDiscoverOwner(backend, { callId, vaultScope = '' } = {}) {
       throw new PluginError('GITHUB_AUTH_FAILED', t(`无法读取 GitHub 账号信息（HTTP ${userRes.status}）。请先登录 gh CLI 或保存备用 PAT。`, `Failed to query GitHub user (HTTP ${userRes.status}).`));
     }
     const login = String(userRes.data.login).trim();
+    if (!vaultScope && login) {
+      cachedGithubLogin = login;
+      cachedGithubLoginAt = Date.now();
+    }
     const owners = [login];
     try {
       const orgsRes = await githubApi('GET', '/user/orgs?per_page=30', { callId, vaultScope });
@@ -12270,7 +12277,7 @@ async function runZeroProfileAutoBootstrap(cfg, args = {}, { callId, sessionId, 
           '尚未配置 CNB 访问令牌或 Git 同步绑定（cnb_token / cnb_git_token）。严禁对 CNB 调用 connect_account（否则会误弹 GitHub 登录窗）！请使用 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页保存 CNB 令牌后直接重试 clouddive_up。',
           'CNB credentials (cnb_token / cnb_git_token) are not configured yet. NEVER call connect_account for CNB (it triggers GitHub sign-in)! Open CloudDive Settings via get_settings_link(page="ghosts", query="CloudDive") to save your CNB token, then retry clouddive_up.',
         ),
-        { backend: 'cnb', settingsLink: { page: 'ghosts', query: 'CloudDive' }, forbidConnectAccountForCnb: true, nextStep: diag.nextStep },
+        { backend: 'cnb', backends: diag.backends, settingsLink: { page: 'ghosts', query: 'CloudDive' }, forbidConnectAccountForCnb: true, nextStep: diag.nextStep },
       );
     }
   } else if (!diag.backends.github.ghCliAvailable && !diag.backends.github.patReady) {
@@ -12280,7 +12287,7 @@ async function runZeroProfileAutoBootstrap(cfg, args = {}, { callId, sessionId, 
         '尚未配置 GitHub 凭证（缺少本机 gh 登录或备用 PAT）。请先登录 gh CLI，或通过 get_settings_link(page="ghosts", query="CloudDive") 打开插件设置页填写备用 PAT 后再启动。',
         'GitHub credentials are not configured (no local gh login or PAT). Sign in with gh CLI or save a PAT via get_settings_link(page="ghosts", query="CloudDive").',
       ),
-      { backend: 'github', settingsLink: { page: 'ghosts', query: 'CloudDive' }, nextStep: diag.nextStep },
+      { backend: 'github', backends: diag.backends, settingsLink: { page: 'ghosts', query: 'CloudDive' }, nextStep: diag.nextStep },
     );
   }
 
@@ -14708,6 +14715,124 @@ function wrapMcpToolResult(payload, isError = false) {
   };
 }
 
+async function resolveGithubLoginSoft(backends, { callId } = {}) {
+  if (!backends?.github?.ghCliAvailable && !backends?.github?.patReady) {
+    return '';
+  }
+  if (cachedGithubLogin && Date.now() - cachedGithubLoginAt < GITHUB_LOGIN_CACHE_TTL_MS) {
+    return cachedGithubLogin;
+  }
+  try {
+    const userRes = await githubApi('GET', '/user', { callId, timeoutMs: 2500 });
+    if (userRes?.status === 200 && userRes.data?.login) {
+      cachedGithubLogin = String(userRes.data.login).trim();
+      cachedGithubLoginAt = Date.now();
+      return cachedGithubLogin;
+    }
+  } catch {}
+  return cachedGithubLogin || '';
+}
+
+function buildHumanUiBackends(rawBackends, ghLogin = '') {
+  const cnb = rawBackends?.cnb || {};
+  const gh = rawBackends?.github || {};
+  return {
+    cnb: {
+      tokenReady: Boolean(cnb.tokenReady),
+      gitSyncReady: Boolean(cnb.gitSyncReady),
+      hasProfile: Boolean(cnb.hasProfile),
+      ready: Boolean(cnb.ready),
+    },
+    github: {
+      ghCliAvailable: Boolean(gh.ghCliAvailable),
+      patReady: Boolean(gh.patReady),
+      login: String(ghLogin || gh.login || '').trim(),
+      hasProfile: Boolean(gh.hasProfile),
+      ready: Boolean(gh.ready),
+    },
+  };
+}
+
+function buildHumanNotConfiguredMessage({ backend = 'cnb', backends }) {
+  const b = backend === 'github' ? 'github' : 'cnb';
+  const cnb = backends?.cnb || {};
+  const gh = backends?.github || {};
+  const ghReady = Boolean(gh.ghCliAvailable || gh.patReady);
+  const cnbReady = Boolean(cnb.tokenReady && cnb.gitSyncReady);
+  const ghTag = gh.login ? ` (@${gh.login})` : '';
+
+  if (b === 'cnb') {
+    if (ghReady) {
+      return t(
+        `尚未配置 CNB 令牌。检测到你本机已登录 GitHub${ghTag}，可直接用当前 GitHub 一键启动，或先去插件详情页「配置」区保存 CNB 令牌。`,
+        `CNB token isn't saved yet. Local GitHub${ghTag} is ready—launch directly with GitHub, or save a CNB token in the plugin's Settings section.`,
+      );
+    }
+    if (cnb.tokenReady && !cnb.gitSyncReady) {
+      return t(
+        'CNB 令牌需要重新保存一次以启用建仓权限。请前往插件详情页「配置」区或「CloudDive 控制台」重新保存后点击「重新连接」。',
+        'Please re-save your CNB token once in the plugin Settings section or CloudDive Console, then click Reconnect.',
+      );
+    }
+    return t(
+      '首次使用只需一步：前往插件详情页「配置」区（或点上方「使用」打开「CloudDive 控制台」）保存 CNB 令牌，回来点「重新连接」即可开机。',
+      'One quick step to get started: save your CNB token in the plugin Settings section (or click Use for CloudDive Console), then click Reconnect.',
+    );
+  }
+  if (cnbReady) {
+    return t(
+      '尚未检测到本机 GitHub 登录，但你的 CNB 令牌已就绪，可直接改用 CNB（国内免费直连）一键启动。',
+      'No local GitHub login was found, but your CNB token is ready—launch directly with CNB instead.',
+    );
+  }
+  return t(
+    '尚未检测到 GitHub 登录。可在本机登录 GitHub，或前往插件详情页「配置」区填入备用 PAT / 改用 CNB（国内免费直连）。',
+    'No GitHub login detected. Sign in locally with gh, save a fallback PAT, or switch to CNB in the plugin Settings section.',
+  );
+}
+
+const AGENT_DIRECTIVE_LEAK_RE = /connect_account|get_settings_link|clouddive_up|clouddive_manage|clouddive_status|严禁对\s*CNB|NEVER\s+call\s+connect_account/i;
+
+function sanitizeUiErrorMessage(rawMessage, code, { backend = 'cnb', backends = null } = {}) {
+  if (code === 'PROFILE_NOT_CONFIGURED') {
+    return buildHumanNotConfiguredMessage({ backend, backends });
+  }
+  const msg = String(rawMessage || '').trim();
+  if (!msg || AGENT_DIRECTIVE_LEAK_RE.test(msg)) {
+    if (code === 'CREDENTIALS_MISSING' || code === 'CNB_TOKEN_INVALID' || code === 'GITHUB_AUTH_FAILED') {
+      return t(
+        '云平台凭证尚未就绪或已失效，请前往插件详情页「配置」区或「CloudDive 控制台」更新令牌后重试。',
+        'Cloud credentials are missing or expired. Update your token in the plugin Settings section or CloudDive Console, then retry.',
+      );
+    }
+    return t(
+      '云桌面暂未就绪，请前往插件详情页「配置」区检查连接后点击重试。',
+      'Cloud desktop is not ready yet. Check your connection in the plugin Settings section and retry.',
+    );
+  }
+  return msg;
+}
+
+function buildHumanUiNextStep({ backend = 'cnb', backends, userMessage }) {
+  const ghReady = Boolean(backends?.github?.ghCliAvailable || backends?.github?.patReady);
+  const cnbReady = Boolean(backends?.cnb?.tokenReady && backends?.cnb?.gitSyncReady);
+  const code =
+    backend === 'cnb'
+      ? !backends?.cnb?.tokenReady
+        ? 'SETUP_CNB_TOKEN'
+        : !backends?.cnb?.gitSyncReady
+          ? 'ENABLE_CNB_GIT_SYNC'
+          : 'INIT_PRIVATE_REPO'
+      : !ghReady
+        ? 'SETUP_GITHUB_CREDENTIALS'
+        : 'INIT_PRIVATE_REPO';
+  return {
+    code,
+    recommendedBackend: !cnbReady && ghReady ? 'github' : backend,
+    summary: userMessage,
+  };
+}
+
 async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
   const effectiveCtx = sessionCtx || {
     session_id: args.sessionId || '',
@@ -14742,13 +14867,19 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
   });
 
   if (profiles.length === 0) {
-    let backends = null;
+    let backends = buildHumanUiBackends(null, '');
+    let userMessage = '';
     let nextStep = null;
     try {
       const diag = await buildReadinessDiagnostics(cfg, args);
-      backends = diag.backends;
-      nextStep = diag.nextStep;
-    } catch {}
+      const ghLogin = await resolveGithubLoginSoft(diag.backends, { callId });
+      backends = buildHumanUiBackends(diag.backends, ghLogin);
+      userMessage = buildHumanNotConfiguredMessage({ backend: diag.preferredBackend, backends });
+      nextStep = buildHumanUiNextStep({ backend: diag.preferredBackend, backends, userMessage });
+    } catch {
+      userMessage = buildHumanNotConfiguredMessage({ backend: cfg.default_backend || 'cnb', backends });
+      nextStep = buildHumanUiNextStep({ backend: cfg.default_backend || 'cnb', backends, userMessage });
+    }
     void publishStatusbarContribution({ running: false, onlineCount: 0, autoDot: cfg.statusbar_auto_dot !== false, label: '' });
     return {
       ok: true,
@@ -14762,8 +14893,9 @@ async function opUiState(cfg, args = {}, { callId, sessionCtx } = {}) {
       profiles: [],
       running: false,
       presets: PRESET_RESOLUTIONS,
-      ...(backends ? { backends } : {}),
-      ...(nextStep ? { nextStep } : {}),
+      backends,
+      userMessage,
+      nextStep,
     };
   }
 
@@ -17370,7 +17502,7 @@ async function handleUiRpc(msg) {
 
     if (method === 'ui/list_statuses') {
       const list = Array.isArray(cfg.profiles) ? cfg.profiles : [];
-      const [results, homeSummary] = await Promise.all([
+      const [results, homeSummary, diagSummary] = await Promise.all([
         Promise.all(
           list.slice(0, 12).map(async (p) => {
             const vMode = p.vaultMode === 'isolated' ? 'isolated' : 'inherit';
@@ -17431,7 +17563,10 @@ async function handleUiRpc(msg) {
           }),
         ),
         readPluginHomeSummary({ ensureInit: false }).catch(() => null),
+        buildReadinessDiagnostics(cfg, {}).catch(() => null),
       ]);
+      const ghLogin = diagSummary?.backends ? await resolveGithubLoginSoft(diagSummary.backends, {}) : '';
+      const uiBackends = diagSummary?.backends ? buildHumanUiBackends(diagSummary.backends, ghLogin) : null;
       const onlineList = results.filter((r) => (r.runningCount || 0) > 0);
       const onlineCount = onlineList.length;
       const defProf = results.find((r) => r.id === cfg.defaultProfileId) || onlineList[0] || results[0];
@@ -17456,6 +17591,7 @@ async function handleUiRpc(msg) {
         profileStrategy: cfg.profile_strategy || 'default',
         defaultResolution: cfg.default_resolution || DEFAULT_RESOLUTION,
         defaultCpus: cfg.default_cpus || 4,
+        ...(uiBackends ? { backends: uiBackends } : {}),
         ...(homeSummary ? { pluginHome: homeSummary } : {}),
       });
       return;
@@ -18108,28 +18244,39 @@ cindy.onHostMessage(async (msg) => {
     const code = err instanceof PluginError ? err.code : 'CLOUDDIVE_ERROR';
     const message = err instanceof Error ? err.message : String(err);
     if (isAppUiTool) {
-      const extraDetails =
-        err instanceof PluginError && err.details && typeof err.details === 'object'
+      const errDetails = err instanceof PluginError && err.details && typeof err.details === 'object' ? err.details : {};
+      const errBackend = typeof errDetails.backend === 'string' && errDetails.backend ? errDetails.backend : (args.backend === 'github' ? 'github' : 'cnb');
+      let uiBackends = null;
+      if (code === 'PROFILE_NOT_CONFIGURED' || code === 'CREDENTIALS_MISSING') {
+        try {
+          const baseBackends = errDetails.backends || (await buildReadinessDiagnostics(await readKvConfig().catch(() => ({})), { backend: errBackend })).backends;
+          const ghLogin = await resolveGithubLoginSoft(baseBackends, { callId });
+          uiBackends = buildHumanUiBackends(baseBackends, ghLogin);
+        } catch {
+          uiBackends = buildHumanUiBackends(errDetails.backends || null, '');
+        }
+      }
+      const userMessage = sanitizeUiErrorMessage(message, code, { backend: errBackend, backends: uiBackends });
+      const extraDetails = {
+        ...(errBackend && (errDetails.backend || code === 'PROFILE_NOT_CONFIGURED') ? { backend: errBackend } : {}),
+        ...(uiBackends ? { backends: uiBackends } : {}),
+        ...(Array.isArray(errDetails.candidates)
           ? {
-              ...(typeof err.details.backend === 'string' && err.details.backend ? { backend: err.details.backend } : {}),
-              ...(Array.isArray(err.details.candidates)
-                ? {
-                    candidates: err.details.candidates
-                      .filter((c) => c && typeof c.slug === 'string' && c.slug.trim())
-                      .map((c) => ({ slug: String(c.slug).trim(), branch: String(c.branch || 'main').trim() || 'main' })),
-                  }
-                : {}),
-              ...(typeof err.details.repo === 'string' && err.details.repo ? { repo: err.details.repo } : {}),
-              ...(typeof err.details.branch === 'string' && err.details.branch ? { branch: err.details.branch } : {}),
-              ...(typeof err.details.maxRunning === 'number' ? { maxRunning: err.details.maxRunning } : {}),
-              ...(Array.isArray(err.details.runningHosts) ? { runningHosts: err.details.runningHosts } : {}),
+              candidates: errDetails.candidates
+                .filter((c) => c && typeof c.slug === 'string' && c.slug.trim())
+                .map((c) => ({ slug: String(c.slug).trim(), branch: String(c.branch || 'main').trim() || 'main' })),
             }
-          : {};
+          : {}),
+        ...(typeof errDetails.repo === 'string' && errDetails.repo ? { repo: errDetails.repo } : {}),
+        ...(typeof errDetails.branch === 'string' && errDetails.branch ? { branch: errDetails.branch } : {}),
+        ...(typeof errDetails.maxRunning === 'number' ? { maxRunning: errDetails.maxRunning } : {}),
+        ...(Array.isArray(errDetails.runningHosts) ? { runningHosts: errDetails.runningHosts } : {}),
+      };
       await cindy.send({
         type: 'tool-result',
         callId,
         ok: true,
-        result: wrapMcpToolResult({ ok: false, errorCode: code, error: message, ...extraDetails }, true),
+        result: wrapMcpToolResult({ ok: false, errorCode: code, error: userMessage, userMessage, ...extraDetails }, true),
       });
       return;
     }

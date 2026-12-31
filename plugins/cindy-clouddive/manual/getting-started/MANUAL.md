@@ -1,6 +1,6 @@
-# CloudDive Cindy 插件上手与配置指南 (v0.6.0 预览版 · 零档案极速一步启动与 3 步引导)
+# CloudDive Cindy 插件上手与配置指南 (v0.6.1 预览版 · 零档案极速一步启动与 2 步引导)
 
-CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，也不假设本机存在 `~/.config/clouddive`。当前为正式发版前的开发预览版 `v0.6.0`（严格 `< 1.0.0`）。所有凭证默认托管于 Cindy 加密保险库，本机元数据、全局 AI 模型密钥与多隔离 Vault 域保存在独立插件目录 `~/.clouddive-plugin/`（支持 `CLOUDDIVE_PLUGIN_HOME` 覆盖）。保存一次 CNB 令牌后，即使尚未建档也可直接调用 `clouddive_up` 自动发现已有私有仓无损接入或自动建仓一步开机。
+CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，也不假设本机存在 `~/.config/clouddive`。当前为正式发版前的开发预览版 `v0.6.1`（严格 `< 1.0.0`）。所有凭证默认托管于 Cindy 加密保险库，本机元数据、全局 AI 模型密钥与多隔离 Vault 域保存在独立插件目录 `~/.clouddive-plugin/`（支持 `CLOUDDIVE_PLUGIN_HOME` 覆盖）。保存一次 CNB 令牌后，即使尚未建档也可直接调用 `clouddive_up` 自动发现已有私有仓无损接入或自动建仓一步开机。
 
 ## 1. 强约束：一步直达云电脑与 CNB 严禁调用 `connect_account`
 
@@ -8,13 +8,13 @@ CloudDive Cindy 插件完全独立运行，**无需安装 `clouddive` CLI**，�
 - **先体检再引导**：首次配置或排查问题时，先调用 `clouddive_manage({ operation: "doctor" })` 或 `clouddive_status`。即使插件内尚未配置任何档案，两者也会返回完整脱敏的 `backends`、`secrets`、`pluginHome`（含多域 `scopes`）与 `nextStep`（零明文、零尾号）。
 - **CNB 后端严禁调用 `connect_account`**：
   - 本插件仅对可选的 GitHub Codespaces 后端声明了 `gh-cli` 复用，对未选 GitHub 的用户调用 `connect_account` 会直接弹出 **GitHub 登录窗**，严重打扰想配置 CNB 的用户。
-  - 引导配置 CNB 时，调用 `get_settings_link({ page: "ghosts", query: "CloudDive" })` 引导用户在插件详情页点蓝色 **「使用」** 展开右侧 CloudDive 面板（`控制 / 连接 / 模型 / 偏好`），在 **「连接」** 页完成 3 步引导原地连接 CNB 并一键接入/新建私有仓（配置好后随时点窗口右上角 🌐 或按 `⌘+⌥+⇧+D` 秒开内置云桌面）。
+  - 引导配置 CNB 时，调用 `get_settings_link({ page: "ghosts", query: "CloudDive" })` 引导用户在插件详情页「配置」区（或点上方 **「使用」** 展开 **「CloudDive 控制台」**）原地连接 CNB 并一键接入/新建私有仓（配置好后随时点窗口右上角 🌐 或按 `⌘+⌥+⇧+D` 秒开内置云桌面）。
 - **GitHub 后端**：仅当用户明确选择 GitHub Codespaces 且 `backends.github.ghCliAvailable` 为 `false`（或要求重新授权 `gh`）时，才可调用 `connect_account`；或者引导用户在右侧 CloudDive 面板「连接」页粘贴含 `repo` 与 `codespace` 权限的备用 PAT。
 - **绝不在聊天中索取密钥**：任何 Token 或密钥只能由用户在插件右侧面板「连接」或「模型」页填入。
 
 ## 2. 纯新用户 3 步完成零 CLI 上手
 
-在「插件 → CloudDive 云桌面」详情页点击蓝色 **「使用」** 按钮展开右侧四栏面板（**控制 / 连接 / 模型 / 偏好**），在 **「连接」** 页按 3 步完成配置：
+在「插件 → CloudDive 云桌面」详情页「配置」区（或点上方 **「使用」** 按钮展开 **「CloudDive 控制台」**）按 3 步完成配置：
 
 1. **第 1 步：选择云端后端（默认推荐 CNB）**
    - 默认选中 **CNB（推荐）**（国内直连、免费算力），也可随时切换为 **GitHub Codespaces**（海外网络）；切换时第 2 步与第 3 步立即同步更新。

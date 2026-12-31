@@ -3,7 +3,7 @@
   "description": "不用装命令行，在 Cindy 里按需拉起专属云端 Linux 桌面和浏览器，支持多云主机命名、自适应高帧率与多 AI / 独立语音模型。",
   "whenToUse": "当用户需要使用云端浏览器访问或登录网站、操控 Linux 桌面软件、执行隔离云端命令、进行人工扫码接管或管理 CloudDive 云桌面实例时使用。",
   "panel": {
-    "title": "CloudDive 云桌面"
+    "title": "CloudDive 控制台"
   },
   "network": {
     "secrets": {

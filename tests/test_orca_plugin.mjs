@@ -249,6 +249,10 @@ test('panel/shared.js automatically routes RPC and secrets over window.orca.plug
             if (name === 'clouddive.secrets.set') {
               return { ok: true };
             }
+            if (name === 'clouddive.secrets.delete') {
+              if (input?.key === 'fail_mirror') return { ok: false, error: 'keyring busy' };
+              return { ok: true };
+            }
             if (name === 'clouddive.rpc') {
               return { __clouddiveRpcEnvelope: true, ok: true, result: { echo: input.method } };
             }
@@ -287,6 +291,17 @@ test('panel/shared.js automatically routes RPC and secrets over window.orca.plug
 
   const saveRes = await shared.saveSingleSecret('cnb_token', 'tok_123456');
   assert.equal(saveRes.ok, true);
+
+  const delOk = await shared.deleteSecretPair('cnb_token', 'cnb_git_token', { isZh: true });
+  assert.equal(delOk.ok, true);
+  assert.equal(delOk.partialFailure, false);
+  assert.ok(requests.some((r) => r.name === 'clouddive.secrets.delete' && r.input.key === 'cnb_token'));
+  assert.ok(requests.some((r) => r.name === 'clouddive.secrets.delete' && r.input.key === 'cnb_git_token'));
+
+  const delPart = await shared.deleteSecretPair('cnb_token', 'fail_mirror', { isZh: false });
+  assert.equal(delPart.ok, false);
+  assert.equal(delPart.partialFailure, true);
+  assert.equal(delPart.remainingKey, 'fail_mirror');
 
   const rpc = shared.createRpcClient({ prefix: 'panel' });
   const shortRes = await rpc.rpcCall('ui/list_statuses', {}, 20000);

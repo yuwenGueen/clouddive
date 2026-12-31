@@ -1,11 +1,11 @@
-# CloudDive Orca Plugin (`plugins/orca-clouddive`, v0.6.0)
+# CloudDive Orca Plugin (`plugins/orca-clouddive`, v0.6.1)
 
-Native **Orca (`>= 1.4.276`)** right-sidebar control panel, status bar indicator, command palette actions, and automatic `clouddive mcp` registration — kept in full feature parity with **CloudDive Cindy Plugin v0.6.0**.
+Native **Orca (`>= 1.4.276`)** right-sidebar control panel, status bar indicator, command palette actions, and automatic `clouddive mcp` registration — kept in full feature parity with **CloudDive Cindy Plugin v0.6.1**.
 
 ## Highlights
 
 - **Zero-CLI Multi-Host Control Panel (`控制 / 连接 / 模型 / 偏好`)**:
-  - Works out of the box without installing `clouddive` CLI (uses the same CloudDive v0.6.0 core engine, isolated Orca Vault home `~/.clouddive-orca-plugin`, Orca OS-keyring `secrets:own`, and `storage:own` — never colliding with Cindy's `~/.clouddive-plugin`).
+  - Works out of the box without installing `clouddive` CLI (uses the same CloudDive v0.6.1 core engine, isolated Orca Vault home `~/.clouddive-orca-plugin`, Orca OS-keyring `secrets:own`, and `storage:own` — never colliding with Cindy's `~/.clouddive-plugin`).
   - **Control (`控制`)**: multi-host avatar strip with online/offline dots, 10-char host naming & inline rename, max 3 concurrent running hosts cap, CPU-adaptive FPS (`2C→20 / 4·8C→30 / 16C+→60fps`) & live switching, live resolution resize, encrypted snapshot archives, doctor diagnostics, real-time boot logs, two-step delete verification, plus Orca-native quick actions (**Open in Orca Split Tab**, **Pop Out Window**, **Take/Return Control**, **Clear Overlays**).
   - **Connect (`连接`)**: CNB (recommended) & GitHub Codespaces dual backend, layered org/namespace repo selector with default `clouddive-` prefix filter toggle, matching new-private-repo prefix toggle & smart host naming, and lossless existing-repo secret adoption.
   - **Models (`模型`)**: host-filtered chat AI models, custom OpenAI-compatible providers with live validation, and independent Live Voice configuration & WebSocket handshake test.

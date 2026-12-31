@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "clouddive",
   "name": "CloudDive 云桌面",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "在 Orca 右侧边栏管理多台 CNB / GitHub 云端 Linux 桌面：分层选仓、自适应高帧率、多 AI / 实时语音、一键分屏展开与加密存档。",
   "icon": "assets/icon.png",
   "cover": {
@@ -23,10 +23,18 @@
   "pluginApi": 1,
   "main": "src/worker.mjs",
   "capabilities": [
-    { "kind": "settings:own" },
-    { "kind": "storage:own" },
-    { "kind": "secrets:own" },
-    { "kind": "notifications:show" }
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
   ],
   "contributes": {
     "panels": [
@@ -92,7 +100,9 @@
       {
         "name": "clouddive",
         "command": "clouddive",
-        "args": ["mcp"]
+        "args": [
+          "mcp"
+        ]
       }
     ]
   }
