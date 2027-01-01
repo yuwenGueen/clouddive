@@ -111,6 +111,68 @@ export function formatShortSha(sha) {
   return clean;
 }
 
+export async function copyTextWithHttpFallback(
+  text,
+  {
+    navigatorObj = typeof navigator !== "undefined" ? navigator : null,
+    documentObj = typeof document !== "undefined" ? document : null,
+    visibleTextarea = null,
+  } = {},
+) {
+  const str = String(text ?? "");
+  if (navigatorObj?.clipboard?.writeText) {
+    try {
+      await navigatorObj.clipboard.writeText(str);
+      return true;
+    } catch {}
+  }
+  if (!documentObj || typeof documentObj.execCommand !== "function") {
+    return false;
+  }
+  const prevActive = documentObj.activeElement || null;
+  if (visibleTextarea && typeof visibleTextarea.select === "function" && visibleTextarea.value === str) {
+    try {
+      visibleTextarea.focus?.({ preventScroll: true });
+      visibleTextarea.select();
+      visibleTextarea.setSelectionRange?.(0, str.length);
+      if (documentObj.execCommand("copy")) return true;
+    } catch {}
+  }
+  if (typeof documentObj.createElement !== "function" || !documentObj.body?.appendChild) {
+    return false;
+  }
+  const ta = documentObj.createElement("textarea");
+  ta.value = str;
+  ta.readOnly = true;
+  if (typeof ta.setAttribute === "function") {
+    ta.setAttribute("aria-hidden", "true");
+  }
+  ta.style.position = "fixed";
+  ta.style.left = "-9999px";
+  ta.style.top = "0";
+  ta.style.opacity = "0";
+  ta.style.pointerEvents = "none";
+  documentObj.body.appendChild(ta);
+  try {
+    ta.focus?.({ preventScroll: true });
+    ta.select?.();
+    ta.setSelectionRange?.(0, str.length);
+    return Boolean(documentObj.execCommand("copy"));
+  } catch {
+    return false;
+  } finally {
+    try {
+      if (typeof ta.remove === "function") ta.remove();
+      else documentObj.body?.removeChild?.(ta);
+    } catch {}
+    try {
+      if (prevActive && prevActive !== ta && typeof prevActive.focus === "function") {
+        prevActive.focus({ preventScroll: true });
+      }
+    } catch {}
+  }
+}
+
 const ISOLATED_EVENTS = Object.freeze([
   "pointerdown",
   "pointermove",
@@ -2105,15 +2167,9 @@ export function createToolDrawerController({
   }
 
   async function tryCopyTextToLocalClipboard(text) {
-    if (await tryWriteLocalClipboardSilent(text)) return true;
-    if (drawerClipText) {
-      try {
-        drawerClipText.focus();
-        drawerClipText.select();
-        if (document.execCommand?.("copy")) return true;
-      } catch {}
-    }
-    return false;
+    const visibleTextarea =
+      toolDrawerOpen && activeDrawerTab === "clipboard" && drawerClipText ? drawerClipText : null;
+    return copyTextWithHttpFallback(text, { visibleTextarea });
   }
 
   function showCopySyncHint(labelText) {

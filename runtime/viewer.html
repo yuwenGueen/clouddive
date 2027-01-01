@@ -4764,6 +4764,8 @@ function connectEvents() {
       if (typeof d.userControl === "boolean") {
         control = d.userControl;
         if (!control) {
+          releaseActiveDesktopPointer({ sendUp: false });
+          discardPendingTakeoverInputs();
           releaseDesktopInput();
           if (prevControl) {
             returnGraceUntil = Date.now() + RETURN_GRACE_MS;
@@ -4910,6 +4912,8 @@ class ViewerInputTransport {
   #halted = false;
   #hadError = false;
   #composing = false;
+  #moveInFlightSeq = 0;
+  #pendingMove = null;
 
   constructor({
     buildUrl,
@@ -5006,6 +5010,8 @@ class ViewerInputTransport {
       clearTimeout(this.#batchHandle);
       this.#batchHandle = null;
       this.#queuedChars.length = 0;
+      this.#moveInFlightSeq = 0;
+      this.#pendingMove = null;
       this.#rejectAllInflight(new Error("Input transport disconnected"));
       this.#hadError = true;
       this.#onDrop?.();
@@ -5031,6 +5037,8 @@ class ViewerInputTransport {
     clearTimeout(this.#batchHandle);
     this.#batchHandle = null;
     this.#queuedChars.length = 0;
+    this.#moveInFlightSeq = 0;
+    this.#pendingMove = null;
     const prev = this.#socket;
     this.#socket = null;
     if (prev) {
@@ -5115,9 +5123,32 @@ class ViewerInputTransport {
   enqueue(actionPayload) {
     if (!actionPayload || typeof actionPayload !== "object") return;
     if (actionPayload.action === "type") {
+      this.#pendingMove = null;
       this.queueText(actionPayload.text ?? actionPayload.value ?? "");
       return;
     }
+    if (actionPayload.action === "move") {
+      if (this.#moveInFlightSeq !== 0) {
+        this.#pendingMove = actionPayload;
+        return;
+      }
+      this.flushTextQueue();
+      const seq = this.#nextSeq + 1;
+      this.#moveInFlightSeq = seq;
+      void this.#sendFrame(actionPayload)
+        .catch(() => {})
+        .finally(() => {
+          if (this.#moveInFlightSeq !== seq) return;
+          this.#moveInFlightSeq = 0;
+          const nextMove = this.#pendingMove;
+          this.#pendingMove = null;
+          if (nextMove && this.isReady()) {
+            this.enqueue(nextMove);
+          }
+        });
+      return;
+    }
+    this.#pendingMove = null;
     this.flushTextQueue();
     void this.#sendFrame(actionPayload).catch(() => {});
   }
@@ -5155,9 +5186,27 @@ const inputTransport = new ViewerInputTransport({
 });
 inputTransport.open();
 
+let pendingTakeoverInputs = [];
+
+function flushPendingTakeoverInputs() {
+  if (pendingTakeoverInputs.length === 0) return;
+  const queued = pendingTakeoverInputs.splice(0, pendingTakeoverInputs.length);
+  for (const item of queued) {
+    inputTransport.enqueue(item);
+  }
+}
+
+function discardPendingTakeoverInputs() {
+  pendingTakeoverInputs.length = 0;
+}
+
 async function setBrowserControl(wantUser, { fromAutoTakeover = false } = {}) {
   if (wantUser && takeoverInFlight) return takeoverInFlight;
-  if (!wantUser) releaseDesktopInput();
+  if (!wantUser) {
+    releaseActiveDesktopPointer({ sendUp: true });
+    discardPendingTakeoverInputs();
+    releaseDesktopInput();
+  }
   if (!wantUser) returnGraceUntil = Date.now() + RETURN_GRACE_MS;
   else if (!fromAutoTakeover) returnGraceUntil = 0;
   toggleBtn.disabled = true;
@@ -5178,6 +5227,9 @@ async function setBrowserControl(wantUser, { fromAutoTakeover = false } = {}) {
         waitingCount = Number(data.waitingCount || 0);
         if (typeof data.interactiveWaitingCount === "number") {
           interactiveWaitingCount = data.interactiveWaitingCount;
+        }
+        if (wantUser && control) {
+          flushPendingTakeoverInputs();
         }
         if (!wantUser && !control) {
           returnGraceUntil = Date.now() + RETURN_GRACE_MS;
@@ -5211,7 +5263,11 @@ async function setBrowserControl(wantUser, { fromAutoTakeover = false } = {}) {
       if (browserControlBtn) browserControlBtn.disabled = dis;
       if (wantUser) {
         takeoverInFlight = null;
-        if (!control) releaseDesktopInput();
+        if (!control) {
+          discardPendingTakeoverInputs();
+          releaseActiveDesktopPointer({ sendUp: false });
+          releaseDesktopInput();
+        }
       }
       updateHud();
     }
@@ -5226,18 +5282,80 @@ function submitDesktopInput(action, { allowAutoTakeover = true } = {}) {
   if (!control) {
     if (!allowAutoTakeover || isAutoTakeoverBlocked()) return;
     if (!directTakeover && !takeoverInFlight) return;
-    void setBrowserControl(true, { fromAutoTakeover: true }).then((ok) => {
-      if (ok && control) inputTransport.enqueue(action);
-    });
+    pendingTakeoverInputs.push(action);
+    if (!takeoverInFlight) {
+      void setBrowserControl(true, { fromAutoTakeover: true });
+    }
     return;
+  }
+  if (pendingTakeoverInputs.length > 0) {
+    flushPendingTakeoverInputs();
   }
   inputTransport.enqueue(action);
 }
 
 // Viewport resize & pointer gesture controller (normal + 90° clockwise Landscape Fill)
+const DESKTOP_MOVE_THROTTLE_MS = 32;
 const activePointers = new Map();
 let activeDrag = null;
 let activePinch = null;
+
+function pointerButtonName(buttonCode) {
+  if (buttonCode === 1) return "middle";
+  if (buttonCode === 2) return "right";
+  return "left";
+}
+
+function clearDesktopMoveTimer(drag) {
+  if (!drag) return;
+  if (drag.moveTimer) {
+    clearTimeout(drag.moveTimer);
+    drag.moveTimer = null;
+  }
+  drag.pendingMove = null;
+}
+
+function scheduleDesktopDragMove(drag, pt) {
+  if (!drag || !drag.desktopDrag || !pt) return;
+  if (drag.lastDesktop && drag.lastDesktop.x === pt.x && drag.lastDesktop.y === pt.y) return;
+  drag.lastDesktop = pt;
+  const now = performance.now();
+  const elapsed = now - drag.lastMoveSentAt;
+  if (!drag.moveTimer && elapsed >= DESKTOP_MOVE_THROTTLE_MS) {
+    drag.lastMoveSentAt = now;
+    drag.pendingMove = null;
+    submitDesktopInput({ action: "move", x: pt.x, y: pt.y });
+    return;
+  }
+  drag.pendingMove = pt;
+  if (!drag.moveTimer) {
+    const waitMs = Math.max(1, DESKTOP_MOVE_THROTTLE_MS - Math.max(0, elapsed));
+    drag.moveTimer = setTimeout(() => {
+      drag.moveTimer = null;
+      if (!activeDrag || activeDrag !== drag || !drag.pendingMove) return;
+      const nextPt = drag.pendingMove;
+      drag.pendingMove = null;
+      drag.lastMoveSentAt = performance.now();
+      submitDesktopInput({ action: "move", x: nextPt.x, y: nextPt.y });
+    }, waitMs);
+  }
+}
+
+function releaseActiveDesktopPointer({ sendUp = true } = {}) {
+  const drag = activeDrag;
+  if (!drag) return;
+  clearDesktopMoveTimer(drag);
+  activeDrag = null;
+  if (sendUp && drag.desktopDrag && drag.button) {
+    const pt = drag.lastDesktop || drag.originDesktop;
+    const upAction = { action: "mouse_up", ...(pt || {}), button: drag.button };
+    if (control) {
+      submitDesktopInput(upAction, { allowAutoTakeover: false });
+    } else if (takeoverInFlight && pendingTakeoverInputs.length > 0) {
+      pendingTakeoverInputs.push(upAction);
+    }
+  }
+}
 
 function onViewportResize() {
   const { vw } = getViewportSize();
@@ -5266,7 +5384,7 @@ document.addEventListener("webkitfullscreenchange", () => {
 });
 
 function drainDragScroll() {
-  if (!activeDrag || activeDrag.isPanMode) return;
+  if (!activeDrag || activeDrag.isPanMode || !activeDrag.isTouch) return;
   const stepX = Math.trunc(activeDrag.scrollAccX / 40) * 40;
   const stepY = Math.trunc(activeDrag.scrollAccY / 40) * 40;
   if (!stepX && !stepY) return;
@@ -5279,12 +5397,14 @@ function drainDragScroll() {
 
 touch.addEventListener("pointerdown", (evt) => {
   if (lifecyclePhase !== "running") return;
+  const isTouch = evt.pointerType === "touch";
+  if (!isTouch && typeof evt.button === "number" && (evt.button < 0 || evt.button > 2)) return;
   activePointers.set(evt.pointerId, { x: evt.clientX, y: evt.clientY });
   try { touch.setPointerCapture(evt.pointerId); } catch {}
 
   if (activePointers.size === 2) {
     const [p1, p2] = [...activePointers.values()];
-    activeDrag = null;
+    releaseActiveDesktopPointer({ sendUp: true });
     activePinch = {
       startSpan: Math.hypot(p2.x - p1.x, p2.y - p1.y),
       startZoom: zoom,
@@ -5297,20 +5417,31 @@ touch.addEventListener("pointerdown", (evt) => {
   }
 
   if (activePointers.size !== 1 || activePinch || activeDrag) return;
-  const canDrive = control || directTakeover;
+  const canDrive = control || (directTakeover && !isAutoTakeoverBlocked());
   const isPanMode = zoom > 1.05 || Boolean(viewportOverride);
   if (!canDrive && !isPanMode) return;
 
   const deskPt = mapClientToDesktop(evt.clientX, evt.clientY, currentLayout);
   if (!deskPt && !isPanMode) return;
   if (deskPt) report("point", { y: evt.clientY / Math.max(1, window.innerHeight) });
-  if (!control && directTakeover && !isAutoTakeoverBlocked() && deskPt && zoom <= 1.05) {
+
+  const desktopDrag = !isTouch && !isPanMode && Boolean(deskPt) && canDrive;
+  const button = !isTouch ? pointerButtonName(evt.button) : null;
+
+  if (desktopDrag) {
+    submitDesktopInput({ action: "mouse_down", ...deskPt, button });
+  } else if (isTouch && !control && directTakeover && !isAutoTakeoverBlocked() && deskPt && zoom <= 1.05) {
     void setBrowserControl(true, { fromAutoTakeover: true });
   }
 
   activeDrag = {
     pointerId: evt.pointerId,
+    pointerType: evt.pointerType || "mouse",
+    isTouch,
+    desktopDrag,
+    button,
     originDesktop: deskPt,
+    lastDesktop: deskPt,
     isPanMode,
     startX: evt.clientX,
     startY: evt.clientY,
@@ -5320,6 +5451,9 @@ touch.addEventListener("pointerdown", (evt) => {
     pressedAt: performance.now(),
     scrollAccX: 0,
     scrollAccY: 0,
+    moveTimer: null,
+    lastMoveSentAt: 0,
+    pendingMove: null,
   };
 });
 
@@ -5363,11 +5497,19 @@ touch.addEventListener("pointermove", (evt) => {
   activeDrag.prevX = evt.clientX;
   activeDrag.prevY = evt.clientY;
 
+  if (activeDrag.desktopDrag) {
+    const curPt = mapClientToDesktop(evt.clientX, evt.clientY, currentLayout);
+    if (curPt) {
+      scheduleDesktopDragMove(activeDrag, curPt);
+    }
+    return;
+  }
+
   if (activeDrag.moved && activeDrag.isPanMode) {
     panX += deltaX;
     panY += deltaY;
     applyViewportTransform();
-  } else if (activeDrag.moved && activeDrag.originDesktop) {
+  } else if (activeDrag.isTouch && activeDrag.moved && activeDrag.originDesktop) {
     const vec = mapTouchDragToDesktopScroll(deltaX, deltaY, { rotated: landscapeFill, multiplier: 2 });
     activeDrag.scrollAccX += vec.dx;
     activeDrag.scrollAccY += vec.dy;
@@ -5387,23 +5529,57 @@ touch.addEventListener("pointerup", (evt) => {
     return;
   }
   if (!activeDrag || activeDrag.pointerId !== evt.pointerId) return;
-  if (activeDrag.moved) {
-    drainDragScroll();
-  } else if (activeDrag.originDesktop) {
-    const longPress = performance.now() - activeDrag.pressedAt > 500;
+  const drag = activeDrag;
+  clearDesktopMoveTimer(drag);
+  activeDrag = null;
+
+  if (drag.desktopDrag) {
+    const endPt =
+      (typeof mapClientToDesktop === "function" ? mapClientToDesktop(evt.clientX, evt.clientY, currentLayout) : null) ||
+      drag.lastDesktop ||
+      drag.originDesktop;
+    const btn = drag.button || pointerButtonName(evt.button);
+    submitDesktopInput({ action: "mouse_up", ...(endPt || {}), button: btn });
+    if (btn === "left" && (control || directTakeover)) {
+      focusDesktopInput(evt.clientX, evt.clientY);
+    }
+    return;
+  }
+
+  if (drag.moved) {
+    if (drag.isTouch) {
+      const prevDrag = activeDrag;
+      activeDrag = drag;
+      drainDragScroll();
+      activeDrag = prevDrag;
+    }
+  } else if (drag.originDesktop) {
+    const isTouchUp = drag.isTouch === true || evt.pointerType === "touch";
+    const longPress = isTouchUp && performance.now() - drag.pressedAt > 500;
     const actionName = evt.button === 2 || longPress ? "right_click" : "click";
-    submitDesktopInput({ action: actionName, ...activeDrag.originDesktop });
-    if (actionName === "click" && evt.pointerType !== "touch" && (control || directTakeover)) {
+    submitDesktopInput({ action: actionName, ...drag.originDesktop });
+    if (actionName === "click" && !isTouchUp && (control || directTakeover)) {
       focusDesktopInput(evt.clientX, evt.clientY);
     }
   }
-  activeDrag = null;
 });
 
 touch.addEventListener("pointercancel", () => {
   activePointers.clear();
-  activeDrag = null;
+  releaseActiveDesktopPointer({ sendUp: true });
   activePinch = null;
+});
+window.addEventListener("blur", () => {
+  activePointers.clear();
+  releaseActiveDesktopPointer({ sendUp: true });
+  activePinch = null;
+});
+document.addEventListener?.("visibilitychange", () => {
+  if (document.hidden) {
+    activePointers.clear();
+    releaseActiveDesktopPointer({ sendUp: true });
+    activePinch = null;
+  }
 });
 touch.addEventListener("contextmenu", (evt) => evt.preventDefault());
 touch.addEventListener("wheel", (evt) => {
@@ -6151,7 +6327,7 @@ async function handleHostCommand(message) {
   }
   if (message.type === "control" || message.type === "set_control") {
     const wantUser = message.value === true || message.control === "user";
-    if (!wantUser) { inputTransport.flushTextQueue(); drainDragScroll(); activeDrag = null; }
+    if (!wantUser) { inputTransport.flushTextQueue(); drainDragScroll(); releaseActiveDesktopPointer({ sendUp: true }); }
     await setBrowserControl(wantUser);
   }
   if (message.type === "set_stream_mode" && message.mode) {
@@ -6222,7 +6398,7 @@ async function handleHostCommand(message) {
   }
   if (message.type === "flush") {
     drainDragScroll();
-    activeDrag = null;
+    releaseActiveDesktopPointer({ sendUp: true });
     control = false;
     releaseDesktopInput();
     updateHud();
@@ -6870,7 +7046,7 @@ toolDrawerCtrl = createToolDrawerController({
       chatCtrl?.closeModelPicker?.();
     }
     if (toolDrawerOpen) {
-      activeDrag = null;
+      releaseActiveDesktopPointer({ sendUp: true });
       releaseDesktopInput();
     }
     updateHud();

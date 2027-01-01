@@ -193,6 +193,8 @@ const ALLOWED_DESKTOP_ACTIONS = new Set([
   "click",
   "double_click",
   "right_click",
+  "mouse_down",
+  "mouse_up",
   "move",
   "drag",
   "scroll",

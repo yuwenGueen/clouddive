@@ -125,6 +125,8 @@ export const X11_INPUT_ACTIONS = Object.freeze(
     "click",
     "double_click",
     "right_click",
+    "mouse_down",
+    "mouse_up",
     "move",
     "drag",
     "scroll",
@@ -154,10 +156,16 @@ export function createX11InputBridge({
   const settleMs = Number.isFinite(clipboardPasteSettleMs)
     ? Math.max(0, Math.min(500, clipboardPasteSettleMs)) : 60;
   const activeSockets = new Set();
+  const socketHeldButtons = new Map();
   const baseEnv = { ...env, DISPLAY: display };
   let curWidth = Math.max(1, Math.round(Number(width) || 1920));
   let curHeight = Math.max(1, Math.round(Number(height) || 1080));
   let serialQueue = Promise.resolve();
+
+  function normalizeMouseButtonName(raw) {
+    const name = String(raw || "left").trim().toLowerCase();
+    return Object.hasOwn(MOUSE_BUTTON_CODES, name) ? name : "left";
+  }
 
   const runXdotool = async (args) => {
     const wrapped = buildPrivilegeDropCommand(xdotoolBin, args, privilegeDrop);
@@ -249,13 +257,28 @@ export function createX11InputBridge({
       const btn =
         action === "right_click"
           ? "3"
-          : MOUSE_BUTTON_CODES[String(payload.button || "left").toLowerCase()] || "1";
+          : MOUSE_BUTTON_CODES[normalizeMouseButtonName(payload.button)] || "1";
       if (action === "double_click") {
         await runXdotool(["mousemove", String(pt.x), String(pt.y), "click", "--repeat", "2", "--delay", "60", btn]);
       } else {
         await runXdotool(["mousemove", String(pt.x), String(pt.y), "click", btn]);
       }
       return { ok: true, action, x: pt.x, y: pt.y };
+    }
+
+    if (action === "mouse_down" || action === "mouse_up") {
+      const btnName = normalizeMouseButtonName(payload.button);
+      const btn = MOUSE_BUTTON_CODES[btnName] || "1";
+      const hasCoord =
+        payload.x !== undefined &&
+        payload.x !== null &&
+        payload.y !== undefined &&
+        payload.y !== null;
+      const pt = hasCoord ? clampPoint(payload.x, payload.y, curWidth, curHeight) : null;
+      const op = action === "mouse_down" ? "mousedown" : "mouseup";
+      const argv = pt ? ["mousemove", String(pt.x), String(pt.y), op, btn] : [op, btn];
+      await runXdotool(argv);
+      return { ok: true, action, button: btnName, ...(pt || {}) };
     }
 
     if (action === "move") {
@@ -355,6 +378,34 @@ export function createX11InputBridge({
     return task;
   }
 
+  function releaseHeldButtons(heldSet) {
+    if (!heldSet || heldSet.size === 0) return Promise.resolve();
+    const buttons = [...heldSet];
+    heldSet.clear();
+    const tasks = buttons.map((button) =>
+      performAction({ action: "mouse_up", button }).catch(() => {}),
+    );
+    return Promise.all(tasks).then(() => {});
+  }
+
+  function releaseAllHeldButtons() {
+    const tasks = [];
+    for (const heldSet of socketHeldButtons.values()) {
+      if (heldSet.size > 0) {
+        tasks.push(releaseHeldButtons(heldSet));
+      }
+    }
+    return Promise.all(tasks).then(() => {});
+  }
+
+  if (controlHub && typeof controlHub.on === "function") {
+    controlHub.on("control", (payload) => {
+      if (payload && payload.userControl === false) {
+        void releaseAllHeldButtons();
+      }
+    });
+  }
+
   async function handleWebSocketUpgrade(req, socket, head) {
     const wsKey = req.headers["sec-websocket-key"];
     if (!wsKey) {
@@ -382,6 +433,7 @@ export function createX11InputBridge({
 
     let closed = false;
     let rxBuf = head?.length ? Buffer.from(head) : Buffer.alloc(0);
+    const heldButtons = new Set();
 
     const sendAck = (obj) => {
       if (closed || socket.destroyed) return;
@@ -396,10 +448,13 @@ export function createX11InputBridge({
       if (closed) return;
       closed = true;
       activeSockets.delete(socket);
+      socketHeldButtons.delete(socket);
+      void releaseHeldButtons(heldButtons);
       try { socket.destroy(); } catch {}
     };
 
     activeSockets.add(socket);
+    socketHeldButtons.set(socket, heldButtons);
 
     const handleFramePayload = async (buf) => {
       let msg;
@@ -420,10 +475,21 @@ export function createX11InputBridge({
       controlHub?.touchActivity?.();
       onActivity?.();
 
+      const act = String(msg?.action || "").trim().toLowerCase();
+      const btnName = normalizeMouseButtonName(msg?.button);
+      if (act === "mouse_down") {
+        heldButtons.add(btnName);
+      } else if (act === "mouse_up") {
+        heldButtons.delete(btnName);
+      }
+
       try {
         await performAction(msg);
         sendAck({ id, ok: true });
       } catch (err) {
+        if (act === "mouse_down" && !closed) {
+          heldButtons.delete(btnName);
+        }
         sendAck({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     };
@@ -457,10 +523,12 @@ export function createX11InputBridge({
   }
 
   function close() {
+    void releaseAllHeldButtons();
     for (const sock of [...activeSockets]) {
       try { sock.destroy(); } catch {}
     }
     activeSockets.clear();
+    socketHeldButtons.clear();
   }
 
   function setResolution(nextWidth, nextHeight) {
@@ -478,6 +546,7 @@ export function createX11InputBridge({
   return {
     performAction,
     pasteFromClipboard,
+    releaseAllHeldButtons,
     handleWebSocketUpgrade,
     activeConnections: () => activeSockets.size,
     setResolution,
