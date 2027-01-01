@@ -367,6 +367,9 @@ exit 0
   assert.ok(health, `Gateway did not become healthy:\n${logs}`);
   assert.equal(health.profile, "lite");
   assert.equal(health.lowMem, true);
+  assert.equal(health.region, "auto");
+  assert.equal(health.effectiveRegion, "global");
+  assert.equal(health.searchEngine, "google");
   assert.equal(health.resolution, "1280x800");
   assert.equal(health.fps, 20);
   assert.equal(health.autoFps, 20);
@@ -506,6 +509,7 @@ test("docker/deploy.sh auto-detects low-spec vs standard hardware, validates URL
       "--mirror", "cnb",
       "--tag", "v1.0.0",
       "--profile", "lite",
+      "--region", "cn",
       "--port", "19966",
       "--url", "https://desk.example.com/",
       "--env-file", envCustom,
@@ -519,8 +523,22 @@ test("docker/deploy.sh auto-detects low-spec vs standard hardware, validates URL
   const c4 = readFileSync(envCustom, "utf8");
   assert.match(c4, /^CLOUDDIVE_IMAGE=docker\.cnb\.cool\/yuwen-gueen\/clouddive:v1\.0\.0$/m);
   assert.match(c4, /^CLOUDDIVE_PROFILE=lite$/m);
+  assert.match(c4, /^CLOUDDIVE_REGION=cn$/m);
   assert.match(c4, /^CLOUDDIVE_PORT=19966$/m);
   assert.match(c4, /^CLOUDDIVE_PUBLIC_URL=https:\/\/desk\.example\.com$/m);
+
+  // Default deploy.sh init sets CLOUDDIVE_REGION=global, updating with --region global flips existing file, invalid --region fails
+  assert.match(c1, /^CLOUDDIVE_REGION=global$/m);
+  const r4Flip = spawnSync("bash", [DEPLOY_SCRIPT, "up", "--init-only", "--region", "global", "--env-file", envCustom], {
+    encoding: "utf8",
+  });
+  assert.equal(r4Flip.status, 0, r4Flip.stderr);
+  assert.match(readFileSync(envCustom, "utf8"), /^CLOUDDIVE_REGION=global$/m);
+  const badRegion = spawnSync("bash", [DEPLOY_SCRIPT, "up", "--init-only", "--region", "mars", "--env-file", join(tmp, "bad-reg.env")], {
+    encoding: "utf8",
+  });
+  assert.notEqual(badRegion.status, 0);
+  assert.match(badRegion.stderr, /invalid --region/);
 
   // 5. Rejects remote plaintext http:// in --url
   const badUrl = spawnSync("bash", [DEPLOY_SCRIPT, "up", "--init-only", "--url", "http://vps.example.com:18866", "--env-file", join(tmp, "bad.env")], {
@@ -608,6 +626,7 @@ test("VERSION sync script, deployment examples, and dual-platform Tag release CI
   const envExample = readFileSync(join(ROOT, "docker", ".env.example"), "utf8");
   assert.ok(envExample.includes("CLOUDDIVE_API_TOKEN="));
   assert.ok(envExample.includes("CLOUDDIVE_PROFILE=standard"));
+  assert.ok(envExample.includes("CLOUDDIVE_REGION=global"));
   assert.ok(envExample.includes("CLOUDDIVE_DESKTOP_SLEEP_MS=30m"));
 
   const caddyExample = readFileSync(join(ROOT, "docker", "Caddyfile.example"), "utf8");
@@ -652,6 +671,7 @@ test("VERSION sync script, deployment examples, and dual-platform Tag release CI
   const composeYml = readFileSync(join(ROOT, "docker-compose.yml"), "utf8");
   assert.doesNotMatch(composeYml, /^\s*command:/m, "docker-compose.yml should use image default CMD");
   assert.ok(composeYml.includes('CLOUDDIVE_API_TOKEN: "${CLOUDDIVE_API_TOKEN:-}"'));
+  assert.ok(composeYml.includes('CLOUDDIVE_REGION: "${CLOUDDIVE_REGION:-global}"'));
 });
 
 test("docker-entrypoint.sh & docker-viewer.sh: auto profile, root-only token persistence, zero leak, Viewer link & SIGTERM", async (t) => {
@@ -1442,4 +1462,79 @@ test("same-domain subpath CLOUDDIVE_BASE_PATH=/clouddive, proxy trust bucket evi
     });
   });
   assert.equal(wsStatus, 101, "Subpath WS upgrade on /clouddive/viewer/input must succeed with 101");
+});
+
+test("server.mjs & desktop-env --session-env expose CLOUDDIVE_REGION=cn (baidu/zh_CN/Asia/Shanghai) with explicit override precedence", async (t) => {
+  // 1. desktop-env --session-env emits DESK_REGION and DESK_EFFECTIVE_REGION
+  const sessCn = spawnSync(process.execPath, [DESKTOP_ENV_SCRIPT, "--session-env"], {
+    env: { PATH: process.env.PATH, CLOUDDIVE_BACKEND: "docker", CLOUDDIVE_REGION: "cn" },
+    encoding: "utf8",
+  });
+  assert.equal(sessCn.status, 0, sessCn.stderr);
+  assert.ok(sessCn.stdout.includes("DESK_REGION\x00cn\x00"));
+  assert.ok(sessCn.stdout.includes("DESK_EFFECTIVE_REGION\x00cn\x00"));
+  assert.ok(sessCn.stdout.includes("DESK_SEARCH_ENGINE\x00baidu\x00"));
+  assert.ok(sessCn.stdout.includes("DESK_EFFECTIVE_LANG\x00zh_CN.UTF-8\x00"));
+  assert.ok(sessCn.stdout.includes("DESK_EFFECTIVE_TZ\x00Asia/Shanghai\x00"));
+
+  // 2. Live server.mjs with CLOUDDIVE_BACKEND=docker + CLOUDDIVE_REGION=cn + explicit CLOUDDIVE_SEARCH_ENGINE=bing
+  const tmp = makeTempDir(t, "cd-region-srv-");
+  const stateDir = join(tmp, "state");
+  const runDir = join(tmp, "run");
+  const workDir = join(tmp, "workspace");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(join(stateDir, "ready"), "");
+
+  const port = await getFreePort();
+  const apiToken = "docker-region-test-token-0123456789abcdef";
+  const child = spawn(process.execPath, [SERVER_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: tmp,
+      CLOUDDIVE_HOST: "127.0.0.1",
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_RUN_DIR: runDir,
+      CLOUDDIVE_CWD: workDir,
+      CLOUDDIVE_API_TOKEN: apiToken,
+      CLOUDDIVE_BACKEND: "docker",
+      CLOUDDIVE_REGION: "cn",
+      CLOUDDIVE_SEARCH_ENGINE: "bing",
+      CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      CLOUDDIVE_SESSION_SCRIPT: join(tmp, "no-session.sh"),
+      CLOUDDIVE_AUDIO: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    try { child.kill("SIGKILL"); } catch {}
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  let health = null;
+  for (let i = 0; i < 40; i++) {
+    try {
+      const r = await fetch(`${base}/health`);
+      if (r.status === 200) {
+        health = await r.json();
+        break;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  assert.ok(health);
+  assert.equal(health.region, "cn");
+  assert.equal(health.effectiveRegion, "cn");
+  assert.equal(health.searchEngine, "bing");
+
+  const status = await fetch(`${base}/status`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  assert.equal(status.region, "cn");
+  assert.equal(status.effectiveRegion, "cn");
+  assert.equal(status.searchEngine, "bing");
+  assert.equal(status.lang, "zh_CN.UTF-8");
+  assert.equal(status.effectiveTimezone, "Asia/Shanghai");
 });

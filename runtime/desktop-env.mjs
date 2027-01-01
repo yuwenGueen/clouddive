@@ -47,6 +47,7 @@ const MAX_START_URL_LENGTH = 2048;
 export const DEFAULT_IDLE_TIMEOUT_MS = 1_800_000;
 export const DEFAULT_DESKTOP_SLEEP_MS = 0;
 export const VALID_PROFILES = Object.freeze(["standard", "lite"]);
+export const VALID_REGIONS = Object.freeze(["auto", "global", "cn"]);
 export const MIN_MAX_BITRATE_KBPS = 400;
 export const MAX_MAX_BITRATE_KBPS = 50_000;
 const BASE_PATH_SEGMENT_RE = /^[A-Za-z0-9._~-]+$/;
@@ -114,6 +115,21 @@ export function parseProfileSetting(rawProfile, rawLowMem) {
   }
   const lowMem = profile === "lite" || parseTruthyFlag(rawLowMem, false);
   return { profile, lowMem, warning };
+}
+
+export function parseRegionSetting(rawRegion) {
+  const norm = String(rawRegion ?? "").trim().toLowerCase();
+  if (!norm || norm === "auto") {
+    return { region: "auto", valid: true, warning: null };
+  }
+  if (norm === "global" || norm === "cn") {
+    return { region: norm, valid: true, warning: null };
+  }
+  return {
+    region: "auto",
+    valid: false,
+    warning: "Invalid CLOUDDIVE_REGION value (use auto, global, or cn); defaulting to auto.",
+  };
 }
 
 export function parseDesktopSleepSetting(raw, fallbackMs = DEFAULT_DESKTOP_SLEEP_MS) {
@@ -949,6 +965,7 @@ export function resolveDesktopEnv(env = process.env) {
   const src = env || {};
   const ephemeral = parseEphemeralFlag(src.CLOUDDIVE_EPHEMERAL);
   const profileInfo = parseProfileSetting(src.CLOUDDIVE_PROFILE, src.CLOUDDIVE_LOW_MEM);
+  const regionInfo = parseRegionSetting(src.CLOUDDIVE_REGION);
   const desktopSleepInfo = parseDesktopSleepSetting(src.CLOUDDIVE_DESKTOP_SLEEP_MS);
   const maxBitrateInfo = parseMaxBitrateKbps(src.CLOUDDIVE_MAX_BITRATE_KBPS);
   const trustProxyInfo = parseTrustProxySetting(src.CLOUDDIVE_TRUST_PROXY);
@@ -978,6 +995,7 @@ export function resolveDesktopEnv(env = process.env) {
   const warnings = [...privilegeSpec.warnings];
   for (const item of [
     profileInfo,
+    regionInfo,
     desktopSleepInfo,
     maxBitrateInfo,
     trustProxyInfo,
@@ -999,14 +1017,32 @@ export function resolveDesktopEnv(env = process.env) {
   const isDockerBackend = backendRaw === "docker";
   const codespaces = !isDockerBackend && (isGithubBackend || src.CODESPACES === "true" || Boolean(src.GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN));
   const cnb = !isDockerBackend && (isCnbBackend || Boolean(src.CNB_BUILD_ID || src.CNB_REPO_SLUG || src.CNB_WORKSPACE || src.CNB_VSCODE_PROXY_URI));
-  const preferBaidu = !codespaces && (cnb || CHINA_TIMEZONES.has(tzInfo.timezone));
-  const preferChinese = !codespaces && (cnb || CHINA_TIMEZONES.has(tzInfo.timezone));
-  const effectiveTimezone =
-    tzMode === "explicit"
-      ? tzInfo.timezone
-      : (codespaces
-          ? (tzInfo.timezone && !CHINA_TIMEZONES.has(tzInfo.timezone) ? tzInfo.timezone : "UTC")
-          : (tzInfo.timezone || (preferChinese ? "Asia/Shanghai" : "UTC")));
+
+  let preferBaidu;
+  let preferChinese;
+  let effectiveTimezone;
+  if (regionInfo.region === "cn") {
+    preferBaidu = true;
+    preferChinese = true;
+    effectiveTimezone =
+      tzMode === "explicit"
+        ? tzInfo.timezone
+        : (CHINA_TIMEZONES.has(tzInfo.timezone) ? tzInfo.timezone : "Asia/Shanghai");
+  } else if (regionInfo.region === "global") {
+    preferBaidu = false;
+    preferChinese = false;
+    effectiveTimezone = tzMode === "explicit" ? tzInfo.timezone : "UTC";
+  } else {
+    preferBaidu = !codespaces && (cnb || CHINA_TIMEZONES.has(tzInfo.timezone));
+    preferChinese = !codespaces && (cnb || CHINA_TIMEZONES.has(tzInfo.timezone));
+    effectiveTimezone =
+      tzMode === "explicit"
+        ? tzInfo.timezone
+        : (codespaces
+            ? (tzInfo.timezone && !CHINA_TIMEZONES.has(tzInfo.timezone) ? tzInfo.timezone : "UTC")
+            : (tzInfo.timezone || (preferChinese ? "Asia/Shanghai" : "UTC")));
+  }
+  const effectiveRegion = preferChinese ? "cn" : "global";
   const effectiveLangs = resolveEffectiveLang(langInfo, preferChinese);
   const defaultLiveLang = deriveDefaultLiveVoiceLang(effectiveLangs.effectiveDesktopLang, preferChinese);
   let searchEngineMode = String(src.CLOUDDIVE_SEARCH_ENGINE ?? "").trim().toLowerCase() || "auto";
@@ -1024,6 +1060,8 @@ export function resolveDesktopEnv(env = process.env) {
     ephemeral,
     profile: profileInfo.profile,
     lowMem: profileInfo.lowMem,
+    region: regionInfo.region,
+    effectiveRegion,
     desktopSleepMs: desktopSleepInfo.desktopSleepMs,
     maxBitrateKbps: maxBitrateInfo.maxBitrateKbps,
     trustProxy: trustProxyInfo,
@@ -1068,6 +1106,8 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     ephemeral: Boolean(resolved.ephemeral),
     profile: resolved.profile || "standard",
     lowMem: Boolean(resolved.lowMem),
+    region: resolved.region || "auto",
+    effectiveRegion: resolved.effectiveRegion || "global",
     maxBitrateKbps: Number(resolved.maxBitrateKbps) || 0,
     basePath: resolved.basePath || "",
     autoOverlay: Boolean(resolved.autoOverlay),
@@ -1195,6 +1235,8 @@ function runCli(argv) {
       ["DESK_EPHEMERAL", resolved.ephemeral ? "1" : "0"],
       ["DESK_PROFILE", resolved.profile || "standard"],
       ["DESK_LOW_MEM", resolved.lowMem ? "1" : "0"],
+      ["DESK_REGION", resolved.region || "auto"],
+      ["DESK_EFFECTIVE_REGION", resolved.effectiveRegion || "global"],
       ["DESK_SLEEP_MS", String(resolved.desktopSleepMs || 0)],
       ["DESK_MAX_BITRATE_KBPS", String(resolved.maxBitrateKbps || 0)],
       ["DESK_BASE_PATH", resolved.basePath || ""],

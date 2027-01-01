@@ -257,7 +257,9 @@ clouddive down
 - **真正一行零配置启动**：镜像内置默认 `CMD ["/usr/local/bin/clouddive-entrypoint"]` 与 `HEALTHCHECK`。不传 `CLOUDDIVE_API_TOKEN` 时自动在 `/var/lib/clouddive`（`0700`/`0600` 仅 root 可读，严格隔离在 `/workspace` 之外，Chrome 与非 root `clouddive` 用户无法读取）生成并持久化 48 位随机口令，并在 `docker logs` 输出 30 分钟签名 Viewer 链接。
 - **低配自动选档（`standard` / `lite`）与小带宽 VPS 流控**：按容器 cgroup / 宿主机有效 CPU 与内存自动选档（`<=4C` 或 `<6 GiB` 选 `lite`：默认 `1280x800`、`auto` 帧率锁 20fps、H.264 低码率 1.8–2.4 Mbps、静止帧直出轻量 4:4:4 JPEG、192 KiB 拥塞即丢旧帧、低内存 Chrome `--renderer-process-limit=4`；否则 `standard`）。3–6 Mbps 轻量服务器还可加 `-e CLOUDDIVE_MAX_BITRATE_KBPS=2000` 显式封顶码率。
 - **闲置桌面休眠与秒级唤醒**：默认 `CLOUDDIVE_DESKTOP_SLEEP_MS=30m`（设 `0` 关闭）。无活跃 Viewer 且闲置达阈值时自动停止 X11/Chrome 释放内存，同时保留网关进程（`/health` 保持 `200 ready: true` 不误杀容器）；收到 Viewer 访问、`/viewer-ticket`、`/browser`、`/desktop` 或 `clouddive up` 时单并发锁秒级唤醒。
+- **统一镜像与一键区域预设（`CLOUDDIVE_REGION`）**：CNB 与 GHCR 为完全同一份镜像，默认海外预设（Google + `en_US.UTF-8` + `UTC`）。国内部署加 `-e CLOUDDIVE_REGION=cn`（或 `./docker/deploy.sh up --mirror cnb --region cn`）一键切百度 + `zh_CN.UTF-8` + `Asia/Shanghai`；显式传入的 `CLOUDDIVE_SEARCH_ENGINE`、`CLOUDDIVE_TZ`、`CLOUDDIVE_LANG` 永远优先生效。
 - **公网安全与反代（独立子域名 / 同域名子路径）**：容器只绑 `127.0.0.1:18866`，外网统一走 Caddy（[`docker/Caddyfile.example`](../docker/Caddyfile.example)）或 Nginx（[`docker/nginx.conf.example`](../docker/nginx.conf.example)）套 HTTPS——既保护口令与 `SameSite=Lax; Secure` 会话 Cookie，又能解锁 WebCodecs H.264（比纯 HTTP MJPEG 省数倍带宽）。走反代时加 `-e CLOUDDIVE_TRUST_PROXY=1` 防 `X-Forwarded-For` 伪造绕过登录限流；若复用已有域名的子路径（如 `/clouddive/`），再加 `-e CLOUDDIVE_BASE_PATH=/clouddive`（Cookie 自动收窄到 `Path=/clouddive`，但同域共享浏览器同源策略，仍优先推荐独立子域名）。
+- **出网排障**：宿主机若跑着 Clash/Mihomo TUN 导致容器 `bridge` 无法出网，检查 `docker0` 转发规则，或临时切 `--network host` 验证。
 
 ```bash
 # 1. 极简一行启动（不用 git clone，不用先建 .env）

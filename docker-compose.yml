@@ -39,6 +39,10 @@ services:
       CLOUDDIVE_TRUST_PROXY: "${CLOUDDIVE_TRUST_PROXY:-0}"
       CLOUDDIVE_BASE_PATH: "${CLOUDDIVE_BASE_PATH:-}"
       CLOUDDIVE_EMBED_ALLOWED_ORIGINS: "${CLOUDDIVE_EMBED_ALLOWED_ORIGINS:-}"
+      # Region preset: global (default: Google + en_US.UTF-8 + UTC) | cn (Baidu + zh_CN.UTF-8 + Asia/Shanghai) | auto
+      CLOUDDIVE_REGION: "${CLOUDDIVE_REGION:-global}"
+      # Optional search engine override (baidu | google | bing | duckduckgo; leave blank to follow CLOUDDIVE_REGION):
+      CLOUDDIVE_SEARCH_ENGINE: "${CLOUDDIVE_SEARCH_ENGINE:-}"
       # Leave empty to follow CLOUDDIVE_PROFILE (standard=1920x1080, lite=1280x800), or pin e.g. 1920x1080:
       CLOUDDIVE_RESOLUTION: "${CLOUDDIVE_RESOLUTION:-}"
       CLOUDDIVE_TZ: "${CLOUDDIVE_TZ:-auto}"

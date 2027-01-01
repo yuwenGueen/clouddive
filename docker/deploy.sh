@@ -12,6 +12,7 @@ CMD="up"
 CMD_SET=0
 MIRROR=""
 PROFILE_OPT=""
+REGION_OPT=""
 PORT_OPT=""
 TAG_OPT=""
 PUBLIC_URL_OPT=""
@@ -36,6 +37,7 @@ Commands (default: up):
 Options:
   --mirror github|cnb      Image registry mirror (default: github)
   --profile standard|lite  Resource preset (default: auto-detect by CPU/RAM)
+  --region global|cn       Region preset: global (Google/EN/UTC, default) or cn (Baidu/ZH/Shanghai)
   --port <port>            Local loopback port on 127.0.0.1 (default: 18866)
   --tag <tag>              Image tag (default: latest, e.g. v1.0.0)
   --url <https_url>        Public HTTPS URL behind reverse proxy (saved to .env)
@@ -64,6 +66,11 @@ while [ "$#" -gt 0 ]; do
     --profile)
       [ "$#" -ge 2 ] || { echo "Error: --profile requires standard or lite" >&2; exit 2; }
       PROFILE_OPT="$2"
+      shift 2
+      ;;
+    --region)
+      [ "$#" -ge 2 ] || { echo "Error: --region requires global or cn" >&2; exit 2; }
+      REGION_OPT="$2"
       shift 2
       ;;
     --port)
@@ -112,6 +119,12 @@ validate_options() {
     case "$PROFILE_OPT" in
       standard|lite) ;;
       *) echo "Error: invalid --profile '${PROFILE_OPT}' (use standard or lite)." >&2; exit 2 ;;
+    esac
+  fi
+  if [ -n "$REGION_OPT" ]; then
+    case "$REGION_OPT" in
+      global|cn) ;;
+      *) echo "Error: invalid --region '${REGION_OPT}' (use global or cn)." >&2; exit 2 ;;
     esac
   fi
   if [ -n "$PORT_OPT" ]; then
@@ -269,7 +282,7 @@ ensure_env_file() {
   local created=0
   if [ ! -f "$ENV_FILE" ]; then
     created=1
-    local host_cpus host_mem_mb auto_profile mem_limit shm_size cpu_limit image_ref token_val port_val tag_val mirror_val
+    local host_cpus host_mem_mb auto_profile mem_limit shm_size cpu_limit image_ref token_val port_val tag_val mirror_val region_val
     host_cpus="$(detect_host_cpus)"
     host_mem_mb="$(detect_host_mem_mb)"
     if [ -n "$PROFILE_OPT" ]; then
@@ -294,6 +307,7 @@ ensure_env_file() {
     mirror_val="${MIRROR:-github}"
     tag_val="${TAG_OPT:-latest}"
     port_val="${PORT_OPT:-18866}"
+    region_val="${REGION_OPT:-global}"
     image_ref="$(image_for_mirror "$mirror_val" "$tag_val")"
     token_val="$(generate_token)"
 
@@ -303,6 +317,7 @@ ensure_env_file() {
       echo "CLOUDDIVE_API_TOKEN=${token_val}"
       echo "CLOUDDIVE_IMAGE=${image_ref}"
       echo "CLOUDDIVE_PROFILE=${auto_profile}"
+      echo "CLOUDDIVE_REGION=${region_val}"
       echo "CLOUDDIVE_DESKTOP_SLEEP_MS=30m"
       echo "CLOUDDIVE_MEM_LIMIT=${mem_limit}"
       echo "CLOUDDIVE_CPUS=${cpu_limit}"
@@ -316,7 +331,7 @@ ensure_env_file() {
     } > "${ENV_FILE}.tmp.$$"
     chmod 600 "${ENV_FILE}.tmp.$$"
     mv -f "${ENV_FILE}.tmp.$$" "$ENV_FILE"
-    echo "Initialized ${ENV_FILE} (chmod 600 | host=${host_cpus}C/${host_mem_mb}MiB | profile=${auto_profile} | mem=${mem_limit} | shm=${shm_size} | token=$(mask_token "$token_val"))."
+    echo "Initialized ${ENV_FILE} (chmod 600 | host=${host_cpus}C/${host_mem_mb}MiB | profile=${auto_profile} | region=${region_val} | mem=${mem_limit} | shm=${shm_size} | token=$(mask_token "$token_val"))."
   else
     chmod 600 "$ENV_FILE" 2>/dev/null || true
     local existing_token
@@ -354,6 +369,9 @@ ensure_env_file() {
         set_env_val "$ENV_FILE" CLOUDDIVE_MEM_LIMIT "4g"
         set_env_val "$ENV_FILE" CLOUDDIVE_SHM_SIZE "1gb"
       fi
+    fi
+    if [ -n "$REGION_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_REGION "$REGION_OPT"
     fi
     if [ -n "$PORT_OPT" ]; then
       set_env_val "$ENV_FILE" CLOUDDIVE_PORT "$PORT_OPT"

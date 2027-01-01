@@ -48,10 +48,10 @@ After setup, open your desktop with `clouddive up && clouddive viewer --window`.
 
 ## Self-Hosted Docker (One-Line Start, VPS / Local Linux / macOS)
 
-Start a single-user desktop with one command — no `git clone`, no token setup needed. Auto-generates a root-only token outside `/workspace`, picks `lite` on low-spec hosts (`<=4C` or `<6 GiB` RAM: `1280x800`, 20fps cap), and sleeps the desktop after `30m` idle (wakes on demand).
+Start a single-user desktop with one command — no `git clone`, no token setup needed. Both GHCR and CNB ship the same image (defaults to global: Google + `en_US.UTF-8` + `UTC`; pass `-e CLOUDDIVE_REGION=cn` for Baidu + `zh_CN.UTF-8` + `Asia/Shanghai`). Auto-generates a root-only token outside `/workspace`, picks `lite` on low-spec hosts (`<=4C` or `<6 GiB` RAM: `1280x800`, 20fps cap), and sleeps the desktop after `30m` idle.
 
 ```sh
-# Global (GHCR) — China mirror: docker.cnb.cool/yuwen-gueen/clouddive:latest
+# Global (GHCR) — China mirror: docker.cnb.cool/yuwen-gueen/clouddive:latest (add `-e CLOUDDIVE_REGION=cn` in China)
 docker run -d --name clouddive --init --shm-size=1g -p 127.0.0.1:18866:18866 -v clouddive-workspace:/workspace ghcr.io/yuwengueen/clouddive:latest
 
 # Open the 30-min Viewer link (or mint a fresh link anytime)

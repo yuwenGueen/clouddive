@@ -196,7 +196,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run /va
              /workspace/.clouddive/local/bin /workspace/.clouddive/config \
     && chmod 700 /tmp/clouddive-run /var/lib/clouddive \
     && install -d -m 755 /etc/opt/chrome/policies/managed \
-    && CLOUDDIVE_SEARCH_ENGINE=baidu CLOUDDIVE_CHROME_TRANSLATE=0 \
+    && CLOUDDIVE_SEARCH_ENGINE=google CLOUDDIVE_CHROME_TRANSLATE=0 \
        node /opt/clouddive/runtime/desktop-env.mjs --write-chrome-policy /etc/opt/chrome/policies/managed/clouddive.json \
     && chmod 644 /etc/opt/chrome/policies/managed/clouddive.json \
     && CLOUDDIVE_VERSION="${CLOUDDIVE_VERSION}" \
@@ -246,7 +246,7 @@ RUN node -v | grep -q '^v22\.' \
     && python3 -c "import playwright, websockify, PIL; print('python deps ok')" \
     && google-chrome-stable --version \
     && test -f /etc/opt/chrome/policies/managed/clouddive.json \
-    && jq -e '.DefaultSearchProviderKeyword == "baidu.com" and .TranslateEnabled == false and .DownloadDirectory == "/workspace/downloads"' /etc/opt/chrome/policies/managed/clouddive.json >/dev/null \
+    && jq -e '.DefaultSearchProviderKeyword == "google.com" and .TranslateEnabled == false and .DownloadDirectory == "/workspace/downloads"' /etc/opt/chrome/policies/managed/clouddive.json >/dev/null \
     && ffmpeg -version | head -n 1 \
     && ffmpeg -hide_banner -encoders | grep libx264 >/dev/null \
     && ffmpeg -hide_banner -formats | grep x11grab >/dev/null \

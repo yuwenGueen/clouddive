@@ -7,7 +7,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   buildChromeManagedPolicy,
+  parseRegionSetting,
   resolveDesktopEnv,
+  toPublicDesktopEnvMeta,
   writeChromeManagedPolicyFile,
 } from "../runtime/desktop-env.mjs";
 
@@ -154,13 +156,103 @@ test("session applies effective locales and policy before starting desktop proce
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), policy);
 });
 
+test("CLOUDDIVE_REGION switches global/cn presets while preserving explicit overrides and CNB/Codespaces auto behavior", () => {
+  assert.deepEqual(parseRegionSetting(undefined), { region: "auto", valid: true, warning: null });
+  assert.deepEqual(parseRegionSetting("AUTO"), { region: "auto", valid: true, warning: null });
+  assert.deepEqual(parseRegionSetting("global"), { region: "global", valid: true, warning: null });
+  assert.deepEqual(parseRegionSetting("CN"), { region: "cn", valid: true, warning: null });
+  const bad = parseRegionSetting("mars");
+  assert.equal(bad.valid, false);
+  assert.equal(bad.region, "auto");
+  assert.match(bad.warning, /CLOUDDIVE_REGION/);
+
+  // Docker default (auto) -> global (Google + en_US.UTF-8 + UTC)
+  const dockerDefault = resolveDesktopEnv({ CLOUDDIVE_BACKEND: "docker" });
+  assert.equal(dockerDefault.region, "auto");
+  assert.equal(dockerDefault.effectiveRegion, "global");
+  assert.equal(dockerDefault.searchEngine, "google");
+  assert.equal(dockerDefault.effectiveDesktopLang, "en_US.UTF-8");
+  assert.equal(dockerDefault.effectiveChromeLang, "en-US");
+  assert.equal(dockerDefault.effectiveTimezone, "UTC");
+  assert.equal(buildChromeManagedPolicy(dockerDefault).DefaultSearchProviderKeyword, "google.com");
+
+  // Docker auto + explicit China timezone keeps timezone linkage
+  const dockerAutoCnTz = resolveDesktopEnv({ CLOUDDIVE_BACKEND: "docker", CLOUDDIVE_TZ: "Asia/Shanghai" });
+  assert.equal(dockerAutoCnTz.effectiveRegion, "cn");
+  assert.equal(dockerAutoCnTz.searchEngine, "baidu");
+  assert.equal(dockerAutoCnTz.effectiveDesktopLang, "zh_CN.UTF-8");
+  assert.equal(dockerAutoCnTz.effectiveTimezone, "Asia/Shanghai");
+
+  // CLOUDDIVE_REGION=cn forces China preset even when host TZ=UTC
+  const dockerCn = resolveDesktopEnv({ CLOUDDIVE_BACKEND: "docker", CLOUDDIVE_REGION: "cn", TZ: "UTC" });
+  assert.equal(dockerCn.region, "cn");
+  assert.equal(dockerCn.effectiveRegion, "cn");
+  assert.equal(dockerCn.searchEngine, "baidu");
+  assert.equal(dockerCn.effectiveDesktopLang, "zh_CN.UTF-8");
+  assert.equal(dockerCn.effectiveChromeLang, "zh-CN");
+  assert.equal(dockerCn.effectiveTimezone, "Asia/Shanghai");
+  assert.equal(buildChromeManagedPolicy(dockerCn).DefaultSearchProviderKeyword, "baidu.com");
+  const cnPub = toPublicDesktopEnvMeta(dockerCn);
+  assert.equal(cnPub.region, "cn");
+  assert.equal(cnPub.effectiveRegion, "cn");
+  assert.equal(cnPub.searchEngine, "baidu");
+
+  // CLOUDDIVE_REGION=global forces global preset even when host TZ=Asia/Shanghai
+  const dockerGlobal = resolveDesktopEnv({ CLOUDDIVE_BACKEND: "docker", CLOUDDIVE_REGION: "global", TZ: "Asia/Shanghai" });
+  assert.equal(dockerGlobal.region, "global");
+  assert.equal(dockerGlobal.effectiveRegion, "global");
+  assert.equal(dockerGlobal.searchEngine, "google");
+  assert.equal(dockerGlobal.effectiveDesktopLang, "en_US.UTF-8");
+  assert.equal(dockerGlobal.effectiveChromeLang, "en-US");
+  assert.equal(dockerGlobal.effectiveTimezone, "UTC");
+  assert.equal(buildChromeManagedPolicy(dockerGlobal).DefaultSearchProviderKeyword, "google.com");
+
+  // Explicit overrides always win over CLOUDDIVE_REGION
+  const cnOverride = resolveDesktopEnv({
+    CLOUDDIVE_BACKEND: "docker",
+    CLOUDDIVE_REGION: "cn",
+    CLOUDDIVE_SEARCH_ENGINE: "bing",
+    CLOUDDIVE_TZ: "Asia/Tokyo",
+    CLOUDDIVE_LANG: "ja",
+  });
+  assert.equal(cnOverride.region, "cn");
+  assert.equal(cnOverride.searchEngine, "bing");
+  assert.equal(cnOverride.effectiveTimezone, "Asia/Tokyo");
+  assert.equal(cnOverride.effectiveDesktopLang, "ja_JP.UTF-8");
+
+  const globalOverride = resolveDesktopEnv({
+    CLOUDDIVE_BACKEND: "docker",
+    CLOUDDIVE_REGION: "global",
+    CLOUDDIVE_SEARCH_ENGINE: "baidu",
+    CLOUDDIVE_TZ: "Asia/Shanghai",
+    CLOUDDIVE_LANG: "zh-CN",
+  });
+  assert.equal(globalOverride.region, "global");
+  assert.equal(globalOverride.searchEngine, "baidu");
+  assert.equal(globalOverride.effectiveTimezone, "Asia/Shanghai");
+  assert.equal(globalOverride.effectiveDesktopLang, "zh_CN.UTF-8");
+
+  // CNB & GitHub Codespaces auto behavior remains 100% preserved
+  const cnbAuto = resolveDesktopEnv({ CNB_BUILD_ID: "b1", CLOUDDIVE_REGION: "auto" });
+  assert.equal(cnbAuto.effectiveRegion, "cn");
+  assert.equal(cnbAuto.searchEngine, "baidu");
+  assert.equal(cnbAuto.effectiveDesktopLang, "zh_CN.UTF-8");
+  assert.equal(cnbAuto.effectiveTimezone, "Asia/Shanghai");
+
+  const ghAuto = resolveDesktopEnv({ CODESPACES: "true", TZ: "Asia/Shanghai", CLOUDDIVE_REGION: "auto" });
+  assert.equal(ghAuto.effectiveRegion, "global");
+  assert.equal(ghAuto.searchEngine, "google");
+  assert.equal(ghAuto.effectiveDesktopLang, "en_US.UTF-8");
+  assert.equal(ghAuto.effectiveTimezone, "UTC");
+});
+
 test("image verifies its default policy and session starts the IME before Chrome", () => {
   const path = "/etc/opt/chrome/policies/managed/clouddive.json";
   assert.ok(docker.indexOf("--write-chrome-policy") > docker.indexOf("COPY runtime/"));
-  assert.ok(docker.includes("CLOUDDIVE_SEARCH_ENGINE=baidu CLOUDDIVE_CHROME_TRANSLATE=0"));
+  assert.ok(docker.includes("CLOUDDIVE_SEARCH_ENGINE=google CLOUDDIVE_CHROME_TRANSLATE=0"));
   assert.ok(docker.includes("chmod 644 " + path));
   assert.ok(docker.includes("test -f " + path));
-  assert.match(docker, /jq -e .*DefaultSearchProviderKeyword.*TranslateEnabled.*DownloadDirectory/);
+  assert.match(docker, /jq -e .*DefaultSearchProviderKeyword == "google\.com".*TranslateEnabled.*DownloadDirectory/);
   assert.ok(session.includes("CLOUDDIVE_CHROME_POLICY_FILE:-" + path));
   assert.ok(session.indexOf("--write-chrome-policy") < session.indexOf("--print-unset"));
   assert.match(session, /fcitx5 -d\s+sleep 0\.2/);
