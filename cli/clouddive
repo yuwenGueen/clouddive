@@ -12368,7 +12368,13 @@ MCP_TOOLS = [
     },
     {
         "name": "clouddive_exec",
-        "description": "Execute a shell command inside the running CloudDive cloud Linux container.",
+        "description": (
+            "Execute a shell command inside the running CloudDive cloud Linux container (for local files, builds, git, "
+            "scripts, or diagnostics). EXECUTION BOUNDARY: NEVER use curl, wget, python requests, RSS XML, or headless "
+            "scraping inside clouddive_exec to bypass the visible Chrome browser for logged-in accounts, social/e-commerce/"
+            "content sites, or tasks where the user asked to see/operate on the desktop (risk of anti-bot ban and frozen "
+            "screen). NEVER run background curl/scraping workarounds when human control is active (409/125)."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -12385,8 +12391,13 @@ MCP_TOOLS = [
         "description": (
             "Fast zero-browser web search via the CloudDive gateway (priority: SEARXNG_URL -> "
             "TAVILY_API_KEY -> China-direct Bing CN -> Bing Global). Returns structured top results "
-            "with titles, unwrapped real URLs, and snippets. Prefer this FIRST for docs, install commands, "
-            "CLI usage, error lookup, or factual queries before opening a browser."
+            "with titles, unwrapped real URLs, and snippets. STRICT SCOPE BOUNDARY: use ONLY for purely public "
+            "technical docs, CLI/install commands, error lookups, or unauthenticated factual queries when the user "
+            "did NOT ask to view/search/operate on the visible desktop. NEVER use as a bypass when human control is "
+            "active (409/125) or for logged-in/social/e-commerce/content sites; if results are poor, paginated, "
+            "login-gated, or anti-bot protected, immediately switch to visible foreground clouddive_browser (and "
+            "clouddive_handoff on login/CAPTCHA). Note: returns 403 AGENT_POLICY_BLOCKED when server "
+            "CLOUDDIVE_AGENT_POLICY is 'visual-browser' or 'strict-gui'."
         ),
         "inputSchema": {
             "type": "object",
@@ -12403,10 +12414,17 @@ MCP_TOOLS = [
         "name": "clouddive_browser",
         "description": (
             "Control the persistent headed Chrome browser inside CloudDive via Playwright/CDP. "
+            "VISUAL DESKTOP FIRST: whenever the user asks to search, open, browse, operate, or take over a site "
+            "(especially logged-in, social, e-commerce, or content sites), perform visible actions in foreground Chrome "
+            "(or clouddive_desktop real X11 input) — NEVER bypass the visible page with exec curl/RSS or abuse "
+            "action='fetch' to scrape behind the user's back (action='fetch' is blocked with 403 AGENT_POLICY_BLOCKED "
+            "under CLOUDDIVE_AGENT_POLICY=visual-browser/strict-gui, and strict-gui allows only read-only observation "
+            "plus clouddive_desktop real X11 mouse/keyboard). On 409/125 HUMAN_CONTROL_ACTIVE, stop immediately and "
+            "wait for human return — NEVER switch to background scraping. "
             "Supports open, snapshot (scope='full_page'|'full'|'viewport'|'subtree'), read, click, fill, type, press, scroll, "
             "eval, evaluate, screenshot, tabs, switch_tab, focus_tab, close_tab, back, forward, reload, wait (state='visible'|'hidden', "
             "url, condition, target, selector, text, ref, role), dialog (accept/dismiss alert/confirm/prompt without deadlocks), "
-            "fetch (in-page window.fetch reusing active login cookies), hover, select, upload, pdf, and batch "
+            "fetch (in-page window.fetch reusing active login cookies; disabled under visual-browser/strict-gui), hover, select, upload, pdf, and batch "
             "(run up to 40 consecutive browser steps locally in one call with live cursor overlays and "
             "per-step 409/125 human-takeover preemption). "
             "Supports ARIA role+name locators with cross-iframe fallback, automatic non-modal hover-reveal adaptation "
@@ -12501,10 +12519,12 @@ MCP_TOOLS = [
     {
         "name": "clouddive_desktop",
         "description": (
-            "Control the full Linux X11 desktop GUI (default 1920x1080) across any software (not only Chrome): "
+            "Control the full Linux X11 desktop GUI (default 1920x1080) with real visible mouse & keyboard events "
+            "across any software (including Chrome when avoiding CDP DOM writes under CLOUDDIVE_AGENT_POLICY=strict-gui): "
             "screenshot (with optional 100px coordinate grid), click, double_click, right_click, move, drag, "
-            "scroll, type, key, hotkey, windows, focus, launch. Automatically shows Skydive AI cursor overlay "
-            "and yields immediately (409 handoff) if the human takes control."
+            "scroll, type, key, hotkey, windows, focus, launch. Automatically shows Skydive AI cursor overlay, "
+            "respects server human pacing, and yields immediately (409/125 handoff) if the human takes control — "
+            "never fall back to background curl/scraping after human takeover."
         ),
         "inputSchema": {
             "type": "object",
@@ -14449,6 +14469,95 @@ def cmd_save(cfg, args):
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def cmd_rotate_token(cfg, args):
+    require_config(cfg)
+    backend_name = str(cfg.get("CLOUDDIVE_BACKEND") or "").strip().lower()
+    if backend_name != "docker":
+        raise CloudDiveError(
+            f"`clouddive rotate-token` is supported for standalone Docker gateways (--backend docker); "
+            f"current backend is '{backend_name or 'cnb'}' (update CLOUDDIVE_API_TOKEN in your private secrets vault instead)."
+        )
+    allow_insecure = parse_bool_flag(cfg.get("CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP"), default=False)
+    base_url = validate_docker_url(
+        cfg.get("CLOUDDIVE_DOCKER_URL") or "",
+        allow_insecure_http=allow_insecure,
+        label="CLOUDDIVE_DOCKER_URL",
+    )
+    body = {}
+    raw_set = getattr(args, "set_token", None)
+    if raw_set is not None:
+        candidate = str(raw_set).strip()
+        if len(candidate) < 16 or len(candidate) > 256 or re.search(r"[\x00-\x1f\x7f\s]", candidate):
+            raise CloudDiveError("--set token must be 16..256 chars with no whitespace or control characters.")
+        body["newToken"] = candidate
+
+    st, data = http_json(
+        "POST",
+        f"{base_url}/auth/rotate-token",
+        token=cfg["CLOUDDIVE_API_TOKEN"],
+        body=body,
+        timeout=30,
+    )
+    if st == 401:
+        raise CloudDiveError(
+            "CloudDive Docker gateway rejected current CLOUDDIVE_API_TOKEN (HTTP 401). "
+            "If the server token was already rotated, run `docker exec <container> clouddive-rotate-token --show` "
+            "or re-run `clouddive init --backend docker`."
+        )
+    if st != 200 or not isinstance(data, dict) or not data.get("ok"):
+        err_msg = data.get("error") if isinstance(data, dict) else str(data)
+        raise CloudDiveError(f"POST {base_url}/auth/rotate-token failed (HTTP {st}): {err_msg}")
+
+    new_token = str(data.get("newToken") or "").strip()
+    if len(new_token) < 16:
+        raise CloudDiveError("Gateway /auth/rotate-token response did not include a valid newToken.")
+
+    paths = cfg["_paths"]
+    secrets_file = (
+        paths["root_secrets_file"]
+        if (paths.get("inherited_from_root") and not paths["secrets_file"].is_file())
+        else paths["secrets_file"]
+    )
+    update_env_file_key(
+        secrets_file,
+        "CLOUDDIVE_API_TOKEN",
+        new_token,
+        mode=0o600,
+        default_header="# CloudDive secrets (chmod 600 — keep private)",
+    )
+    cfg["CLOUDDIVE_API_TOKEN"] = new_token
+    clear_state(cfg)
+
+    viewer_path = str(data.get("viewerPath") or "")
+    viewer_url = _join_viewer_url(base_url, viewer_path) if viewer_path else ""
+    token_prefix = str(data.get("tokenPrefix") or f"{new_token[:4]}****")
+    out = {
+        "ok": True,
+        "backend": "docker",
+        "dockerUrl": base_url,
+        "rotatedAt": data.get("rotatedAt") or "",
+        "tokenEpoch": data.get("tokenEpoch"),
+        "tokenPrefix": token_prefix,
+        "secretsFile": str(secrets_file),
+        "viewerPath": viewer_path,
+        "viewerUrl": viewer_url,
+    }
+    if getattr(args, "show", False):
+        out["newToken"] = new_token
+
+    if getattr(args, "json", False):
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"Rotated CLOUDDIVE_API_TOKEN on {base_url} "
+            f"(prefix={token_prefix}, epoch={out['tokenEpoch']}, saved to {secrets_file} chmod 600)."
+        )
+        if getattr(args, "show", False):
+            print(f"New CLOUDDIVE_API_TOKEN: {new_token}")
+        if viewer_url:
+            print(f"Viewer (30 min): {viewer_url}")
+
+
 def cmd_down(cfg, args):
     out = op_down(cfg, no_save=args.no_save, keep_record=args.keep_record, force=args.force, log_stderr=not args.json)
     if args.json:
@@ -15632,6 +15741,13 @@ def build_parser():
     p_sv.add_argument("--force", action="store_true")
     p_sv.add_argument("--json", action="store_true")
     p_sv.set_defaults(func=cmd_save)
+
+    p_rt = sub.add_parser("rotate-token", help="Zero-downtime hot-rotate CLOUDDIVE_API_TOKEN on standalone Docker gateway and update local 0600 secrets.env")
+    add_profile_args(p_rt)
+    p_rt.add_argument("--set", dest="set_token", default=None, help="Optional explicit new token (min 16 chars; auto-generated if omitted)")
+    p_rt.add_argument("--show", action="store_true", help="Print the new plaintext token once (omitted by default)")
+    p_rt.add_argument("--json", action="store_true")
+    p_rt.set_defaults(func=cmd_rotate_token)
 
     p_dn = sub.add_parser("down", help="Save encrypted state, stop and destroy workspace")
     add_profile_args(p_dn)

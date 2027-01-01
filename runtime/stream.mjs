@@ -58,6 +58,7 @@ export function resolveAdaptiveH264Fps({
   env = process.env,
   lowMem = undefined,
   profile = undefined,
+  machineTier = undefined,
 } = {}) {
   const effectiveLowMem =
     lowMem !== undefined
@@ -69,6 +70,8 @@ export function resolveAdaptiveH264Fps({
             env?.CLOUDDIVE_LOW_MEM ?? env?.DESK_LOW_MEM,
           ).lowMem;
   if (effectiveLowMem) return 20;
+  const tierNorm = String(machineTier ?? "").trim().toLowerCase();
+  if (tierNorm === "micro" || tierNorm === "lite") return 20;
   const parsedCpu = cpuCount === null || cpuCount === undefined ? NaN : Number(cpuCount);
   const effCpus = Number.isInteger(parsedCpu) && parsedCpu >= 1 ? parsedCpu : detectEffectiveCpuCount({ env });
   const w = Math.max(16, Math.round(Number(width) || DEFAULT_WIDTH));
@@ -77,6 +80,8 @@ export function resolveAdaptiveH264Fps({
   if (isHiRes) {
     return effCpus >= 8 ? 30 : 20;
   }
+  if (tierNorm === "standard") return 30;
+  if (tierNorm === "performance") return 60;
   if (effCpus >= 16) return 60;
   if (effCpus >= 4) return 30;
   return 20;
@@ -171,6 +176,30 @@ export const LITE_QUALITY_PROFILES = Object.freeze({
   }),
 });
 
+export const LITE_TIER_QUALITY_PROFILES = Object.freeze({
+  sd: LITE_QUALITY_PROFILES.sd,
+  hd: Object.freeze({
+    bitrate: "2400k",
+    maxrate: "3200k",
+    bufsize: "1600k",
+    profile: "high",
+    level: "4.0",
+    preset: "ultrafast",
+    avcCodec: "avc1.640028",
+    mjpegQv: "6",
+  }),
+  ultra: Object.freeze({
+    bitrate: "3200k",
+    maxrate: "4200k",
+    bufsize: "2100k",
+    profile: "high",
+    level: "4.0",
+    preset: "ultrafast",
+    avcCodec: "avc1.640028",
+    mjpegQv: "4",
+  }),
+});
+
 // Public-network-friendly dynamic H.264 tuning for high resolutions (> 1280x800).
 // Static clarity is guaranteed by the 350ms lossless PNG / 4:4:4 JPEG still lock,
 // so dynamic motion prioritizes ultrafast encoding latency and low VBV queuing.
@@ -255,12 +284,15 @@ export function resolveH264EncodingSpec(
   width = DEFAULT_WIDTH,
   height = DEFAULT_HEIGHT,
   fps = H264_DEFAULT_FPS,
-  { cpuCount = null, lowMem = false, profile = undefined, maxBitrateKbps = 0 } = {},
+  { cpuCount = null, lowMem = false, profile = undefined, maxBitrateKbps = 0, machineTier = undefined } = {},
 ) {
   const q = normalizeQuality(quality);
   const isLowMem = lowMem === true || (profile !== undefined && parseProfileSetting(profile, false).lowMem);
+  const tierNorm = String(machineTier ?? "").trim().toLowerCase();
   const capKbps = parseMaxBitrateKbps(maxBitrateKbps).maxBitrateKbps;
-  const base = isLowMem ? LITE_QUALITY_PROFILES[q] : QUALITY_PROFILES[q];
+  const base = isLowMem
+    ? (tierNorm === "lite" ? LITE_TIER_QUALITY_PROFILES[q] : LITE_QUALITY_PROFILES[q])
+    : QUALITY_PROFILES[q];
   const w = Math.max(16, Math.round(Number(width) || DEFAULT_WIDTH));
   const h = Math.max(16, Math.round(Number(height) || DEFAULT_HEIGHT));
   const pixels = w * h;
@@ -609,8 +641,10 @@ export function createStreamHub({
   cpuCount = null,
   lowMem = undefined,
   profile = undefined,
+  machineTier = undefined,
   maxBitrateKbps = undefined,
   fpsMode = undefined,
+  defaultQuality = undefined,
   resolutionSwitchable = false,
   availableResolutions = PRESET_RESOLUTIONS,
   childEnv = process.env,
@@ -630,6 +664,9 @@ export function createStreamHub({
     lowMem !== undefined ? lowMem : (childEnv?.CLOUDDIVE_LOW_MEM ?? childEnv?.DESK_LOW_MEM),
   );
   const effectiveLowMem = resolvedProfile.lowMem;
+  const effectiveMachineTier = String(
+    machineTier !== undefined ? machineTier : (childEnv?.CLOUDDIVE_MACHINE_TIER ?? childEnv?.DESK_MACHINE_TIER ?? ""),
+  ).trim().toLowerCase() || undefined;
   const effectiveMaxBitrateKbps = parseMaxBitrateKbps(
     maxBitrateKbps !== undefined
       ? maxBitrateKbps
@@ -641,13 +678,30 @@ export function createStreamHub({
   });
   const stillJpegQv = skipStillPng ? 3 : 1;
   const mjpegFps = effectiveLowMem ? MJPEG_LITE_FPS : MJPEG_DEFAULT_FPS;
+  const hubDefaultQuality = normalizeQuality(
+    defaultQuality !== undefined ? defaultQuality : (childEnv?.CLOUDDIVE_QUALITY ?? childEnv?.DESK_QUALITY ?? "hd"),
+  );
   let hubFpsMode = normalizeFpsMode(
     fpsMode !== undefined ? fpsMode : (childEnv?.CLOUDDIVE_FPS_MODE ?? childEnv?.CLOUDDIVE_FPS ?? "auto"),
   );
   const currentAutoFps = () =>
-    resolveAdaptiveH264Fps({ cpuCount: effectiveCpuCount, width: curWidth, height: curHeight, env: childEnv, lowMem: effectiveLowMem });
+    resolveAdaptiveH264Fps({
+      cpuCount: effectiveCpuCount,
+      width: curWidth,
+      height: curHeight,
+      env: childEnv,
+      lowMem: effectiveLowMem,
+      machineTier: effectiveMachineTier,
+    });
   const desiredH264Fps = () =>
-    resolveEffectiveH264Fps(hubFpsMode, { cpuCount: effectiveCpuCount, width: curWidth, height: curHeight, env: childEnv, lowMem: effectiveLowMem });
+    resolveEffectiveH264Fps(hubFpsMode, {
+      cpuCount: effectiveCpuCount,
+      width: curWidth,
+      height: curHeight,
+      env: childEnv,
+      lowMem: effectiveLowMem,
+      machineTier: effectiveMachineTier,
+    });
   const isSwitchable = () =>
     typeof resolutionSwitchable === "function"
       ? Boolean(resolutionSwitchable())
@@ -664,7 +718,7 @@ export function createStreamHub({
 
   // Shared H.264 producer state
   let h264Proc = null;
-  let h264Quality = "hd";
+  let h264Quality = hubDefaultQuality;
   let h264Fps = desiredH264Fps();
   let h264StopTimer = null;
   let h264Gen = 0;
@@ -672,7 +726,7 @@ export function createStreamHub({
 
   // Shared MJPEG producer state
   let jpegProc = null;
-  let jpegQuality = "hd";
+  let jpegQuality = hubDefaultQuality;
   let jpegStopTimer = null;
   let jpegGen = 0;
   let lastJpegFrame = null;
@@ -697,7 +751,7 @@ export function createStreamHub({
   }
 
   function bestQualityFrom(list) {
-    if (list.length === 0) return "hd";
+    if (list.length === 0) return hubDefaultQuality;
     let best = 0;
     for (const c of list) {
       const idx = QUALITY_ORDER.indexOf(normalizeQuality(c.quality));
@@ -754,6 +808,7 @@ export function createStreamHub({
         cpuCount: effectiveCpuCount,
         lowMem: effectiveLowMem,
         maxBitrateKbps: effectiveMaxBitrateKbps,
+        machineTier: effectiveMachineTier,
       }),
       stillProtocol: STILL_PROTOCOL_VERSION,
       stillFormat: preferredStillFormat(client.quality),
@@ -1067,6 +1122,7 @@ export function createStreamHub({
       cpuCount: effectiveCpuCount,
       lowMem: effectiveLowMem,
       maxBitrateKbps: effectiveMaxBitrateKbps,
+      machineTier: effectiveMachineTier,
     });
     const wrapped = buildPrivilegeDropCommand("ffmpeg", args, privilegeDrop);
     const proc = spawn(wrapped.command, wrapped.args, {
@@ -1212,7 +1268,11 @@ export function createStreamHub({
     }
     const url = new URL(req.url ?? "/viewer/stream", "http://clouddive");
     const requested = url.searchParams.get("codec") || "auto";
-    const quality = normalizeQuality(url.searchParams.get("quality"));
+    const rawQualityParam = url.searchParams.get("quality");
+    const quality =
+      rawQualityParam && rawQualityParam.trim() && rawQualityParam.trim().toLowerCase() !== "auto"
+        ? normalizeQuality(rawQualityParam)
+        : hubDefaultQuality;
     const codec = resolveCodec(requested);
     if (codec === "none") {
       socket.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
@@ -1346,6 +1406,10 @@ export function createStreamHub({
     socket.on("error", () => closeClient(client));
   }
 
+  function disconnectAllClients() {
+    for (const c of [...clients]) closeClient(c);
+  }
+
   function shutdown() {
     if (stillTimer) clearTimeout(stillTimer);
     if (h264StopTimer) clearTimeout(h264StopTimer);
@@ -1423,6 +1487,8 @@ export function createStreamHub({
       fpsMode: hubFpsMode,
       autoFps,
       mjpegFps,
+      defaultQuality: hubDefaultQuality,
+      ...(effectiveMachineTier ? { machineTier: effectiveMachineTier } : {}),
       maxBitrateKbps: effectiveMaxBitrateKbps,
       cpuCount: effectiveCpuCount,
       availableFpsModes: [...AVAILABLE_FPS_MODES],
@@ -1437,5 +1503,5 @@ export function createStreamHub({
     };
   }
 
-  return { handleUpgrade, shutdown, stats, notifyActivity, setResolution, setFpsMode };
+  return { handleUpgrade, disconnectAllClients, shutdown, stats, notifyActivity, setResolution, setFpsMode };
 }

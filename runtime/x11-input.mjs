@@ -149,6 +149,7 @@ export function createX11InputBridge({
   execRunner = null,
   clipboardRunner = null,
   clipboardPasteSettleMs = 60,
+  humanPacing = false,
 } = {}) {
   const settleMs = Number.isFinite(clipboardPasteSettleMs)
     ? Math.max(0, Math.min(500, clipboardPasteSettleMs)) : 60;
@@ -218,8 +219,9 @@ export function createX11InputBridge({
 
   const typeUtf8Text = async (text) => {
     if (!text) return;
+    const keyDelay = humanPacing ? "18" : "4";
     if (PRINTABLE_ASCII_RE.test(text) && text.length <= 240) {
-      await runXdotool(["type", "--clearmodifiers", "--delay", "4", "--", text]);
+      await runXdotool(["type", "--clearmodifiers", "--delay", keyDelay, "--", text]);
       return;
     }
     // Non-ASCII (e.g., Chinese IME) or multiline text: paste via X11 clipboard for lossless UTF-8 delivery.

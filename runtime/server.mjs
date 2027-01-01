@@ -12,8 +12,21 @@
 //   - runtime/live-engine.mjs       -> 5-provider pure-WebSocket Realtime Voice + Vision Copilot engine
 
 import { execFile } from "node:child_process";
-import { createHmac, timingSafeEqual } from "node:crypto";
-import { chownSync, createReadStream, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  chmodSync,
+  chownSync,
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { mkdir, stat, unlink } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { createConnection } from "node:net";
@@ -36,6 +49,7 @@ import {
   isPrivateOrLoopbackIp,
   isTrustedProxyPeer,
   mergeNoProxy,
+  parseHumanPacingDelayRange,
   parseStrictBoolFlag,
   parseTruthyFlag,
   resolveDesktopEnv,
@@ -116,10 +130,40 @@ const SESSION_SCRIPT = process.env.CLOUDDIVE_SESSION_SCRIPT || join(RUNTIME_DIR,
 
 const HOST = process.env.CLOUDDIVE_HOST || "0.0.0.0";
 const PORT = Number(process.env.CLOUDDIVE_PORT ?? 18866);
-const API_TOKEN = (process.env.CLOUDDIVE_API_TOKEN ?? "").trim();
-const API_TOKEN_BUF = Buffer.from(API_TOKEN);
+const TOKEN_DIR = process.env.CLOUDDIVE_TOKEN_DIR || "/var/lib/clouddive";
 const CWD = process.env.CLOUDDIVE_CWD ?? "/workspace";
 const DISPLAY_ID = process.env.DISPLAY || ":99";
+
+function deriveTokenSigningKey(token, epoch) {
+  return createHmac("sha256", String(token || "")).update(`clouddive-ticket-key:epoch:${epoch}`).digest();
+}
+
+function validateApiTokenValue(raw) {
+  if (typeof raw !== "string") {
+    return { valid: false, token: "", error: "Token must be a string." };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length < 16) {
+    return { valid: false, token: "", error: "API token must be at least 16 characters." };
+  }
+  if (trimmed.length > 256) {
+    return { valid: false, token: "", error: "API token must be at most 256 characters." };
+  }
+  if (/[\x00-\x1f\x7f\s]/.test(trimmed)) {
+    return { valid: false, token: "", error: "API token must not contain whitespace or control characters." };
+  }
+  return { valid: true, token: trimmed, error: null };
+}
+
+let currentApiToken = (process.env.CLOUDDIVE_API_TOKEN ?? "").trim();
+let currentApiTokenBuf = Buffer.from(currentApiToken);
+let tokenEpoch = 1;
+let tokenSigningKey = deriveTokenSigningKey(currentApiToken, tokenEpoch);
+let tokenRotatedAt = null;
+const knownRotatedSecrets = new Set();
+const INITIAL_ENV_TOKEN_HASH =
+  String(process.env.CLOUDDIVE_ENV_TOKEN_HASH ?? "").trim() ||
+  (currentApiToken ? createHash("sha256").update(currentApiToken).digest("hex") : "");
 
 const STATE_DIR = process.env.CLOUDDIVE_STATE_DIR || "/tmp/clouddive";
 const RUN_DIR = process.env.CLOUDDIVE_RUN_DIR || "/tmp/clouddive-run";
@@ -278,7 +322,7 @@ function isResolutionSwitchable() {
   return resolveDisplayBackend() === "xtigervnc";
 }
 
-if (!API_TOKEN || API_TOKEN.length < 16) {
+if (!currentApiToken || currentApiToken.length < 16) {
   console.error("FATAL: CLOUDDIVE_API_TOKEN must be set (min 16 chars).");
   process.exit(1);
 }
@@ -287,6 +331,14 @@ const desktopEnv = resolveDesktopEnv(process.env);
 for (const w of desktopEnv.warnings) {
   console.warn(`[clouddive] warning: ${w}`);
 }
+const MACHINE_TIER = desktopEnv.machineTier || "standard";
+const EFFECTIVE_MEM_MB = desktopEnv.effectiveMemMb || 0;
+const CHROME_RENDERER_LIMIT = desktopEnv.chromeRendererLimit || 0;
+const DEFAULT_FPS_MODE = desktopEnv.fpsMode ?? "auto";
+const DEFAULT_QUALITY = desktopEnv.quality || "hd";
+const AGENT_POLICY = desktopEnv.agentPolicy || "standard";
+const HUMAN_PACING = Boolean(desktopEnv.humanPacing);
+const HUMAN_PACING_RANGE = parseHumanPacingDelayRange(process.env);
 const MAX_BITRATE_KBPS = desktopEnv.maxBitrateKbps || 0;
 const TRUST_PROXY = desktopEnv.trustProxy;
 const EMBED_ALLOWED_ORIGINS = new Set(desktopEnv.embedAllowedOrigins || []);
@@ -413,6 +465,12 @@ const childEnvExtra = {
   DESK_CHROME_TRANSLATE: desktopEnv.chromeTranslate ? "1" : "0",
   DESK_PROFILE: desktopEnv.profile || "standard",
   DESK_LOW_MEM: desktopEnv.lowMem ? "1" : "0",
+  DESK_MACHINE_TIER: MACHINE_TIER,
+  DESK_CHROME_RENDERER_LIMIT: String(CHROME_RENDERER_LIMIT),
+  DESK_FPS: String(DEFAULT_FPS_MODE),
+  DESK_QUALITY: DEFAULT_QUALITY,
+  DESK_AGENT_POLICY: AGENT_POLICY,
+  DESK_HUMAN_PACING: HUMAN_PACING ? "1" : "0",
   DESK_REGION: desktopEnv.region || "auto",
   DESK_EFFECTIVE_REGION: desktopEnv.effectiveRegion || "global",
   DESK_VIEWER_LANG: VIEWER_LANG_DEFAULT,
@@ -453,6 +511,7 @@ let desktopSleeping = false;
 let desktopSleepPromise = null;
 let desktopWakePromise = null;
 let activeVncSockets = 0;
+const activeVncSocketSet = new Set();
 let idleCheckRunning = false;
 let idleShutdownState = IDLE_TIMEOUT_MS > 0 ? "armed" : "disabled";
 let lastIdleError = "";
@@ -486,13 +545,147 @@ function bearerAuthorized(req) {
   const auth = req.headers.authorization ?? "";
   if (!/^Bearer\s+/i.test(auth)) return false;
   const given = Buffer.from(auth.replace(/^Bearer\s+/i, ""));
-  return API_TOKEN_BUF.length > 0 && given.length === API_TOKEN_BUF.length && timingSafeEqual(given, API_TOKEN_BUF);
+  return currentApiTokenBuf.length > 0 && given.length === currentApiTokenBuf.length && timingSafeEqual(given, currentApiTokenBuf);
 }
 
 function signTicket(expMs) {
   const payload = `v1.${expMs}`;
-  const sig = createHmac("sha256", API_TOKEN).update(payload).digest("base64url");
+  const sig = createHmac("sha256", tokenSigningKey).update(payload).digest("base64url");
   return `${payload}.${sig}`;
+}
+
+function isTokenDirSafe(tokenDir, workspaceDir = CWD) {
+  const td = resolve(String(tokenDir || ""));
+  const ws = resolve(String(workspaceDir || "/workspace"));
+  if (!td || td === "/" || td === ws || td.startsWith(`${ws}/`)) return false;
+  try {
+    if (existsSync(td) && existsSync(ws)) {
+      const rtd = realpathSync(td);
+      const rws = realpathSync(ws);
+      if (rtd === rws || rtd.startsWith(`${rws}/`)) return false;
+    }
+  } catch {}
+  return true;
+}
+
+function atomicWriteSecretFile(filePath, content, mode = 0o600) {
+  const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
+  try {
+    writeFileSync(tmp, content, { mode, flag: "wx", encoding: "utf8" });
+    chmodSync(tmp, mode);
+    renameSync(tmp, filePath);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+function readTokenMetaFile(tokenDir = TOKEN_DIR) {
+  const metaPath = join(tokenDir, "token-meta.json");
+  try {
+    if (!existsSync(metaPath)) return {};
+    const parsed = JSON.parse(readFileSync(metaPath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistRotatedTokenToDisk(nextToken, { source = "api", nextEpoch = tokenEpoch + 1, rotatedAt = new Date().toISOString() } = {}) {
+  if (!isTokenDirSafe(TOKEN_DIR, CWD)) {
+    throw new Error(`Unsafe CLOUDDIVE_TOKEN_DIR (${TOKEN_DIR}) must not be inside workspace (${CWD}).`);
+  }
+  mkdirSync(TOKEN_DIR, { recursive: true, mode: 0o700 });
+  chmodSync(TOKEN_DIR, 0o700);
+  const prevMeta = readTokenMetaFile(TOKEN_DIR);
+  const rotatedFromEnvHash =
+    String(prevMeta.rotatedFromEnvHash || "").trim() ||
+    String(prevMeta.currentEnvHash || "").trim() ||
+    INITIAL_ENV_TOKEN_HASH;
+  atomicWriteSecretFile(join(TOKEN_DIR, "api-token"), `${nextToken}\n`, 0o600);
+  atomicWriteSecretFile(join(TOKEN_DIR, "active-token"), `${nextToken}\n`, 0o600);
+  const meta = {
+    rotatedAt,
+    rotatedFromEnvHash,
+    tokenEpoch: nextEpoch,
+    source,
+  };
+  atomicWriteSecretFile(join(TOKEN_DIR, "token-meta.json"), `${JSON.stringify(meta, null, 2)}\n`, 0o600);
+  return meta;
+}
+
+function disconnectAllViewerConnections() {
+  for (const client of [...viewerEventClients]) {
+    removeViewerEventClient(client);
+    const sock = client.socket;
+    try { client.end(); } catch {}
+    try { client.destroy(); } catch {}
+    try { sock?.destroy?.(); } catch {}
+  }
+  try { streamHub?.disconnectAllClients?.(); } catch {}
+  try { audioHub?.disconnectAllClients?.(); } catch {}
+  try { x11Bridge?.close?.(); } catch {}
+  try { liveEngine?.disconnectAllSessions?.(); } catch {}
+  for (const sock of [...activeVncSocketSet]) {
+    try { sock.destroy(); } catch {}
+    activeVncSocketSet.delete(sock);
+  }
+}
+
+function applyRotatedApiToken(nextToken, { reason = "api", rotatedAt = new Date().toISOString() } = {}) {
+  if (currentApiToken && currentApiToken.length >= 4) {
+    knownRotatedSecrets.add(currentApiToken);
+  }
+  currentApiToken = nextToken;
+  currentApiTokenBuf = Buffer.from(currentApiToken);
+  tokenEpoch += 1;
+  tokenSigningKey = deriveTokenSigningKey(currentApiToken, tokenEpoch);
+  tokenRotatedAt = rotatedAt;
+  demoClaimArmed = false;
+  loginFailureBuckets.clear();
+  disconnectAllViewerConnections();
+  console.log(
+    `[clouddive] rotated API token (reason=${reason}, tokenEpoch=${tokenEpoch}, prefix=${currentApiToken.slice(0, 4)}****)`,
+  );
+  return { rotatedAt: tokenRotatedAt, tokenEpoch };
+}
+
+function reloadTokenFromDisk(reason = "sighup") {
+  if (!isTokenDirSafe(TOKEN_DIR, CWD)) {
+    console.warn(`[clouddive] warning: refusing SIGHUP token reload from unsafe CLOUDDIVE_TOKEN_DIR (${TOKEN_DIR}).`);
+    return { ok: false, error: "unsafe_token_dir" };
+  }
+  const activePath = join(TOKEN_DIR, "active-token");
+  let st;
+  try {
+    st = lstatSync(activePath);
+  } catch (err) {
+    console.warn(`[clouddive] warning: SIGHUP token reload failed to stat ${activePath}: ${err instanceof Error ? err.message : String(err)}`);
+    return { ok: false, error: "missing_active_token" };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    console.warn(`[clouddive] warning: refusing SIGHUP token reload from non-regular file ${activePath}.`);
+    return { ok: false, error: "invalid_file_type" };
+  }
+  if ((st.mode & 0o077) !== 0) {
+    console.warn(
+      `[clouddive] warning: refusing SIGHUP token reload from ${activePath} with insecure permissions (${(st.mode & 0o777).toString(8)}; expected 0600).`,
+    );
+    return { ok: false, error: "insecure_permissions" };
+  }
+  let raw = "";
+  try {
+    raw = readFileSync(activePath, "utf8");
+  } catch (err) {
+    console.warn(`[clouddive] warning: SIGHUP token reload failed to read ${activePath}: ${err instanceof Error ? err.message : String(err)}`);
+    return { ok: false, error: "read_failed" };
+  }
+  const check = validateApiTokenValue(raw);
+  if (!check.valid) {
+    console.warn(`[clouddive] warning: refusing SIGHUP token reload: ${check.error}`);
+    return { ok: false, error: "invalid_token" };
+  }
+  applyRotatedApiToken(check.token, { reason });
+  return { ok: true, tokenEpoch };
 }
 
 function parseVerifiedTicket(ticket, now = Date.now()) {
@@ -2443,7 +2636,10 @@ function isPureReadOnlyProbeBatch(steps) {
 
 function getAllRuntimeSecrets() {
   const out = new Set();
-  if (API_TOKEN && API_TOKEN.length >= 4) out.add(API_TOKEN);
+  if (currentApiToken && currentApiToken.length >= 4) out.add(currentApiToken);
+  for (const prevTok of knownRotatedSecrets) {
+    if (prevTok && prevTok.length >= 4) out.add(prevTok);
+  }
   try {
     if (typeof chatSecrets?.getSecretValues === "function") {
       for (const s of chatSecrets.getSecretValues() || []) {
@@ -3119,6 +3315,7 @@ const x11Bridge = createX11InputBridge({
   height: desktopHeight,
   privilegeDrop,
   controlHub,
+  humanPacing: HUMAN_PACING,
   onClipboardWrite: (text) => clipboardWatcher.noteWritten(text),
   ensureDisplayReady: async () => {
     await ensureDesktopServices();
@@ -3132,7 +3329,10 @@ const streamHub = createStreamHub({
   cpuCount: RUNTIME_CPU_COUNT,
   lowMem: desktopEnv.lowMem,
   profile: desktopEnv.profile,
+  machineTier: MACHINE_TIER,
   maxBitrateKbps: MAX_BITRATE_KBPS,
+  fpsMode: DEFAULT_FPS_MODE,
+  defaultQuality: DEFAULT_QUALITY,
   resolutionSwitchable: () => isResolutionSwitchable(),
   availableResolutions: PRESET_RESOLUTIONS,
   childEnv,
@@ -3141,6 +3341,138 @@ const streamHub = createStreamHub({
     await ensureDesktopServices();
   },
 });
+
+const STRICT_GUI_ALLOWED_BROWSER_ACTIONS = new Set([
+  "snapshot",
+  "read",
+  "url",
+  "title",
+  "tabs",
+  "screenshot",
+]);
+
+const HUMAN_PACED_BROWSER_ACTIONS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "fill",
+  "type",
+  "press",
+  "scroll",
+  "hover",
+  "select",
+  "open",
+  "new_tab",
+  "back",
+  "forward",
+  "reload",
+]);
+
+const HUMAN_PACED_DESKTOP_ACTIONS = new Set([
+  "click",
+  "double_click",
+  "right_click",
+  "drag",
+  "scroll",
+  "type",
+  "key",
+  "hotkey",
+]);
+
+function buildAgentPolicyBlocked(actionOrRoute, message) {
+  return {
+    allowed: false,
+    status: 403,
+    body: {
+      ok: false,
+      exitCode: 1,
+      code: "AGENT_POLICY_BLOCKED",
+      agentPolicy: AGENT_POLICY,
+      blockedAction: actionOrRoute,
+      error: message,
+    },
+  };
+}
+
+function evaluateAgentPolicyWebSearch() {
+  if (AGENT_POLICY === "visual-browser" || AGENT_POLICY === "strict-gui") {
+    return buildAgentPolicyBlocked(
+      "/web-search",
+      `Blocked by CLOUDDIVE_AGENT_POLICY=${AGENT_POLICY}: bypassing the visible browser via /web-search is disabled to prevent risk/anti-bot detection and invisible actions. Use the visible foreground Chrome tab or real X11 mouse/keyboard via POST /desktop instead.`,
+    );
+  }
+  return { allowed: true };
+}
+
+function evaluateAgentPolicyBrowser(normalizedAction, cleanArgs = {}) {
+  if (AGENT_POLICY === "standard") return { allowed: true };
+
+  if (AGENT_POLICY === "visual-browser") {
+    if (normalizedAction === "fetch") {
+      return buildAgentPolicyBlocked(
+        "fetch",
+        "Blocked by CLOUDDIVE_AGENT_POLICY=visual-browser: bypassing the visible page via browser(action='fetch') is disabled. Use visible foreground Chrome interactions or POST /desktop keyboard/mouse actions instead.",
+      );
+    }
+    if (normalizedAction === "batch" && Array.isArray(cleanArgs?.steps)) {
+      for (let i = 0; i < cleanArgs.steps.length; i += 1) {
+        const stAct = normalizeBrowserAction(cleanArgs.steps[i]?.action);
+        if (stAct === "fetch") {
+          return buildAgentPolicyBlocked(
+            "batch:fetch",
+            `Blocked by CLOUDDIVE_AGENT_POLICY=visual-browser: batch step #${i + 1} uses browser(action='fetch'), which is disabled to prevent hidden bypass scraping. Use visible Chrome interactions or POST /desktop instead.`,
+          );
+        }
+      }
+    }
+    return { allowed: true };
+  }
+
+  // strict-gui: allow only read-only observation on /browser; block batch, fetch, and all CDP DOM/nav mutations
+  if (!STRICT_GUI_ALLOWED_BROWSER_ACTIONS.has(normalizedAction)) {
+    return buildAgentPolicyBlocked(
+      normalizedAction || "unknown",
+      `Blocked by CLOUDDIVE_AGENT_POLICY=strict-gui: browser action '${normalizedAction || "unknown"}' is disabled in strict-gui mode. Only read-only observation (snapshot/read/url/title/tabs/screenshot) is permitted on /browser; use POST /desktop for real X11 keyboard/mouse input, or switch CLOUDDIVE_AGENT_POLICY=visual-browser.`,
+    );
+  }
+  return { allowed: true };
+}
+
+async function maybeHumanPace(kind, action, { signal = null } = {}) {
+  if (!HUMAN_PACING || signal?.aborted) return 0;
+  const shouldPace =
+    kind === "browser"
+      ? HUMAN_PACED_BROWSER_ACTIONS.has(action)
+      : kind === "desktop"
+        ? HUMAN_PACED_DESKTOP_ACTIONS.has(action)
+        : false;
+  if (!shouldPace) return 0;
+  const { minMs, maxMs } = HUMAN_PACING_RANGE;
+  if (maxMs <= 0) return 0;
+  const span = Math.max(0, maxMs - minMs);
+  const delayMs = minMs + (span > 0 ? Math.floor(Math.random() * (span + 1)) : 0);
+  if (delayMs <= 0) return 0;
+  await new Promise((resolveWait) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener?.("abort", done);
+      resolveWait();
+    };
+    const timer = setTimeout(done, delayMs);
+    timer.unref?.();
+    if (signal) {
+      if (signal.aborted) {
+        done();
+        return;
+      }
+      signal.addEventListener("abort", done, { once: true });
+    }
+  });
+  return delayMs;
+}
 
 const audioHub = createAudioStreamHub({
   enabled: AUDIO_ENABLED,
@@ -3518,6 +3850,11 @@ async function dispatchBrowserBatch(
       const stepStartedAt = Date.now();
       let out;
       try {
+        await maybeHumanPace("browser", item.action, { signal });
+        if (signal?.aborted) {
+          aborted = true;
+          break;
+        }
         out = await executeBrowserStep(stepArgs, expectedRev, signal, batchDeadline);
       } catch (err) {
         if (signal?.aborted || err?.name === "AbortError") {
@@ -3848,6 +4185,10 @@ async function dispatchBrowserRpc(
   const effectiveQuiet = Boolean(quiet) || isQuietFlagSet(args);
   const cleanArgs = stripOverlayControlArgs(args);
   const normalizedAction = normalizeBrowserAction(cleanArgs?.action);
+  const policyGate = evaluateAgentPolicyBrowser(normalizedAction, cleanArgs);
+  if (!policyGate.allowed) {
+    return { status: policyGate.status, body: policyGate.body };
+  }
   if (normalizedAction === "batch") {
     return dispatchBrowserBatch(cleanArgs, requestedRevision, {
       quiet: effectiveQuiet,
@@ -3921,6 +4262,7 @@ async function dispatchBrowserRpc(
     if ((desktopSleeping || !(await automationClient.ping(600))) && !signal?.aborted && controlHub.checkAgentAccess(gate.revision, { requireRevision: true }).allowed) {
       await ensureDesktopServices();
     }
+    await maybeHumanPace("browser", normalizedAction, { signal });
     const out = await executeBrowserStep(cleanArgs, gate.revision, signal);
     const overlayHint = out && typeof out === "object" ? out._overlay : null;
     if (out && typeof out === "object" && "_overlay" in out) {
@@ -3987,6 +4329,7 @@ async function dispatchDesktopAction(args, requestedRevision, { quiet = false } 
   if (desktopSleeping) {
     await ensureDesktopServices();
   }
+  await maybeHumanPace("desktop", action);
   if (useDirectX11) {
     try {
       const res = await x11Bridge.performAction(cleanArgs, {
@@ -4123,6 +4466,10 @@ async function executeLiveTool(
     return { ok: true, count: items.length, items };
   }
   if (spec.path === "/web-search") {
+    const wsPolicy = evaluateAgentPolicyWebSearch();
+    if (!wsPolicy.allowed) {
+      return { httpStatus: wsPolicy.status, ...wsPolicy.body };
+    }
     const query = String(spec.body?.query || "").trim();
     if (!query) return { ok: false, httpStatus: 400, error: "Pass a search query." };
     emitWebSearchOverlay(query);
@@ -4995,6 +5342,13 @@ async function handle(req, res) {
       ready: existsSync(READY_FILE),
       profile: desktopEnv.profile || "standard",
       lowMem: Boolean(desktopEnv.lowMem),
+      machineTier: MACHINE_TIER,
+      effectiveMemMb: EFFECTIVE_MEM_MB,
+      chromeRendererLimit: CHROME_RENDERER_LIMIT,
+      agentPolicy: AGENT_POLICY,
+      humanPacing: HUMAN_PACING,
+      humanPacingMode: desktopEnv.humanPacingMode || "auto",
+      tokenEpoch,
       region: desktopEnv.region || "auto",
       effectiveRegion: desktopEnv.effectiveRegion || "global",
       effectiveLang: desktopEnv.effectiveDesktopLang,
@@ -5004,6 +5358,8 @@ async function handle(req, res) {
       viewerLang: VIEWER_LANG_DEFAULT,
       supportedLocales: [...desktopEnv.supportedLocales],
       maxBitrateKbps: MAX_BITRATE_KBPS,
+      defaultQuality: stStats.defaultQuality,
+      quality: stStats.defaultQuality,
       basePath: BASE_PATH,
       trustProxy: TRUST_PROXY.enabled,
       desktopSleeping,
@@ -5127,9 +5483,9 @@ async function handle(req, res) {
 
     const givenBuf = Buffer.from(payload.token);
     const matched =
-      API_TOKEN_BUF.length > 0 &&
-      givenBuf.length === API_TOKEN_BUF.length &&
-      timingSafeEqual(givenBuf, API_TOKEN_BUF);
+      currentApiTokenBuf.length > 0 &&
+      givenBuf.length === currentApiTokenBuf.length &&
+      timingSafeEqual(givenBuf, currentApiTokenBuf);
 
     if (!matched) {
       recordLoginFailure(clientIp);
@@ -6084,7 +6440,64 @@ async function handle(req, res) {
     return handleFpsSwitchRequest(req, res);
   }
 
+  if (req.method === "POST" && url.pathname === "/auth/rotate-token") {
+    let body = {};
+    try {
+      body = await readJson(req, 8192);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    let nextToken = "";
+    if (body && body.newToken !== undefined && body.newToken !== null && String(body.newToken).trim() !== "") {
+      const check = validateApiTokenValue(String(body.newToken));
+      if (!check.valid) {
+        return json(res, 400, { ok: false, error: check.error });
+      }
+      nextToken = check.token;
+    } else {
+      nextToken = randomBytes(24).toString("hex");
+    }
+    const nextEpoch = tokenEpoch + 1;
+    const rotatedAt = new Date().toISOString();
+    try {
+      persistRotatedTokenToDisk(nextToken, { source: "api", nextEpoch, rotatedAt });
+    } catch (err) {
+      return json(res, 500, {
+        ok: false,
+        error: `Failed to persist rotated token: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+    applyRotatedApiToken(nextToken, { reason: "api", rotatedAt });
+
+    const expMs = Date.now() + TICKET_TTL_MS;
+    const ticket = signTicket(expMs);
+    const detectedBase = resolvePublicBaseUrl(process.env);
+    const reqHost =
+      (isTrustedProxyPeer(req.socket?.remoteAddress, TRUST_PROXY)
+        ? readForwardedHeaderRight(req.headers["x-forwarded-host"], TRUST_PROXY.hops || 1)
+        : "") ||
+      req.headers.host ||
+      "";
+    const reqProto = isRequestHttps(req) ? "https" : "http";
+    const baseUrl = detectedBase || (reqHost ? `${reqProto}://${reqHost}` : "");
+    const viewerPath = withBasePath(`/viewer/index.html?ticket=${encodeURIComponent(ticket)}`);
+    const viewerUrl = joinBaseUrlAndPath(baseUrl, viewerPath);
+    return json(res, 200, {
+      ok: true,
+      rotatedAt: tokenRotatedAt,
+      tokenEpoch,
+      newToken: currentApiToken,
+      tokenPrefix: `${currentApiToken.slice(0, 4)}****`,
+      viewerPath,
+      ...(viewerUrl ? { viewerUrl } : {}),
+    });
+  }
+
   if (req.method === "POST" && url.pathname === "/web-search") {
+    const wsPolicy = evaluateAgentPolicyWebSearch();
+    if (!wsPolicy.allowed) {
+      return json(res, wsPolicy.status, wsPolicy.body);
+    }
     let body;
     try {
       body = await readJson(req, 8192);
@@ -6172,6 +6585,13 @@ async function handle(req, res) {
       cdpIdleDetachMs: CDP_IDLE_DETACH_MS,
       lastIdleError: lastIdleError || undefined,
       cpus: RUNTIME_CPU_COUNT,
+      effectiveMemMb: EFFECTIVE_MEM_MB,
+      machineTier: MACHINE_TIER,
+      chromeRendererLimit: CHROME_RENDERER_LIMIT,
+      agentPolicy: AGENT_POLICY,
+      humanPacing: HUMAN_PACING,
+      tokenEpoch,
+      ...(tokenRotatedAt ? { tokenRotatedAt } : {}),
       resolutionSpec,
       ...desktopEnvPublicMeta(),
       ...desktopResolutionMeta(),
@@ -6476,6 +6896,7 @@ function forwardNoVncUpgrade(req, clientSocket, headBytes) {
     if (!counted) return;
     counted = false;
     activeVncSockets = Math.max(0, activeVncSockets - 1);
+    activeVncSocketSet.delete(clientSocket);
   };
   const abortBoth = (peer) => {
     releaseVncCount();
@@ -6486,6 +6907,7 @@ function forwardNoVncUpgrade(req, clientSocket, headBytes) {
   upstreamReq.once("upgrade", (upstreamRes, upstreamSock, upstreamHead) => {
     counted = true;
     activeVncSockets += 1;
+    activeVncSocketSet.add(clientSocket);
     const statusLine = `HTTP/1.1 ${upstreamRes.statusCode} ${upstreamRes.statusMessage}\r\n`;
     const headerLines = Object.entries(upstreamRes.headers)
       .map(([name, val]) => `${name}: ${val}\r\n`)
@@ -6652,6 +7074,9 @@ async function handleShutdown(sig) {
 
 process.on("SIGTERM", () => void handleShutdown("SIGTERM"));
 process.on("SIGINT", () => void handleShutdown("SIGINT"));
+process.on("SIGHUP", () => {
+  reloadTokenFromDisk("sighup");
+});
 
 await controlHub
   .startQuerySocket(CONTROL_SOCK, privilegeDrop?.active ? { uid: privilegeDrop.uid, gid: privilegeDrop.gid } : {})
@@ -6665,8 +7090,10 @@ server.listen(PORT, HOST, () => {
   console.log(
     `[clouddive] authenticated gateway listening on ${HOST}:${PORT} ` +
       `(version=${BUILD_INFO.version}, imageSha=${BUILD_INFO.imageSha}, ` +
-      `resolution=${desktopWidth}x${desktopHeight}, profile=${desktopEnv.profile}, lowMem=${desktopEnv.lowMem}, ` +
-      `desktopSleepMs=${DESKTOP_SLEEP_MS}, cpus=${RUNTIME_CPU_COUNT}, ephemeral=${EPHEMERAL}, ` +
+      `resolution=${desktopWidth}x${desktopHeight}, tier=${MACHINE_TIER}, profile=${desktopEnv.profile}, lowMem=${desktopEnv.lowMem}, ` +
+      `fpsMode=${DEFAULT_FPS_MODE}, quality=${DEFAULT_QUALITY}, rendererLimit=${CHROME_RENDERER_LIMIT}, ` +
+      `agentPolicy=${AGENT_POLICY}, humanPacing=${HUMAN_PACING}, ` +
+      `desktopSleepMs=${DESKTOP_SLEEP_MS}, cpus=${RUNTIME_CPU_COUNT}, memMb=${EFFECTIVE_MEM_MB}, ephemeral=${EPHEMERAL}, ` +
       `dropPrivileges=${Boolean(privilegeDrop?.active)}, desktopUser=${privilegeDrop?.desktopUser || "root"}, ` +
       `hideDock=${desktopEnv.hideDock}, tz=${desktopEnv.effectiveTimezone || desktopEnv.timezone || "default"}(${desktopEnv.tzMode || "auto"}), ` +
       `lang=${desktopEnv.effectiveDesktopLang || desktopEnv.desktopLang || "default"}(${desktopEnv.langMode || "auto"}), proxy=${desktopEnv.proxyRedacted || "none"}, ` +

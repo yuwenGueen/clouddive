@@ -5,7 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { userInfo } from "node:os";
+import { availableParallelism, cpus as osCpus, totalmem as osTotalmem, userInfo } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -47,6 +47,326 @@ const MAX_START_URL_LENGTH = 2048;
 export const DEFAULT_IDLE_TIMEOUT_MS = 1_800_000;
 export const DEFAULT_DESKTOP_SLEEP_MS = 0;
 export const VALID_PROFILES = Object.freeze(["standard", "lite"]);
+export const VALID_MACHINE_TIERS = Object.freeze(["micro", "lite", "standard", "performance"]);
+export const VALID_AGENT_POLICIES = Object.freeze(["standard", "visual-browser", "strict-gui"]);
+export const VALID_HUMAN_PACING_MODES = Object.freeze(["auto", "0", "1"]);
+export const VALID_QUALITIES = Object.freeze(["sd", "hd", "ultra"]);
+export const VALID_FPS_VALUES = Object.freeze(["auto", 20, 30, 60]);
+export const MIN_CHROME_RENDERER_LIMIT = 0;
+export const MAX_CHROME_RENDERER_LIMIT = 16;
+export const DEFAULT_HUMAN_PACING_MIN_MS = 80;
+export const DEFAULT_HUMAN_PACING_MAX_MS = 260;
+
+export const MACHINE_TIER_SPECS = Object.freeze({
+  micro: Object.freeze({
+    tier: "micro",
+    profile: "lite",
+    lowMem: true,
+    resolution: "1280x800",
+    h264Fps: 20,
+    mjpegFps: 10,
+    bitrateKbps: 1800,
+    maxrateKbps: 2400,
+    chromeRendererLimit: 3,
+    desktopSleepMs: "30m",
+  }),
+  lite: Object.freeze({
+    tier: "lite",
+    profile: "lite",
+    lowMem: true,
+    resolution: "1280x800",
+    h264Fps: 20,
+    mjpegFps: 10,
+    bitrateKbps: 2400,
+    maxrateKbps: 3200,
+    chromeRendererLimit: 4,
+    desktopSleepMs: "30m",
+  }),
+  standard: Object.freeze({
+    tier: "standard",
+    profile: "standard",
+    lowMem: false,
+    resolution: "1920x1080",
+    h264Fps: 30,
+    mjpegFps: 12,
+    bitrateKbps: 6000,
+    maxrateKbps: 8000,
+    chromeRendererLimit: 0,
+    desktopSleepMs: "30m",
+  }),
+  performance: Object.freeze({
+    tier: "performance",
+    profile: "standard",
+    lowMem: false,
+    resolution: "1920x1080",
+    h264Fps: 60,
+    mjpegFps: 12,
+    bitrateKbps: 6000,
+    maxrateKbps: 8000,
+    chromeRendererLimit: 0,
+    desktopSleepMs: "30m",
+  }),
+});
+
+export function detectCpuCount() {
+  try {
+    if (typeof availableParallelism === "function") {
+      const n = Number(availableParallelism());
+      if (Number.isInteger(n) && n >= 1) return n;
+    }
+  } catch {}
+  try {
+    const list = osCpus();
+    if (Array.isArray(list) && list.length >= 1) return list.length;
+  } catch {}
+  return 1;
+}
+
+/**
+ * Container-aware effective CPU quota detection.
+ * Prefers explicit CLOUDDIVE_CPUS / CLOUDDIVE_EFFECTIVE_CPUS / CLOUDDIVE_ENTRYPOINT_DETECT_CPUS env,
+ * then Linux cgroup v2/v1 CPU quota, falling back to OS CPU count.
+ */
+export function detectEffectiveCpuCount({
+  env = process.env,
+  cgroupV2Path = "/sys/fs/cgroup/cpu.max",
+  cgroupV1QuotaPath = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us",
+  cgroupV1PeriodPath = "/sys/fs/cgroup/cpu/cpu.cfs_period_us",
+} = {}) {
+  const hostCpus = detectCpuCount();
+  for (const rawVal of [
+    env?.CLOUDDIVE_CPUS,
+    env?.CLOUDDIVE_EFFECTIVE_CPUS,
+    env?.CLOUDDIVE_ENTRYPOINT_DETECT_CPUS,
+  ]) {
+    const envRaw = String(rawVal ?? "").trim();
+    if (!envRaw) continue;
+    if (/^\d{1,3}(?:\.\d+)?$/.test(envRaw)) {
+      const parsed = Number(envRaw);
+      if (Number.isFinite(parsed) && parsed > 0 && parsed <= 128) {
+        return Math.max(1, Math.min(128, Math.ceil(parsed)));
+      }
+    }
+  }
+  try {
+    const v2 = readFileSync(cgroupV2Path, "utf8").trim().split(/\s+/);
+    if (v2.length >= 2 && v2[0] !== "max") {
+      const quota = Number(v2[0]);
+      const period = Number(v2[1]);
+      if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+        return Math.max(1, Math.min(hostCpus, Math.ceil(quota / period)));
+      }
+    }
+  } catch {}
+  try {
+    const quota = Number(readFileSync(cgroupV1QuotaPath, "utf8").trim());
+    const period = Number(readFileSync(cgroupV1PeriodPath, "utf8").trim());
+    if (Number.isFinite(quota) && Number.isFinite(period) && quota > 0 && period > 0) {
+      return Math.max(1, Math.min(hostCpus, Math.ceil(quota / period)));
+    }
+  } catch {}
+  return hostCpus;
+}
+
+/**
+ * Container-aware effective memory (MiB) detection.
+ * Prefers explicit CLOUDDIVE_EFFECTIVE_MEM_MB / CLOUDDIVE_MEM_MB / CLOUDDIVE_ENTRYPOINT_DETECT_MEM_MB env,
+ * then Linux cgroup v2/v1 memory limit, falling back to host total memory.
+ */
+export function detectEffectiveMemMb({
+  env = process.env,
+  cgroupV2Path = "/sys/fs/cgroup/memory.max",
+  cgroupV1Path = "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+} = {}) {
+  for (const rawVal of [
+    env?.CLOUDDIVE_EFFECTIVE_MEM_MB,
+    env?.CLOUDDIVE_MEM_MB,
+    env?.CLOUDDIVE_ENTRYPOINT_DETECT_MEM_MB,
+  ]) {
+    const envRaw = String(rawVal ?? "").trim();
+    if (!envRaw) continue;
+    if (/^\d{3,7}$/.test(envRaw)) {
+      const n = Number(envRaw);
+      if (Number.isSafeInteger(n) && n >= 128) return n;
+    }
+  }
+  let hostMb = 4096;
+  try {
+    const totalBytes = Number(osTotalmem());
+    if (Number.isFinite(totalBytes) && totalBytes > 0) {
+      hostMb = Math.max(128, Math.floor(totalBytes / 1_048_576));
+    }
+  } catch {}
+
+  const ONE_EIB = 1_152_921_504_606_846_976;
+  for (const cgPath of [cgroupV2Path, cgroupV1Path]) {
+    try {
+      const raw = readFileSync(cgPath, "utf8").trim();
+      if (!raw || raw === "max") continue;
+      if (/^\d+$/.test(raw)) {
+        const bytes = Number(raw);
+        if (Number.isFinite(bytes) && bytes > 0 && bytes < ONE_EIB) {
+          const cgMb = Math.floor(bytes / 1_048_576);
+          if (cgMb >= 128) {
+            return Math.min(hostMb, cgMb);
+          }
+        }
+      }
+    } catch {}
+  }
+  return hostMb;
+}
+
+/**
+ * 4-tier hardware auto-adaptation matrix:
+ *   - micro:       cpus <= 2 or mem < 4096 MiB (e.g. 2C4G)
+ *   - lite:        cpus <= 4 or mem < 8192 MiB (e.g. 4C8G)
+ *   - performance: cpus >= 16 and mem >= 16384 MiB
+ *   - standard:    otherwise (e.g. 8C16G)
+ */
+export function classifyMachineTier({ cpus = null, memMb = null, env = process.env } = {}) {
+  const effCpus =
+    cpus !== null && cpus !== undefined && Number.isFinite(Number(cpus)) && Number(cpus) >= 1
+      ? Math.max(1, Math.ceil(Number(cpus)))
+      : detectEffectiveCpuCount({ env });
+  const effMemMb =
+    memMb !== null && memMb !== undefined && Number.isFinite(Number(memMb)) && Number(memMb) >= 128
+      ? Math.floor(Number(memMb))
+      : detectEffectiveMemMb({ env });
+
+  if (effCpus <= 2 || effMemMb < 4096) return MACHINE_TIER_SPECS.micro;
+  if (effCpus <= 4 || effMemMb < 8192) return MACHINE_TIER_SPECS.lite;
+  if (effCpus >= 16 && effMemMb >= 16384) return MACHINE_TIER_SPECS.performance;
+  return MACHINE_TIER_SPECS.standard;
+}
+
+export function parseFpsSetting(raw) {
+  if (raw === undefined || raw === null || raw === false) {
+    return { fpsMode: "auto", valid: true, warning: null };
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (!s || s === "auto" || s === "default") {
+    return { fpsMode: "auto", valid: true, warning: null };
+  }
+  if (s === "20" || s === "30" || s === "60") {
+    return { fpsMode: Number(s), valid: true, warning: null };
+  }
+  return {
+    fpsMode: "auto",
+    valid: false,
+    warning: "Invalid CLOUDDIVE_FPS value (use auto, 20, 30, or 60); defaulting to auto.",
+  };
+}
+
+export function parseQualitySetting(raw) {
+  if (raw === undefined || raw === null || raw === false) {
+    return { quality: "hd", valid: true, warning: null };
+  }
+  const s = String(raw).trim().toLowerCase();
+  if (!s || s === "hd" || s === "auto" || s === "default") {
+    return { quality: "hd", valid: true, warning: null };
+  }
+  if (s === "sd" || s === "ultra") {
+    return { quality: s, valid: true, warning: null };
+  }
+  return {
+    quality: "hd",
+    valid: false,
+    warning: "Invalid CLOUDDIVE_QUALITY value (use sd, hd, or ultra); defaulting to hd.",
+  };
+}
+
+export function parseAgentPolicySetting(raw) {
+  if (raw === undefined || raw === null || raw === false) {
+    return { agentPolicy: "standard", valid: true, warning: null };
+  }
+  const norm = String(raw).trim().toLowerCase().replace(/_/g, "-");
+  if (!norm || norm === "standard" || norm === "default") {
+    return { agentPolicy: "standard", valid: true, warning: null };
+  }
+  if (norm === "visual-browser" || norm === "strict-gui") {
+    return { agentPolicy: norm, valid: true, warning: null };
+  }
+  return {
+    agentPolicy: "standard",
+    valid: false,
+    warning: "Invalid CLOUDDIVE_AGENT_POLICY value (use standard, visual-browser, or strict-gui); defaulting to standard.",
+  };
+}
+
+export function parseHumanPacingSetting(raw, agentPolicy = "standard") {
+  const autoEnabled = agentPolicy === "visual-browser" || agentPolicy === "strict-gui";
+  if (raw === undefined || raw === null) {
+    return { mode: "auto", enabled: autoEnabled, valid: true, warning: null };
+  }
+  if (typeof raw === "boolean") {
+    return { mode: raw ? "1" : "0", enabled: raw, valid: true, warning: null };
+  }
+  const norm = String(raw).trim().toLowerCase();
+  if (!norm || norm === "auto") {
+    return { mode: "auto", enabled: autoEnabled, valid: true, warning: null };
+  }
+  if (TRUTHY_VALUES.has(norm)) {
+    return { mode: "1", enabled: true, valid: true, warning: null };
+  }
+  if (FALSY_VALUES.has(norm)) {
+    return { mode: "0", enabled: false, valid: true, warning: null };
+  }
+  return {
+    mode: "auto",
+    enabled: autoEnabled,
+    valid: false,
+    warning: "Invalid CLOUDDIVE_HUMAN_PACING value (use auto, 0, or 1); defaulting to auto.",
+  };
+}
+
+export function parseHumanPacingDelayRange(env = process.env) {
+  const src = env || {};
+  const parseBound = (val, fallback) => {
+    if (val === undefined || val === null || String(val).trim() === "") return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return Math.min(2000, Math.floor(n));
+  };
+  const minMs = parseBound(src.CLOUDDIVE_HUMAN_PACING_MIN_MS, DEFAULT_HUMAN_PACING_MIN_MS);
+  const rawMax = parseBound(src.CLOUDDIVE_HUMAN_PACING_MAX_MS, DEFAULT_HUMAN_PACING_MAX_MS);
+  const maxMs = Math.max(minMs, rawMax);
+  return { minMs, maxMs };
+}
+
+export function parseChromeRendererLimit(raw, { lowMem = false, machineTier = "standard" } = {}) {
+  const autoLimit = lowMem ? (machineTier === "micro" ? 3 : 4) : 0;
+  if (raw === undefined || raw === null || raw === false) {
+    return { chromeRendererLimit: autoLimit, source: "auto", valid: true, warning: null };
+  }
+  if (typeof raw === "number") {
+    if (Number.isInteger(raw) && raw >= MIN_CHROME_RENDERER_LIMIT && raw <= MAX_CHROME_RENDERER_LIMIT) {
+      return { chromeRendererLimit: raw, source: "explicit", valid: true, warning: null };
+    }
+    return {
+      chromeRendererLimit: autoLimit,
+      source: "auto",
+      valid: false,
+      warning: `Invalid CLOUDDIVE_CHROME_RENDERER_LIMIT value (use 0 for unlimited or integer 1..${MAX_CHROME_RENDERER_LIMIT}); defaulting to auto.`,
+    };
+  }
+  const norm = String(raw).trim().toLowerCase();
+  if (!norm || norm === "auto") {
+    return { chromeRendererLimit: autoLimit, source: "auto", valid: true, warning: null };
+  }
+  if (/^\d{1,2}$/.test(norm)) {
+    const n = Number(norm);
+    if (Number.isInteger(n) && n >= MIN_CHROME_RENDERER_LIMIT && n <= MAX_CHROME_RENDERER_LIMIT) {
+      return { chromeRendererLimit: n, source: "explicit", valid: true, warning: null };
+    }
+  }
+  return {
+    chromeRendererLimit: autoLimit,
+    source: "auto",
+    valid: false,
+    warning: `Invalid CLOUDDIVE_CHROME_RENDERER_LIMIT value (use 0 for unlimited or integer 1..${MAX_CHROME_RENDERER_LIMIT}); defaulting to auto.`,
+  };
+}
 export const VALID_REGIONS = Object.freeze(["auto", "global", "cn"]);
 export const VALID_VIEWER_LANGS = Object.freeze(["auto", "zh", "en"]);
 export const SUPPORTED_SYSTEM_LOCALES = Object.freeze([
@@ -998,8 +1318,28 @@ function deriveDefaultLiveVoiceLang(effectiveDesktopLang, preferChinese) {
 
 export function resolveDesktopEnv(env = process.env) {
   const src = env || {};
+  const effectiveCpus = detectEffectiveCpuCount({ env: src });
+  const effectiveMemMb = detectEffectiveMemMb({ env: src });
+  const rawTier = String(src.CLOUDDIVE_MACHINE_TIER ?? src.DESK_MACHINE_TIER ?? "").trim().toLowerCase();
+  const tierSpec = VALID_MACHINE_TIERS.includes(rawTier)
+    ? MACHINE_TIER_SPECS[rawTier]
+    : classifyMachineTier({ cpus: effectiveCpus, memMb: effectiveMemMb });
+  const machineTier = tierSpec.tier;
+
   const ephemeral = parseEphemeralFlag(src.CLOUDDIVE_EPHEMERAL);
-  const profileInfo = parseProfileSetting(src.CLOUDDIVE_PROFILE, src.CLOUDDIVE_LOW_MEM);
+  const rawProfileVal = String(src.CLOUDDIVE_PROFILE ?? "").trim().toLowerCase();
+  const profileInfo =
+    rawProfileVal === "auto"
+      ? { profile: tierSpec.profile, lowMem: tierSpec.lowMem || parseTruthyFlag(src.CLOUDDIVE_LOW_MEM, false), warning: null }
+      : parseProfileSetting(src.CLOUDDIVE_PROFILE, src.CLOUDDIVE_LOW_MEM);
+  const fpsInfo = parseFpsSetting(src.CLOUDDIVE_FPS ?? src.CLOUDDIVE_FPS_MODE);
+  const qualityInfo = parseQualitySetting(src.CLOUDDIVE_QUALITY);
+  const agentPolicyInfo = parseAgentPolicySetting(src.CLOUDDIVE_AGENT_POLICY);
+  const humanPacingInfo = parseHumanPacingSetting(src.CLOUDDIVE_HUMAN_PACING, agentPolicyInfo.agentPolicy);
+  const chromeRendererLimitInfo = parseChromeRendererLimit(
+    src.CLOUDDIVE_CHROME_RENDERER_LIMIT ?? src.DESK_CHROME_RENDERER_LIMIT,
+    { lowMem: profileInfo.lowMem, machineTier },
+  );
   const regionInfo = parseRegionSetting(src.CLOUDDIVE_REGION);
   const viewerLangInfo = parseViewerLangSetting(src.CLOUDDIVE_VIEWER_LANG);
   const desktopSleepInfo = parseDesktopSleepSetting(src.CLOUDDIVE_DESKTOP_SLEEP_MS);
@@ -1031,6 +1371,11 @@ export function resolveDesktopEnv(env = process.env) {
   const warnings = [...privilegeSpec.warnings];
   for (const item of [
     profileInfo,
+    fpsInfo,
+    qualityInfo,
+    agentPolicyInfo,
+    humanPacingInfo,
+    chromeRendererLimitInfo,
     regionInfo,
     viewerLangInfo,
     desktopSleepInfo,
@@ -1099,6 +1444,16 @@ export function resolveDesktopEnv(env = process.env) {
     ephemeral,
     profile: profileInfo.profile,
     lowMem: profileInfo.lowMem,
+    machineTier,
+    effectiveCpus,
+    effectiveMemMb,
+    fpsMode: fpsInfo.fpsMode,
+    quality: qualityInfo.quality,
+    agentPolicy: agentPolicyInfo.agentPolicy,
+    humanPacing: humanPacingInfo.enabled,
+    humanPacingMode: humanPacingInfo.mode,
+    chromeRendererLimit: chromeRendererLimitInfo.chromeRendererLimit,
+    chromeRendererLimitSource: chromeRendererLimitInfo.source,
     region: regionInfo.region,
     effectiveRegion,
     desktopSleepMs: desktopSleepInfo.desktopSleepMs,
@@ -1149,6 +1504,14 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     ephemeral: Boolean(resolved.ephemeral),
     profile: resolved.profile || "standard",
     lowMem: Boolean(resolved.lowMem),
+    machineTier: resolved.machineTier || "standard",
+    effectiveMemMb: Number(resolved.effectiveMemMb) || 0,
+    chromeRendererLimit: Number(resolved.chromeRendererLimit) || 0,
+    fpsMode: resolved.fpsMode ?? "auto",
+    quality: resolved.quality || "hd",
+    agentPolicy: resolved.agentPolicy || "standard",
+    humanPacing: Boolean(resolved.humanPacing),
+    humanPacingMode: resolved.humanPacingMode || "auto",
     region: resolved.region || "auto",
     effectiveRegion: resolved.effectiveRegion || "global",
     maxBitrateKbps: Number(resolved.maxBitrateKbps) || 0,
@@ -1284,6 +1647,14 @@ function runCli(argv) {
       ["DESK_EPHEMERAL", resolved.ephemeral ? "1" : "0"],
       ["DESK_PROFILE", resolved.profile || "standard"],
       ["DESK_LOW_MEM", resolved.lowMem ? "1" : "0"],
+      ["DESK_MACHINE_TIER", resolved.machineTier || "standard"],
+      ["DESK_EFFECTIVE_MEM_MB", String(resolved.effectiveMemMb || 0)],
+      ["DESK_CHROME_RENDERER_LIMIT", String(resolved.chromeRendererLimit || 0)],
+      ["DESK_FPS", String(resolved.fpsMode ?? "auto")],
+      ["DESK_QUALITY", resolved.quality || "hd"],
+      ["DESK_AGENT_POLICY", resolved.agentPolicy || "standard"],
+      ["DESK_HUMAN_PACING", resolved.humanPacing ? "1" : "0"],
+      ["DESK_HUMAN_PACING_MODE", resolved.humanPacingMode || "auto"],
       ["DESK_REGION", resolved.region || "auto"],
       ["DESK_EFFECTIVE_REGION", resolved.effectiveRegion || "global"],
       ["DESK_SLEEP_MS", String(resolved.desktopSleepMs || 0)],

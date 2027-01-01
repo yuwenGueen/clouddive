@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CloudDive single-node standalone Docker deployment helper.
-# Usage: ./docker/deploy.sh [up|down|restart|status|viewer|update|logs|connect] [options]
+# Usage: ./docker/deploy.sh [up|down|restart|status|viewer|rotate-token|update|logs|connect] [options]
 
 set -euo pipefail
 
@@ -11,7 +11,14 @@ COMPOSE_FILE="${CLOUDDIVE_COMPOSE_FILE:-${REPO_ROOT}/docker-compose.yml}"
 CMD="up"
 CMD_SET=0
 MIRROR=""
+NAME_OPT=""
 PROFILE_OPT=""
+RESOLUTION_OPT=""
+FPS_OPT=""
+QUALITY_OPT=""
+POLICY_OPT=""
+BITRATE_OPT=""
+CONFIG_FILE_OPT=""
 REGION_OPT=""
 LANG_OPT=""
 TZ_OPT=""
@@ -19,6 +26,8 @@ SEARCH_OPT=""
 PORT_OPT=""
 TAG_OPT=""
 PUBLIC_URL_OPT=""
+SET_TOKEN_OPT=""
+SHOW_TOKEN=0
 ENV_FILE="${REPO_ROOT}/.env"
 INIT_ONLY=0
 EXTRA_ARGS=()
@@ -28,18 +37,26 @@ usage() {
 Usage: ./docker/deploy.sh [command] [options]
 
 Commands (default: up):
-  up        Initialize .env (if missing), pull/start container, wait for /health, print Viewer URL
-  down      Stop container and keep /workspace volume intact
-  restart   Restart container and wait for /health
-  status    Query /health and print version, profile, sleep state, and services
-  viewer    Mint a 30-minute signed Viewer URL
-  update    Pull latest image and recreate container
-  logs      Follow container logs
-  connect   Print `clouddive init --backend docker` connect instructions (token redacted)
+  up            Initialize .env (if missing), pull/start container, wait for /health, print Viewer URL
+  down          Stop container and keep /workspace volume intact
+  restart       Restart container and wait for /health
+  status        Query /health and print version, tier, profile, sleep state, and services
+  viewer        Mint a 30-minute signed Viewer URL
+  rotate-token  Zero-downtime hot-rotate CLOUDDIVE_API_TOKEN (syncs 0600 .env & invalidates old sessions)
+  update        Pull latest image and recreate container
+  logs          Follow container logs
+  connect       Print `clouddive init --backend docker` connect instructions (token redacted)
 
 Options:
+  --name <container>       Container & compose project name (for multi-instance isolation, default: clouddive)
   --mirror github|cnb      Image registry mirror (default: github)
-  --profile standard|lite  Resource preset (default: auto-detect by CPU/RAM)
+  --profile standard|lite  Resource preset (default: auto-detect 4-tier by CPU/RAM)
+  --resolution <spec>      Desktop resolution: auto, default, or even WxH (640..3840 x 480..2160)
+  --fps <auto|20|30|60>    Default H.264 stream FPS mode (default: auto)
+  --quality <sd|hd|ultra>  Default stream quality preset (default: hd)
+  --policy <mode>          Agent policy: standard, visual-browser, or strict-gui (default: standard)
+  --bitrate <kbps>         Optional H.264 max bitrate cap in kbps (0=auto or 400..50000)
+  --config-file <path>     Host config.env file to mount read-only at /etc/clouddive/config.env
   --region global|cn       Region preset: global (Google/EN/UTC, default) or cn (Baidu/ZH/Shanghai)
   --lang <lang>            Desktop & Chrome language (e.g. en, zh, zh-TW, ja, ko, fr, de, es, auto)
   --tz <timezone>          IANA timezone (e.g. UTC, Asia/Shanghai, Asia/Tokyo, auto)
@@ -48,6 +65,8 @@ Options:
   --tag <tag>              Image tag (default: latest, e.g. v1.0.0)
   --url <https_url>        Public HTTPS URL behind reverse proxy (saved to .env)
   --env-file <path>        Path to .env file (default: ./.env)
+  --set <new_token>        With `rotate-token`: set an explicit new token (min 16 chars)
+  --show                   With `rotate-token`: print the new plaintext token once
   --init-only              With `up`: write/update .env only without starting Docker
   -h, --help               Show this help
 EOF
@@ -55,7 +74,7 @@ EOF
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    up|down|restart|status|viewer|update|logs|connect)
+    up|down|restart|status|viewer|rotate-token|update|logs|connect)
       if [ "$CMD_SET" -eq 0 ]; then
         CMD="$1"
         CMD_SET=1
@@ -63,6 +82,11 @@ while [ "$#" -gt 0 ]; do
         EXTRA_ARGS+=("$1")
       fi
       shift
+      ;;
+    --name)
+      [ "$#" -ge 2 ] || { echo "Error: --name requires a container name" >&2; exit 2; }
+      NAME_OPT="$2"
+      shift 2
       ;;
     --mirror)
       [ "$#" -ge 2 ] || { echo "Error: --mirror requires github or cnb" >&2; exit 2; }
@@ -72,6 +96,36 @@ while [ "$#" -gt 0 ]; do
     --profile)
       [ "$#" -ge 2 ] || { echo "Error: --profile requires standard or lite" >&2; exit 2; }
       PROFILE_OPT="$2"
+      shift 2
+      ;;
+    --resolution)
+      [ "$#" -ge 2 ] || { echo "Error: --resolution requires auto, default, or WxH" >&2; exit 2; }
+      RESOLUTION_OPT="$2"
+      shift 2
+      ;;
+    --fps)
+      [ "$#" -ge 2 ] || { echo "Error: --fps requires auto, 20, 30, or 60" >&2; exit 2; }
+      FPS_OPT="$2"
+      shift 2
+      ;;
+    --quality)
+      [ "$#" -ge 2 ] || { echo "Error: --quality requires sd, hd, or ultra" >&2; exit 2; }
+      QUALITY_OPT="$2"
+      shift 2
+      ;;
+    --policy)
+      [ "$#" -ge 2 ] || { echo "Error: --policy requires standard, visual-browser, or strict-gui" >&2; exit 2; }
+      POLICY_OPT="$2"
+      shift 2
+      ;;
+    --bitrate)
+      [ "$#" -ge 2 ] || { echo "Error: --bitrate requires 0 or integer 400..50000" >&2; exit 2; }
+      BITRATE_OPT="$2"
+      shift 2
+      ;;
+    --config-file)
+      [ "$#" -ge 2 ] || { echo "Error: --config-file requires a file path" >&2; exit 2; }
+      CONFIG_FILE_OPT="$2"
       shift 2
       ;;
     --region)
@@ -114,6 +168,19 @@ while [ "$#" -gt 0 ]; do
       ENV_FILE="$2"
       shift 2
       ;;
+    --set)
+      [ "$#" -ge 2 ] || { echo "Error: --set requires a token value" >&2; exit 2; }
+      SET_TOKEN_OPT="$2"
+      shift 2
+      ;;
+    --set=*)
+      SET_TOKEN_OPT="${1#--set=}"
+      shift
+      ;;
+    --show)
+      SHOW_TOKEN=1
+      shift
+      ;;
     --init-only)
       INIT_ONLY=1
       shift
@@ -130,6 +197,12 @@ while [ "$#" -gt 0 ]; do
 done
 
 validate_options() {
+  if [ -n "$NAME_OPT" ]; then
+    if ! [[ "$NAME_OPT" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$ ]]; then
+      echo "Error: invalid --name '${NAME_OPT}' (use 1..63 chars of A-Z, a-z, 0-9, _, ., -)." >&2
+      exit 2
+    fi
+  fi
   if [ -n "$MIRROR" ]; then
     case "$MIRROR" in
       github|cnb) ;;
@@ -141,6 +214,73 @@ validate_options() {
       standard|lite) ;;
       *) echo "Error: invalid --profile '${PROFILE_OPT}' (use standard or lite)." >&2; exit 2 ;;
     esac
+  fi
+  if [ -n "$RESOLUTION_OPT" ]; then
+    local r_low
+    r_low="$(printf '%s' "$RESOLUTION_OPT" | tr '[:upper:]' '[:lower:]')"
+    case "$r_low" in
+      auto|default)
+        RESOLUTION_OPT="$r_low"
+        ;;
+      *)
+        if [[ "$r_low" =~ ^([0-9]{3,4})x([0-9]{3,4})$ ]]; then
+          local rw="${BASH_REMATCH[1]}"
+          local rh="${BASH_REMATCH[2]}"
+          if [ "$rw" -lt 640 ] || [ "$rw" -gt 3840 ] || [ "$rh" -lt 480 ] || [ "$rh" -gt 2160 ] || [ $((rw % 2)) -ne 0 ] || [ $((rh % 2)) -ne 0 ]; then
+            echo "Error: invalid --resolution '${RESOLUTION_OPT}' (even WxH within 640..3840 x 480..2160)." >&2
+            exit 2
+          fi
+          RESOLUTION_OPT="${rw}x${rh}"
+        else
+          echo "Error: invalid --resolution '${RESOLUTION_OPT}' (use auto, default, or even WxH like 1920x1080)." >&2
+          exit 2
+        fi
+        ;;
+    esac
+  fi
+  if [ -n "$FPS_OPT" ]; then
+    local f_low
+    f_low="$(printf '%s' "$FPS_OPT" | tr '[:upper:]' '[:lower:]')"
+    case "$f_low" in
+      auto|20|30|60) FPS_OPT="$f_low" ;;
+      *) echo "Error: invalid --fps '${FPS_OPT}' (use auto, 20, 30, or 60)." >&2; exit 2 ;;
+    esac
+  fi
+  if [ -n "$QUALITY_OPT" ]; then
+    local q_low
+    q_low="$(printf '%s' "$QUALITY_OPT" | tr '[:upper:]' '[:lower:]')"
+    case "$q_low" in
+      sd|hd|ultra) QUALITY_OPT="$q_low" ;;
+      *) echo "Error: invalid --quality '${QUALITY_OPT}' (use sd, hd, or ultra)." >&2; exit 2 ;;
+    esac
+  fi
+  if [ -n "$POLICY_OPT" ]; then
+    local p_low
+    p_low="$(printf '%s' "$POLICY_OPT" | tr '[:upper:]' '[:lower:]')"
+    case "$p_low" in
+      standard|visual-browser|strict-gui) POLICY_OPT="$p_low" ;;
+      *) echo "Error: invalid --policy '${POLICY_OPT}' (use standard, visual-browser, or strict-gui)." >&2; exit 2 ;;
+    esac
+  fi
+  if [ -n "$BITRATE_OPT" ]; then
+    if ! [[ "$BITRATE_OPT" =~ ^[0-9]+$ ]] || { [ "$BITRATE_OPT" -ne 0 ] && { [ "$BITRATE_OPT" -lt 400 ] || [ "$BITRATE_OPT" -gt 50000 ]; }; }; then
+      echo "Error: invalid --bitrate '${BITRATE_OPT}' (use 0 for auto or integer 400..50000)." >&2
+      exit 2
+    fi
+  fi
+  if [ -n "$CONFIG_FILE_OPT" ]; then
+    if [[ "$CONFIG_FILE_OPT" =~ [[:cntrl:]] ]]; then
+      echo "Error: invalid --config-file path." >&2
+      exit 2
+    fi
+    if [ ! -f "$CONFIG_FILE_OPT" ] || [ ! -r "$CONFIG_FILE_OPT" ]; then
+      echo "Error: --config-file '${CONFIG_FILE_OPT}' does not exist or is not readable." >&2
+      exit 2
+    fi
+    local cfg_dir cfg_base
+    cfg_dir="$(cd -- "$(dirname -- "$CONFIG_FILE_OPT")" && pwd -P)"
+    cfg_base="$(basename -- "$CONFIG_FILE_OPT")"
+    CONFIG_FILE_OPT="${cfg_dir}/${cfg_base}"
   fi
   if [ -n "$REGION_OPT" ]; then
     case "$REGION_OPT" in
@@ -193,6 +333,12 @@ validate_options() {
         ;;
     esac
     PUBLIC_URL_OPT="${PUBLIC_URL_OPT%/}"
+  fi
+  if [ -n "$SET_TOKEN_OPT" ]; then
+    if [ "${#SET_TOKEN_OPT}" -lt 16 ] || [ "${#SET_TOKEN_OPT}" -gt 256 ] || [[ "$SET_TOKEN_OPT" =~ [[:space:][:cntrl:]] ]]; then
+      echo "Error: --set token must be 16..256 chars with no whitespace or control characters." >&2
+      exit 2
+    fi
   fi
 }
 
@@ -320,18 +466,25 @@ ensure_env_file() {
   env_dir="$(dirname "$ENV_FILE")"
   mkdir -p "$env_dir"
 
-  local created=0
   if [ ! -f "$ENV_FILE" ]; then
-    created=1
-    local host_cpus host_mem_mb auto_profile mem_limit shm_size cpu_limit image_ref token_val port_val tag_val mirror_val region_val tz_val lang_val search_val
+    local host_cpus host_mem_mb auto_tier auto_profile mem_limit shm_size cpu_limit image_ref token_val port_val tag_val mirror_val region_val tz_val lang_val search_val
     host_cpus="$(detect_host_cpus)"
     host_mem_mb="$(detect_host_mem_mb)"
+    if [ "$host_cpus" -le 2 ] || [ "$host_mem_mb" -lt 4096 ]; then
+      auto_tier="micro"
+      auto_profile="lite"
+    elif [ "$host_cpus" -le 4 ] || [ "$host_mem_mb" -lt 8192 ]; then
+      auto_tier="lite"
+      auto_profile="lite"
+    elif [ "$host_cpus" -ge 16 ] && [ "$host_mem_mb" -ge 16384 ]; then
+      auto_tier="performance"
+      auto_profile="standard"
+    else
+      auto_tier="standard"
+      auto_profile="standard"
+    fi
     if [ -n "$PROFILE_OPT" ]; then
       auto_profile="$PROFILE_OPT"
-    elif [ "$host_cpus" -le 4 ] || [ "$host_mem_mb" -lt 6144 ]; then
-      auto_profile="lite"
-    else
-      auto_profile="standard"
     fi
 
     if [ "$auto_profile" = "lite" ]; then
@@ -360,7 +513,28 @@ ensure_env_file() {
       echo "# CloudDive standalone Docker config (chmod 600 — keep private)"
       echo "CLOUDDIVE_API_TOKEN=${token_val}"
       echo "CLOUDDIVE_IMAGE=${image_ref}"
+      if [ -n "$NAME_OPT" ]; then
+        echo "CLOUDDIVE_CONTAINER_NAME=${NAME_OPT}"
+      fi
       echo "CLOUDDIVE_PROFILE=${auto_profile}"
+      if [ -n "$RESOLUTION_OPT" ]; then
+        echo "CLOUDDIVE_RESOLUTION=${RESOLUTION_OPT}"
+      fi
+      if [ -n "$FPS_OPT" ]; then
+        echo "CLOUDDIVE_FPS=${FPS_OPT}"
+      fi
+      if [ -n "$QUALITY_OPT" ]; then
+        echo "CLOUDDIVE_QUALITY=${QUALITY_OPT}"
+      fi
+      if [ -n "$POLICY_OPT" ]; then
+        echo "CLOUDDIVE_AGENT_POLICY=${POLICY_OPT}"
+      fi
+      if [ -n "$BITRATE_OPT" ]; then
+        echo "CLOUDDIVE_MAX_BITRATE_KBPS=${BITRATE_OPT}"
+      fi
+      if [ -n "$CONFIG_FILE_OPT" ]; then
+        echo "CLOUDDIVE_CONFIG_FILE=${CONFIG_FILE_OPT}"
+      fi
       echo "CLOUDDIVE_REGION=${region_val}"
       echo "CLOUDDIVE_SEARCH_ENGINE=${search_val}"
       echo "CLOUDDIVE_DESKTOP_SLEEP_MS=30m"
@@ -377,7 +551,7 @@ ensure_env_file() {
     } > "${ENV_FILE}.tmp.$$"
     chmod 600 "${ENV_FILE}.tmp.$$"
     mv -f "${ENV_FILE}.tmp.$$" "$ENV_FILE"
-    echo "Initialized ${ENV_FILE} (chmod 600 | host=${host_cpus}C/${host_mem_mb}MiB | profile=${auto_profile} | region=${region_val} | mem=${mem_limit} | shm=${shm_size} | token=$(mask_token "$token_val"))."
+    echo "Initialized ${ENV_FILE} (chmod 600 | host=${host_cpus}C/${host_mem_mb}MiB | tier=${auto_tier} | profile=${auto_profile} | region=${region_val} | mem=${mem_limit} | shm=${shm_size} | token=$(mask_token "$token_val"))."
   else
     chmod 600 "$ENV_FILE" 2>/dev/null || true
     local existing_token
@@ -386,6 +560,9 @@ ensure_env_file() {
       existing_token="$(generate_token)"
       set_env_val "$ENV_FILE" CLOUDDIVE_API_TOKEN "$existing_token"
       echo "Generated new CLOUDDIVE_API_TOKEN in ${ENV_FILE} ($(mask_token "$existing_token"))."
+    fi
+    if [ -n "$NAME_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_CONTAINER_NAME "$NAME_OPT"
     fi
     if [ -n "$MIRROR" ] || [ -n "$TAG_OPT" ]; then
       local cur_img cur_mirror cur_tag
@@ -416,6 +593,24 @@ ensure_env_file() {
         set_env_val "$ENV_FILE" CLOUDDIVE_SHM_SIZE "1gb"
       fi
     fi
+    if [ -n "$RESOLUTION_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_RESOLUTION "$RESOLUTION_OPT"
+    fi
+    if [ -n "$FPS_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_FPS "$FPS_OPT"
+    fi
+    if [ -n "$QUALITY_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_QUALITY "$QUALITY_OPT"
+    fi
+    if [ -n "$POLICY_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_AGENT_POLICY "$POLICY_OPT"
+    fi
+    if [ -n "$BITRATE_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_MAX_BITRATE_KBPS "$BITRATE_OPT"
+    fi
+    if [ -n "$CONFIG_FILE_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_CONFIG_FILE "$CONFIG_FILE_OPT"
+    fi
     if [ -n "$REGION_OPT" ]; then
       set_env_val "$ENV_FILE" CLOUDDIVE_REGION "$REGION_OPT"
     fi
@@ -438,19 +633,61 @@ ensure_env_file() {
   return 0
 }
 
-run_compose() {
-  if [ -n "${CLOUDDIVE_DOCKER_COMPOSE_BIN:-}" ]; then
-    "${CLOUDDIVE_DOCKER_COMPOSE_BIN}" --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
-    return
+get_container_name() {
+  local n="${NAME_OPT:-}"
+  if [ -z "$n" ]; then
+    n="$(read_env_val "$ENV_FILE" CLOUDDIVE_CONTAINER_NAME)"
   fi
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+  printf '%s' "${n:-clouddive}"
+}
+
+get_config_file_host() {
+  local c="${CONFIG_FILE_OPT:-}"
+  if [ -z "$c" ]; then
+    c="$(read_env_val "$ENV_FILE" CLOUDDIVE_CONFIG_FILE)"
+  fi
+  printf '%s' "$c"
+}
+
+run_compose() {
+  local -a compose_args=()
+  local cname
+  cname="$(get_container_name)"
+  if [ -n "$cname" ] && [ "$cname" != "clouddive" ]; then
+    compose_args+=(-p "$cname")
+  fi
+  compose_args+=(--env-file "$ENV_FILE" -f "$COMPOSE_FILE")
+
+  local cfg_host override_file=""
+  cfg_host="$(get_config_file_host)"
+  if [ -n "$cfg_host" ] && [ -f "$cfg_host" ]; then
+    override_file="$(mktemp "${TMPDIR:-/tmp}/clouddive-compose-cfg.XXXXXX")"
+    local escaped_host="${cfg_host//\"/\\\"}"
+    cat > "$override_file" <<EOF
+services:
+  clouddive:
+    environment:
+      CLOUDDIVE_CONFIG_FILE: "/etc/clouddive/config.env"
+    volumes:
+      - "${escaped_host}:/etc/clouddive/config.env:ro"
+EOF
+    compose_args+=(-f "$override_file")
+  fi
+
+  local rc=0
+  if [ -n "${CLOUDDIVE_DOCKER_COMPOSE_BIN:-}" ]; then
+    "${CLOUDDIVE_DOCKER_COMPOSE_BIN}" "${compose_args[@]}" "$@" || rc=$?
+  elif command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    docker compose "${compose_args[@]}" "$@" || rc=$?
   elif command -v docker-compose >/dev/null 2>&1; then
-    docker-compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+    docker-compose "${compose_args[@]}" "$@" || rc=$?
   else
+    [ -n "$override_file" ] && rm -f "$override_file"
     echo "Error: Docker Compose not found. Install Docker Engine + Compose v2 first." >&2
     exit 1
   fi
+  [ -n "$override_file" ] && rm -f "$override_file"
+  return "$rc"
 }
 
 get_port() {
@@ -472,6 +709,20 @@ get_base_url() {
   else
     printf 'http://127.0.0.1:%s' "$(get_port)"
   fi
+}
+
+join_viewer_url() {
+  local base_url="$1"
+  local vpath="$2"
+  if [[ "$base_url" =~ ^(https?://[^/]+)(/.*)$ ]]; then
+    local _origin="${BASH_REMATCH[1]}"
+    local _bpath="${BASH_REMATCH[2]}"
+    if [ "$vpath" = "$_bpath" ] || [[ "$vpath" == "${_bpath}/"* ]]; then
+      printf '%s%s' "$_origin" "$vpath"
+      return 0
+    fi
+  fi
+  printf '%s%s' "$base_url" "$vpath"
 }
 
 wait_healthy() {
@@ -517,15 +768,93 @@ mint_viewer_url() {
     echo "Error: failed to parse viewerPath from /viewer-ticket response." >&2
     return 1
   fi
-  if [[ "$base_url" =~ ^(https?://[^/]+)(/.*)$ ]]; then
-    local _origin="${BASH_REMATCH[1]}"
-    local _bpath="${BASH_REMATCH[2]}"
-    if [ "$vpath" = "$_bpath" ] || [[ "$vpath" == "${_bpath}/"* ]]; then
-      printf '%s%s' "$_origin" "$vpath"
-      return 0
+  join_viewer_url "$base_url" "$vpath"
+}
+
+rotate_token_live() {
+  if [ ! -f "$ENV_FILE" ]; then
+    echo "Error: ${ENV_FILE} not found. Run './docker/deploy.sh up' first." >&2
+    exit 1
+  fi
+  local port base_url cur_token
+  port="$(get_port)"
+  base_url="$(get_base_url)"
+  cur_token="$(read_env_val "$ENV_FILE" CLOUDDIVE_API_TOKEN)"
+  if [ -z "$cur_token" ]; then
+    echo "Error: CLOUDDIVE_API_TOKEN not found in ${ENV_FILE}." >&2
+    exit 1
+  fi
+
+  local payload="{}"
+  if [ -n "$SET_TOKEN_OPT" ]; then
+    if command -v node >/dev/null 2>&1; then
+      payload="$(node -e 'process.stdout.write(JSON.stringify({newToken: process.argv[1]}))' "$SET_TOKEN_OPT")"
+    elif command -v python3 >/dev/null 2>&1; then
+      payload="$(python3 -c 'import json,sys; print(json.dumps({"newToken": sys.argv[1]}), end="")' "$SET_TOKEN_OPT")"
+    else
+      local esc="${SET_TOKEN_OPT//\\/\\\\}"
+      esc="${esc//\"/\\\"}"
+      payload="{\"newToken\":\"${esc}\"}"
     fi
   fi
-  printf '%s%s' "$base_url" "$vpath"
+
+  local cur_esc="${cur_token//\\/\\\\}"
+  cur_esc="${cur_esc//\"/\\\"}"
+  local resp=""
+  if ! resp="$(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$cur_esc" | \
+    curl --noproxy '*' -fsS -X POST -K - --data-binary "$payload" "http://127.0.0.1:${port}/auth/rotate-token")"; then
+    unset cur_token cur_esc payload
+    echo "Error: POST http://127.0.0.1:${port}/auth/rotate-token failed. If the container token drifted from ${ENV_FILE}, run 'docker exec $(get_container_name) clouddive-rotate-token --show' and update ${ENV_FILE}." >&2
+    exit 1
+  fi
+  unset cur_token cur_esc payload
+
+  local new_token="" vpath="" epoch="" rotated_at=""
+  if command -v node >/dev/null 2>&1; then
+    while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
+      case "$_k" in
+        newToken) new_token="$_v" ;;
+        viewerPath) vpath="$_v" ;;
+        tokenEpoch) epoch="$_v" ;;
+        rotatedAt) rotated_at="$_v" ;;
+      esac
+    done < <(node -e '
+      const d = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      for (const k of ["newToken", "viewerPath", "tokenEpoch", "rotatedAt"]) {
+        process.stdout.write(k + "\0" + (d[k] !== undefined && d[k] !== null ? String(d[k]) : "") + "\0");
+      }
+    ' <<< "$resp")
+  elif command -v python3 >/dev/null 2>&1; then
+    while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
+      case "$_k" in
+        newToken) new_token="$_v" ;;
+        viewerPath) vpath="$_v" ;;
+        tokenEpoch) epoch="$_v" ;;
+        rotatedAt) rotated_at="$_v" ;;
+      esac
+    done < <(python3 -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+for k in ("newToken", "viewerPath", "tokenEpoch", "rotatedAt"):
+    v = "" if d.get(k) is None else str(d.get(k))
+    sys.stdout.write(f"{k}\0{v}\0")
+' <<< "$resp")
+  fi
+
+  if [ "${#new_token}" -lt 16 ]; then
+    echo "Error: invalid rotate-token response from gateway." >&2
+    exit 1
+  fi
+
+  set_env_val "$ENV_FILE" CLOUDDIVE_API_TOKEN "$new_token"
+  echo "Rotated CLOUDDIVE_API_TOKEN in container & ${ENV_FILE} (chmod 600 | epoch=${epoch:-?} | rotatedAt=${rotated_at:-now} | token=$(mask_token "$new_token"))."
+  if [ "$SHOW_TOKEN" -eq 1 ]; then
+    echo "New CLOUDDIVE_API_TOKEN: ${new_token}"
+  fi
+  if [ -n "$vpath" ]; then
+    echo "Viewer (30 min): $(join_viewer_url "$base_url" "$vpath")"
+  fi
+  unset new_token
 }
 
 print_connect_guide() {
@@ -548,9 +877,11 @@ print_health_summary() {
 import json, sys
 d = json.loads(sys.argv[1])
 state = "sleeping" if d.get("desktopSleeping") else "awake"
+tier = d.get("machineTier", "standard")
+policy = d.get("agentPolicy", "standard")
 print(
-    f"CloudDive OK | version={d.get('version','?')} | profile={d.get('profile','standard')} "
-    f"| lowMem={d.get('lowMem', False)} | desktop={state} | res={d.get('resolution','?')} "
+    f"CloudDive OK | version={d.get('version','?')} | tier={tier} | profile={d.get('profile','standard')} "
+    f"| lowMem={d.get('lowMem', False)} | policy={policy} | desktop={state} | res={d.get('resolution','?')} "
     f"| chrome={d.get('chrome')} | viewer={d.get('viewer')} | runtime={d.get('runtime')}"
 )
 PY
@@ -558,7 +889,7 @@ PY
     node -e '
       const d = JSON.parse(process.argv[1]);
       const state = d.desktopSleeping ? "sleeping" : "awake";
-      console.log(`CloudDive OK | version=${d.version||"?"} | profile=${d.profile||"standard"} | lowMem=${Boolean(d.lowMem)} | desktop=${state} | res=${d.resolution||"?"} | chrome=${d.chrome} | viewer=${d.viewer} | runtime=${d.runtime}`);
+      console.log(`CloudDive OK | version=${d.version||"?"} | tier=${d.machineTier||"standard"} | profile=${d.profile||"standard"} | lowMem=${Boolean(d.lowMem)} | policy=${d.agentPolicy||"standard"} | desktop=${state} | res=${d.resolution||"?"} | chrome=${d.chrome} | viewer=${d.viewer} | runtime=${d.runtime}`);
     ' "$raw"
   else
     echo "$raw"
@@ -602,6 +933,9 @@ case "$CMD" in
     BASE_URL="$(get_base_url)"
     VIEWER_URL="$(mint_viewer_url "$PORT_VAL" "$BASE_URL")"
     echo "$VIEWER_URL"
+    ;;
+  rotate-token)
+    rotate_token_live
     ;;
   update)
     ensure_env_file

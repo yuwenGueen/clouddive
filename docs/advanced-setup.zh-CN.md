@@ -255,51 +255,97 @@ clouddive down
 在自己的 Docker 宿主机运行单人常驻桌面，`/workspace` 卷直接本地持久化，无需 CNB 或 GitHub 账号：
 
 - **真正一行零配置启动**：镜像内置默认 `CMD ["/usr/local/bin/clouddive-entrypoint"]` 与 `HEALTHCHECK`。不传 `CLOUDDIVE_API_TOKEN` 时自动在 `/var/lib/clouddive`（`0700`/`0600` 仅 root 可读，严格隔离在 `/workspace` 之外，Chrome 与非 root `clouddive` 用户无法读取）生成并持久化 48 位随机口令，并在 `docker logs` 输出 30 分钟签名 Viewer 链接。
-- **低配自动选档（`standard` / `lite`）与小带宽 VPS 流控**：按容器 cgroup / 宿主机有效 CPU 与内存自动选档（`<=4C` 或 `<6 GiB` 选 `lite`：默认 `1280x800`、`auto` 帧率锁 20fps、H.264 低码率 1.8–2.4 Mbps、静止帧直出轻量 4:4:4 JPEG、192 KiB 拥塞即丢旧帧、低内存 Chrome `--renderer-process-limit=4`；否则 `standard`）。3–6 Mbps 轻量服务器还可加 `-e CLOUDDIVE_MAX_BITRATE_KBPS=2000` 显式封顶码率。
+- **4 档机型自动适配（`micro` / `lite` / `standard` / `performance`）**：不传启动参数时，`clouddive-entrypoint` 自动读取容器 cgroup / 宿主机有效 CPU 与内存并按档位匹配最佳参数（**任意显式 `docker run -e` 参数永远 100% 优先生效，绝不覆盖用户配置**）：
+
+  | 机型档位 | 有效资源条件 | Profile | 默认分辨率 | H.264 / MJPEG 帧率 | 默认 H.264 码率（HD） | Chrome 渲染进程上限 | 闲置休眠 |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `micro` | `<= 2C` 或 `< 4096 MiB`（如 2C4G） | `lite` | `1280x800` | `20` / `10` | `1800k / 2400k` | `3` | `30m` |
+  | `lite` | `<= 4C` 或 `< 8192 MiB`（如 4C8G） | `lite` | `1280x800` | `20` / `10` | `2400k / 3200k` | `4` | `30m` |
+  | `standard` | `<= 8C` 且 `>= 8192 MiB`（如 8C16G） | `standard` | `1920x1080` | `30` / `12` | 标准动态码率 | 不限（`0`） | `30m` |
+  | `performance` | `>= 16C` 且 `>= 16384 MiB` | `standard` | `1920x1080` | `60` / `12` | 标准高帧率码率 | 不限（`0`） | `30m` |
+
+- **只读声明式配置文件挂载**：支持将 `KEY=VALUE` 配置文件只读挂到 `/etc/clouddive/config.env:ro`（或通过 `-e CLOUDDIVE_CONFIG_FILE=/path/to/config.env` 指定路径）。入口脚本按白名单逐行安全解析（仅允许 `CLOUDDIVE_*` 与 `TZ` / `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`，严禁 `source`/`eval` 执行任意 shell 代码）。严格优先级：**显式 `-e` 环境变量 > 挂载配置文件 > 4 档机型自动适配默认值**。
+- **Agent 执行边界与防风控硬策略（`CLOUDDIVE_AGENT_POLICY` / `CLOUDDIVE_HUMAN_PACING`）**：
+  - `standard`（默认）：全功能开放，由工具描述与内置提示词立下防风控执行边界；
+  - `visual-browser`（推荐防风控可视模式）：服务端硬拦截隐蔽旁路抓取（`POST /web-search` 与 `browser(action="fetch")` 返回 `403 AGENT_POLICY_BLOCKED`），并自动开启 `CLOUDDIVE_HUMAN_PACING`（操作前加入 80–260ms 温和拟人停顿与平滑光标反馈）；
+  - `strict-gui`（最严纯键鼠模式）：进一步拦截 CDP DOM 写入类操作（如 `click`/`fill`/`type`/`evaluate`/`batch`），仅允许只读观察（`snapshot`/`read`/`url`/`title`/`tabs`/`screenshot`）与 `/desktop` 真实 X11 键鼠操作。
+- **零停机 API Key 热轮换与重启防回滚**：随时更新 `CLOUDDIVE_API_TOKEN` 而不重启容器、不断开 Chrome 已打开网页；轮换瞬间递增 `tokenEpoch` 并主动断开所有旧 Viewer WebSocket / SSE 流，旧 Token、旧 `?ticket=` 与旧 `clouddive_viewer` Cookie 毫秒作废。若当初用 `-e CLOUDDIVE_API_TOKEN=<old>` 启动容器，后续 `docker restart` 时入口脚本比对 `token-meta.json` 中的 `rotatedFromEnvHash` 自动保留已轮换的新 Key 绝不回滚（仅当重建容器传入全新的 `-e CLOUDDIVE_API_TOKEN=<brand_new>` 时才采纳新值）。
+  - 容器内一键轮换：`docker exec clouddive clouddive-rotate-token [--set <new>] [--show] [--url https://desk.example.com]`
+  - 宿主机脚本轮换：`./docker/deploy.sh rotate-token [--set <new>] [--show]`（同步更新 `0600` `.env`）
+  - 本机 CLI 远程轮换：`clouddive rotate-token [--set <new>] [--show] [--json]`（同步更新本机 `0600` `secrets.env` 并清缓存）
 - **闲置桌面休眠与秒级唤醒**：默认 `CLOUDDIVE_DESKTOP_SLEEP_MS=30m`（设 `0` 关闭）。无活跃 Viewer 且闲置达阈值时自动停止 X11/Chrome 释放内存，同时保留网关进程（`/health` 保持 `200 ready: true` 不误杀容器）；收到 Viewer 访问、`/viewer-ticket`、`/browser`、`/desktop` 或 `clouddive up` 时单并发锁秒级唤醒。
-- **同镜像多语言与区域启动参数**：CNB 与 GHCR 发布完全同一份镜像，内置 8 种主流 UTF-8 系统 Locale（`en_US`、`zh_CN`、`zh_TW`、`ja_JP`、`ko_KR`、`fr_FR`、`de_DE`、`es_ES`；罕见语言仍透传 Chrome `--lang`，系统层自动回退 `C.UTF-8` 不报 glibc 警告）。显式参数永远优先于 `CLOUDDIVE_REGION`：
+- **Docker 全量启动参数速查表**：
 
-  | 参数 | Docker 默认 | 说明 / 常用取值 |
+  | 启动参数 | Docker 默认值 | 可选值与说明 |
   | --- | --- | --- |
-  | `CLOUDDIVE_REGION` | `auto`（海外） | `global`（Google + 英文 + UTC）/ `cn`（百度 + 中文 + 上海） |
-  | `CLOUDDIVE_TZ`（兼容 `TZ`） | `UTC` | IANA 时区，如 `Asia/Shanghai`、`Asia/Tokyo`、`America/New_York` |
-  | `CLOUDDIVE_LANG` | `en_US.UTF-8` | `en`、`zh`、`zh-TW`、`ja`、`ko`、`fr`、`de`、`es`（或 `ja_JP.UTF-8`、`ko-KR`） |
-  | `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`、`google`、`baidu`、`bing`、`duckduckgo` |
-  | `CLOUDDIVE_VIEWER_LANG` | `auto`（跟浏览器） | `zh` / `en`（Viewer 外壳初始语言，不覆盖用户手动切换） |
-
-  快捷示例：默认海外直启；国内加 `-e CLOUDDIVE_REGION=cn`（或 `./docker/deploy.sh up --mirror cnb --region cn`）；日本加 `-e CLOUDDIVE_TZ=Asia/Tokyo -e CLOUDDIVE_LANG=ja`（或 `./docker/deploy.sh up --tz Asia/Tokyo --lang ja`）。
+  | `CLOUDDIVE_API_TOKEN` | 自动生成（持久化于 `0600` `/var/lib/clouddive`） | 至少 16 位且不含空白/控制字符；支持 `clouddive-rotate-token` / `POST /auth/rotate-token` 零停机热轮换 |
+  | `CLOUDDIVE_CONFIG_FILE` | `/etc/clouddive/config.env`（存在时自动读取） | 只读挂载的 `KEY=VALUE` 配置文件路径（白名单安全解析；显式 `-e` 永远优先） |
+  | `CLOUDDIVE_PROFILE` | 按 4 档机型自动推导 | `standard` \| `lite` \| `auto` |
+  | `CLOUDDIVE_RESOLUTION` | 按档位自动（`micro`/`lite` 为 `1280x800`，`standard`/`performance` 为 `1920x1080`） | `default` \| `auto` \| 任意偶数 `WxH`（`640..3840` × `480..2160`） |
+  | `CLOUDDIVE_FPS` | `auto` | `auto` \| `20` \| `30` \| `60`（启动即生效为默认帧率模式） |
+  | `CLOUDDIVE_QUALITY` | `hd` | `sd` \| `hd` \| `ultra`（启动即生效为默认画质档位） |
+  | `CLOUDDIVE_MAX_BITRATE_KBPS` | `0`（按机型/档位自动） | `0` 或 `400..50000` 整数（3–6 Mbps 轻量服务器推荐 `2000`） |
+  | `CLOUDDIVE_CHROME_RENDERER_LIMIT` | 按档位自动（`micro`=3，`lite`=4，`standard`/`performance`=0） | `0`（不限）或 `1..16` 整数，传入 `clouddive-chrome` |
+  | `CLOUDDIVE_AGENT_POLICY` | `standard` | `standard` \| `visual-browser`（防风控可视模式） \| `strict-gui`（纯键鼠模式） |
+  | `CLOUDDIVE_HUMAN_PACING` | `auto`（`visual-browser`/`strict-gui` 自动开 `1`，`standard` 默认 `0`） | `auto` \| `0` \| `1` |
+  | `CLOUDDIVE_PORT` | `18866` | 网关监听端口（`1..65535`）。**同机多实例务必配合 `--name <名称> --port <端口>` 与 `-p 127.0.0.1:<端口>:18866`，避免使用 `--network host` 导致端口冲突** |
+  | `CLOUDDIVE_REGION` | `auto`（海外默认） | `auto` \| `global`（Google + EN + UTC） \| `cn`（百度 + ZH + Asia/Shanghai） |
+  | `CLOUDDIVE_TZ`（兼容 `TZ`） | `UTC` | IANA 时区，如 `Asia/Shanghai`、`Asia/Tokyo`、`America/New_York`、`auto` |
+  | `CLOUDDIVE_LANG` | `en_US.UTF-8` | `en`、`zh`、`zh-TW`、`ja`、`ko`、`fr`、`de`、`es`（内置 8 种 UTF-8 系统 Locale；罕见语言透传 Chrome `--lang` 且 glibc 安全回退 `C.UTF-8`） |
+  | `CLOUDDIVE_SEARCH_ENGINE` | `auto`（跟随区域） | `auto` \| `google` \| `baidu` \| `bing` \| `duckduckgo` |
+  | `CLOUDDIVE_VIEWER_LANG` | `auto`（跟随浏览器） | `auto` \| `zh` \| `en`（Viewer 外壳初始语言，不覆盖用户手动切换） |
+  | `CLOUDDIVE_DESKTOP_SLEEP_MS` | `30m` | 闲置桌面休眠阈值（如 `30m`、`1800000`，`0` 关闭） |
+  | `CLOUDDIVE_IDLE_TIMEOUT_MS` | `0` | 容器自驱关机闲置时间（单机 Docker 默认 `0` 关闭） |
+  | `CLOUDDIVE_TRUST_PROXY` | `0` | `0` \| `1..5` \| `true` \| `loopback` \| `private`（Caddy/Nginx 反代后开启防伪造 XFF） |
+  | `CLOUDDIVE_BASE_PATH` | *（空）* | 同域名子路径前缀（如 `/clouddive`，Cookie 自动收窄到 `Path=/clouddive`） |
+  | `CLOUDDIVE_EMBED_ALLOWED_ORIGINS` | *（空）* | 逗号分隔的 `https://` iframe 允许嵌入来源 |
+  | `CLOUDDIVE_START_URL` | *（空）* | 启动时 Chrome 默认打开的 `http://`/`https://` 页面（状态接口自动脱敏 query） |
+  | `CLOUDDIVE_PROXY` | *（空）* | `http://`、`https://`、`socks5://`、`socks5h://`（强制脱敏凭据；SOCKS5 自动 DNS 隔离） |
+  | `CLOUDDIVE_HIDE_DOCK` | `0` | `0` \| `1`（自动隐藏底部浮空 `tint2` 任务栏） |
+  | `CLOUDDIVE_AUTO_OVERLAY` | `1` | `1` \| `0`（启用或静默自动 Skydive 光标/提示标注） |
+  | `CLOUDDIVE_AUDIO` | `1` | `1`（按需 PulseAudio 远程音频，零观看零 CPU） \| `0` |
+  | `CLOUDDIVE_DISPLAY_BACKEND` | `auto` | `auto`（优先 `xtigervnc` 支持无重启热切分辨率） \| `xtigervnc` \| `xvfb` |
+  | `CLOUDDIVE_DROP_PRIVILEGES` | `0` | `0` \| `1`（经 `setpriv --no-new-privs` 降权到 uid `1000` `clouddive` 运行桌面与 `/exec`） |
 - **公网安全与反代（独立子域名 / 同域名子路径）**：容器只绑 `127.0.0.1:18866`，外网统一走 Caddy（[`docker/Caddyfile.example`](../docker/Caddyfile.example)）或 Nginx（[`docker/nginx.conf.example`](../docker/nginx.conf.example)）套 HTTPS——既保护口令与 `SameSite=Lax; Secure` 会话 Cookie，又能解锁 WebCodecs H.264（比纯 HTTP MJPEG 省数倍带宽）。走反代时加 `-e CLOUDDIVE_TRUST_PROXY=1` 防 `X-Forwarded-For` 伪造绕过登录限流；若复用已有域名的子路径（如 `/clouddive/`），再加 `-e CLOUDDIVE_BASE_PATH=/clouddive`（Cookie 自动收窄到 `Path=/clouddive`，但同域共享浏览器同源策略，仍优先推荐独立子域名）。
-- **出网排障**：宿主机若跑着 Clash/Mihomo TUN 导致容器 `bridge` 无法出网，检查 `docker0` 转发规则，或临时切 `--network host` 验证。
+- **出网排障**：宿主机若跑着 Clash/Mihomo TUN 导致容器 `bridge` 无法出网，检查 `docker0` 转发规则，或临时切 `--network host` 验证（注意：同机多实例时勿用 `--network host`，请改用不同 `--name` 与 `--port` 端口映射避免端口冲突）。
 
 ```bash
-# 1. 极简一行启动（不用 git clone，不用先建 .env）
+# 1. 极简一行启动（无参自动按 4 档机型适配；不用 git clone，不用先建 .env）
 #    国内 CNB 镜像源（海外换 ghcr.io/yuwengueen/clouddive:latest）
 docker run -d --name clouddive --init --shm-size=1g \
   -p 127.0.0.1:18866:18866 \
   -v clouddive-workspace:/workspace \
+  -v clouddive-state:/var/lib/clouddive \
   docker.cnb.cool/yuwen-gueen/clouddive:latest
 
-# 查看启动输出的 30 分钟 Viewer 链接，或随时续签新链接
+# 进阶示例：挂载只读配置文件 + 开启防风控可视模式 + 多实例隔离端口
+docker run -d --name clouddive-safe --init --shm-size=1g \
+  -p 127.0.0.1:18867:18866 \
+  -v clouddive-safe-ws:/workspace \
+  -v clouddive-safe-state:/var/lib/clouddive \
+  -v "$(pwd)/my-config.env:/etc/clouddive/config.env:ro" \
+  -e CLOUDDIVE_AGENT_POLICY=visual-browser \
+  docker.cnb.cool/yuwen-gueen/clouddive:latest
+
+# 获取 30 分钟 Viewer 链接，或零停机热轮换 API Token
 docker logs clouddive
 docker exec clouddive clouddive-viewer
-# 配置了反代域名时指定公网地址：
-docker exec clouddive clouddive-viewer --url https://desk.example.com
+docker exec clouddive clouddive-rotate-token --url https://desk.example.com
 
-# 2. 或用 Docker Compose / 引导脚本托管（自动写 0600 .env 与内存/CPU 护栏）
+# 2. 或用 Docker Compose / 引导脚本托管（支持多实例与全参数配置）
 docker compose up -d                            # 零配置直接起 Compose
-./docker/deploy.sh up --mirror cnb              # 引导脚本（海外省略 --mirror cnb）
-./docker/deploy.sh status                       # 查看版本、档位、休眠状态
+./docker/deploy.sh up --mirror cnb --name desk2 --port 18867 --resolution 1280x800 --fps 20 --quality sd --policy visual-browser
+./docker/deploy.sh status                       # 查看版本、机型档位、策略、休眠状态
 ./docker/deploy.sh viewer                       # 签发 30 分钟 Viewer 链接
+./docker/deploy.sh rotate-token                 # 零停机热轮换口令并同步更新 0600 .env
 ./docker/deploy.sh update                       # 拉取最新镜像重建
 ./docker/deploy.sh down                         # 停容器（保留 /workspace 数据卷）
 
 # 3. 接入本机 CLI 与 MCP（`clouddive mcp` 18 工具原生支持 docker 后端）
-#    启动时传入 -e CLOUDDIVE_API_TOKEN=...，或通过 ./docker/deploy.sh connect 查看接入命令
 clouddive init --backend docker --docker-url https://desk.example.com --api-token "<Token>"
-# 本机回环可直接用 http://：
-# clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token "<Token>"
 clouddive doctor
 clouddive up && clouddive viewer --window       # 若桌面在休眠，自动秒唤醒
+clouddive rotate-token                          # 远程热轮换口令并自动更新本机 0600 secrets.env
 clouddive down                                  # 让桌面休眠释放内存（不杀容器；停容器在宿主机运行 deploy.sh down）
 ```
 

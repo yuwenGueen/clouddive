@@ -27,6 +27,8 @@ fi
 # Resolve validated desktop environment params (profile/lowMem, dock hide, display backend, audio, privilege drop, TZ, LANG, proxy) BEFORE scrubbing CLOUDDIVE_*.
 DESK_PROFILE="standard"
 DESK_LOW_MEM=0
+DESK_MACHINE_TIER="standard"
+DESK_CHROME_RENDERER_LIMIT=0
 DESK_HIDE_DOCK=0
 DESK_DISPLAY_BACKEND="auto"
 DESK_AUDIO_ENABLED=1
@@ -50,6 +52,8 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
     case "$_k" in
       DESK_PROFILE) DESK_PROFILE="$_v" ;;
       DESK_LOW_MEM) DESK_LOW_MEM="$_v" ;;
+      DESK_MACHINE_TIER) DESK_MACHINE_TIER="$_v" ;;
+      DESK_CHROME_RENDERER_LIMIT) DESK_CHROME_RENDERER_LIMIT="$_v" ;;
       DESK_HIDE_DOCK) DESK_HIDE_DOCK="$_v" ;;
       DESK_DISPLAY_BACKEND) DESK_DISPLAY_BACKEND="$_v" ;;
       DESK_AUDIO_ENABLED) DESK_AUDIO_ENABLED="$_v" ;;
@@ -176,6 +180,8 @@ fi
 export DESK_CHROME_TRANSLATE
 export DESK_PROFILE
 export DESK_LOW_MEM
+export DESK_MACHINE_TIER
+export DESK_CHROME_RENDERER_LIMIT
 if [ -n "$DESK_LANGUAGE" ]; then
   export LANGUAGE="$DESK_LANGUAGE"
 else
@@ -474,8 +480,8 @@ ensure_chrome() {
   if ! pgrep -f "[-]-user-data-dir=${CHROME_DIR}" >/dev/null 2>&1; then
     rm -f "${CHROME_DIR}/SingletonLock" "${CHROME_DIR}/SingletonCookie" "${CHROME_DIR}/SingletonSocket"
     local chrome_args=("--window-size=${DESK_W},${DESK_H}" "--window-position=0,0" "--log-level=3")
-    if [ "$DESK_LOW_MEM" = "1" ]; then
-      chrome_args+=("--renderer-process-limit=4")
+    if [[ "$DESK_CHROME_RENDERER_LIMIT" =~ ^[0-9]+$ ]] && [ "$DESK_CHROME_RENDERER_LIMIT" -ge 1 ]; then
+      chrome_args+=("--renderer-process-limit=${DESK_CHROME_RENDERER_LIMIT}")
     fi
     if [ -n "$DESK_CHROME_LANG" ]; then
       chrome_args+=("--lang=${DESK_CHROME_LANG}")

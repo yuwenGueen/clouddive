@@ -4,6 +4,89 @@
 
 set -euo pipefail
 
+trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+is_allowed_config_key() {
+  local key="$1"
+  case "$key" in
+    TZ|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)
+      return 0
+      ;;
+    CLOUDDIVE_CONFIG_FILE|CLOUDDIVE_RUNTIME_DIR|CLOUDDIVE_DEFAULTS_DIR|CLOUDDIVE_*_BIN|CLOUDDIVE_*_SCRIPT)
+      return 1
+      ;;
+    CLOUDDIVE_*)
+      [[ "$key" =~ ^CLOUDDIVE_[A-Z0-9_]+$ ]] && return 0
+      return 1
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+load_declarative_config_file() {
+  local cfg_explicit="${CLOUDDIVE_CONFIG_FILE:-}"
+  local cfg_path=""
+  if [ -n "$cfg_explicit" ]; then
+    cfg_path="$cfg_explicit"
+    if [ ! -f "$cfg_path" ] || [ ! -r "$cfg_path" ]; then
+      echo "[clouddive] ERROR: CLOUDDIVE_CONFIG_FILE '${cfg_path}' does not exist or is not readable." >&2
+      exit 1
+    fi
+  elif [ -f /etc/clouddive/config.env ] && [ -r /etc/clouddive/config.env ]; then
+    cfg_path="/etc/clouddive/config.env"
+  else
+    return 0
+  fi
+
+  local applied=0
+  local line=""
+  # Safe pure-bash KEY=VALUE parser: NEVER runs `source` or `eval`.
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    local trimmed
+    trimmed="$(trim_ws "$line")"
+    [ -z "$trimmed" ] && continue
+    case "$trimmed" in
+      \#*) continue ;;
+    esac
+    if [[ "$trimmed" =~ ^(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      local key="${BASH_REMATCH[2]}"
+      local val="${BASH_REMATCH[3]}"
+      if ! is_allowed_config_key "$key"; then
+        echo "[clouddive] warning: ignoring disallowed key '${key}' in ${cfg_path}" >&2
+        continue
+      fi
+      val="$(trim_ws "$val")"
+      if [ "${#val}" -ge 2 ]; then
+        if [[ "$val" == \"*\" ]]; then
+          val="${val:1:${#val}-2}"
+        elif [[ "$val" == \'*\' ]]; then
+          val="${val:1:${#val}-2}"
+        fi
+      fi
+      # Precedence: explicit `docker run -e` ALWAYS wins over mounted config file.
+      if [ -z "${!key:-}" ]; then
+        export "${key}=${val}"
+        applied=$((applied + 1))
+      fi
+    else
+      echo "[clouddive] warning: skipping malformed line in ${cfg_path}" >&2
+    fi
+  done < "$cfg_path"
+
+  echo "[clouddive] loaded config file ${cfg_path} (applied=${applied})"
+}
+
+# 0. Load optional read-only mounted config file before applying defaults or auto-adaptation.
+load_declarative_config_file
+
 RUNTIME_DIR="${CLOUDDIVE_RUNTIME_DIR:-/opt/clouddive/runtime}"
 STATE_DIR="${CLOUDDIVE_STATE_DIR:-/tmp/clouddive}"
 TOKEN_DIR="${CLOUDDIVE_TOKEN_DIR:-/var/lib/clouddive}"
@@ -17,11 +100,19 @@ export CLOUDDIVE_DESKTOP_SLEEP_MS="${CLOUDDIVE_DESKTOP_SLEEP_MS:-30m}"
 export CLOUDDIVE_IDLE_TIMEOUT_MS="${CLOUDDIVE_IDLE_TIMEOUT_MS:-0}"
 export CLOUDDIVE_PORT="$PORT"
 
-trim_ws() {
-  local s="$1"
-  s="${s#"${s%%[![:space:]]*}"}"
-  s="${s%"${s##*[![:space:]]}"}"
-  printf '%s' "$s"
+sha256_str() {
+  local input="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$input" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$input" | shasum -a 256 | awk '{print $1}'
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'process.stdout.write(require("node:crypto").createHash("sha256").update(process.argv[1]).digest("hex"))' "$input"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest(), end="")' "$input"
+  else
+    printf ''
+  fi
 }
 
 detect_effective_cpus() {
@@ -150,21 +241,117 @@ write_secret_file() {
   mv -f "$tmp" "$target"
 }
 
-# 1. Auto-select standard/lite profile when neither CLOUDDIVE_PROFILE nor CLOUDDIVE_LOW_MEM is set.
-_raw_prof="$(trim_ws "${CLOUDDIVE_PROFILE:-}")"
-_raw_low="$(trim_ws "${CLOUDDIVE_LOW_MEM:-}")"
-if [ -z "$_raw_prof" ] && [ -z "$_raw_low" ]; then
-  EFF_CPUS="$(detect_effective_cpus)"
-  EFF_MEM_MB="$(detect_effective_mem_mb)"
-  if [ "$EFF_CPUS" -le 4 ] || [ "$EFF_MEM_MB" -lt 6144 ]; then
-    export CLOUDDIVE_PROFILE="lite"
-  else
-    export CLOUDDIVE_PROFILE="standard"
+read_token_meta_field() {
+  local file="$1"
+  local field="$2"
+  [ -r "$file" ] || return 0
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("node:fs");
+      try {
+        const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        const v = d && typeof d === "object" ? d[process.argv[2]] : "";
+        process.stdout.write(v ? String(v) : "");
+      } catch {}
+    ' "$file" "$field" 2>/dev/null || true
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+    v = d.get(sys.argv[2], "") if isinstance(d, dict) else ""
+    print(v if v else "", end="")
+except Exception:
+    pass
+' "$file" "$field" 2>/dev/null || true
   fi
-  echo "[clouddive] auto-selected profile=${CLOUDDIVE_PROFILE} (effective=${EFF_CPUS}C/${EFF_MEM_MB}MiB)"
+}
+
+# 1. 4-tier hardware auto-adaptation (micro / lite / standard / performance).
+#    Explicit user environment variables or mounted config values ALWAYS take precedence.
+EFF_CPUS="$(detect_effective_cpus)"
+EFF_MEM_MB="$(detect_effective_mem_mb)"
+export CLOUDDIVE_EFFECTIVE_CPUS="$EFF_CPUS"
+export CLOUDDIVE_EFFECTIVE_MEM_MB="$EFF_MEM_MB"
+
+AUTO_TIER="standard"
+AUTO_PROFILE="standard"
+AUTO_RES="1920x1080"
+AUTO_FPS="30"
+AUTO_RENDERER_LIMIT="0"
+
+if [ "$EFF_CPUS" -le 2 ] || [ "$EFF_MEM_MB" -lt 4096 ]; then
+  AUTO_TIER="micro"
+  AUTO_PROFILE="lite"
+  AUTO_RES="1280x800"
+  AUTO_FPS="20"
+  AUTO_RENDERER_LIMIT="3"
+elif [ "$EFF_CPUS" -le 4 ] || [ "$EFF_MEM_MB" -lt 8192 ]; then
+  AUTO_TIER="lite"
+  AUTO_PROFILE="lite"
+  AUTO_RES="1280x800"
+  AUTO_FPS="20"
+  AUTO_RENDERER_LIMIT="4"
+elif [ "$EFF_CPUS" -ge 16 ] && [ "$EFF_MEM_MB" -ge 16384 ]; then
+  AUTO_TIER="performance"
+  AUTO_PROFILE="standard"
+  AUTO_RES="1920x1080"
+  AUTO_FPS="60"
+  AUTO_RENDERER_LIMIT="0"
+else
+  AUTO_TIER="standard"
+  AUTO_PROFILE="standard"
+  AUTO_RES="1920x1080"
+  AUTO_FPS="30"
+  AUTO_RENDERER_LIMIT="0"
 fi
 
-# 2. Zero-config root-only token persistence strictly outside /workspace.
+if [ -z "$(trim_ws "${CLOUDDIVE_MACHINE_TIER:-}")" ]; then
+  export CLOUDDIVE_MACHINE_TIER="$AUTO_TIER"
+fi
+
+_raw_prof="$(printf '%s' "$(trim_ws "${CLOUDDIVE_PROFILE:-}")" | tr '[:upper:]' '[:lower:]')"
+_raw_low="$(printf '%s' "$(trim_ws "${CLOUDDIVE_LOW_MEM:-}")" | tr '[:upper:]' '[:lower:]')"
+if { [ -z "$_raw_prof" ] || [ "$_raw_prof" = "auto" ]; } && [ -z "$_raw_low" ]; then
+  export CLOUDDIVE_PROFILE="$AUTO_PROFILE"
+fi
+
+_eff_prof="$(printf '%s' "$(trim_ws "${CLOUDDIVE_PROFILE:-standard}")" | tr '[:upper:]' '[:lower:]')"
+_eff_low=0
+if [ "$_eff_prof" = "lite" ]; then
+  _eff_low=1
+else
+  case "$_raw_low" in
+    1|true|yes|on) _eff_low=1 ;;
+  esac
+fi
+
+if [ -z "$(trim_ws "${CLOUDDIVE_CHROME_RENDERER_LIMIT:-}")" ]; then
+  if [ "$_eff_low" -eq 1 ]; then
+    if [ "${CLOUDDIVE_MACHINE_TIER}" = "micro" ]; then
+      export CLOUDDIVE_CHROME_RENDERER_LIMIT="3"
+    else
+      export CLOUDDIVE_CHROME_RENDERER_LIMIT="4"
+    fi
+  else
+    export CLOUDDIVE_CHROME_RENDERER_LIMIT="0"
+  fi
+fi
+
+_log_res="$(trim_ws "${CLOUDDIVE_RESOLUTION:-}")"
+if [ -z "$_log_res" ]; then
+  if [ "$_eff_low" -eq 1 ]; then _log_res="1280x800"; else _log_res="$AUTO_RES"; fi
+fi
+_log_fps="$(trim_ws "${CLOUDDIVE_FPS:-}")"
+if [ -z "$_log_fps" ] || [ "$(printf '%s' "$_log_fps" | tr '[:upper:]' '[:lower:]')" = "auto" ]; then
+  if [ "$_eff_low" -eq 1 ]; then _log_fps="20(auto)"; else _log_fps="${AUTO_FPS}(auto)"; fi
+fi
+_log_rlimit="${CLOUDDIVE_CHROME_RENDERER_LIMIT:-0}"
+[ "$_log_rlimit" = "0" ] && _log_rlimit="unlimited"
+
+echo "[clouddive] auto-adapted tier=${CLOUDDIVE_MACHINE_TIER} (effective=${EFF_CPUS}C/${EFF_MEM_MB}MiB -> profile=${_eff_prof}, res=${_log_res}, fps=${_log_fps}, rendererLimit=${_log_rlimit})"
+
+# 2. Zero-config root-only token persistence strictly outside /workspace (with restart anti-rollback).
 WS_CLEAN="${CLOUDDIVE_WORKSPACE:-/workspace}"
 WS_CLEAN="${WS_CLEAN%/}"
 case "$TOKEN_DIR" in
@@ -183,15 +370,35 @@ fi
 
 PERSIST_TOKEN_FILE="${TOKEN_DIR}/api-token"
 ACTIVE_TOKEN_FILE="${TOKEN_DIR}/active-token"
+TOKEN_META_FILE="${TOKEN_DIR}/token-meta.json"
 
-ACTIVE_TOKEN="$(trim_ws "${CLOUDDIVE_API_TOKEN:-}")"
+RAW_ENV_TOKEN="$(trim_ws "${CLOUDDIVE_API_TOKEN:-}")"
+ACTIVE_TOKEN=""
+ENV_TOKEN_HASH=""
 TOKEN_SOURCE="env"
 
-if [ -n "$ACTIVE_TOKEN" ]; then
-  if [ "${#ACTIVE_TOKEN}" -lt 16 ]; then
+if [ -n "$RAW_ENV_TOKEN" ]; then
+  if [ "${#RAW_ENV_TOKEN}" -lt 16 ]; then
     echo "[clouddive] ERROR: CLOUDDIVE_API_TOKEN must be at least 16 characters." >&2
     exit 1
   fi
+  ENV_TOKEN_HASH="$(sha256_str "$RAW_ENV_TOKEN")"
+  ROTATED_FROM_HASH="$(trim_ws "$(read_token_meta_field "$TOKEN_META_FILE" "rotatedFromEnvHash")")"
+  PERSISTED_CANDIDATE=""
+  if [ -f "$PERSIST_TOKEN_FILE" ]; then
+    chmod 600 "$PERSIST_TOKEN_FILE" 2>/dev/null || true
+    PERSISTED_CANDIDATE="$(trim_ws "$(cat "$PERSIST_TOKEN_FILE" 2>/dev/null || true)")"
+  fi
+  if [ -n "$ROTATED_FROM_HASH" ] && [ "$ENV_TOKEN_HASH" = "$ROTATED_FROM_HASH" ] && [ "${#PERSISTED_CANDIDATE}" -ge 16 ]; then
+    ACTIVE_TOKEN="$PERSISTED_CANDIDATE"
+    TOKEN_SOURCE="rotated-persisted"
+    echo "[clouddive] preserving previously rotated API token (CLOUDDIVE_API_TOKEN env still matches rotated-out value; pass a new CLOUDDIVE_API_TOKEN to override)."
+  else
+    ACTIVE_TOKEN="$RAW_ENV_TOKEN"
+    TOKEN_SOURCE="env"
+    write_secret_file "$TOKEN_META_FILE" "$(printf '{"currentEnvHash":"%s","rotatedFromEnvHash":"","source":"env"}' "$ENV_TOKEN_HASH")"
+  fi
+  unset PERSISTED_CANDIDATE
 else
   if [ -f "$PERSIST_TOKEN_FILE" ]; then
     chmod 600 "$PERSIST_TOKEN_FILE" 2>/dev/null || true
@@ -207,7 +414,8 @@ fi
 
 write_secret_file "$ACTIVE_TOKEN_FILE" "$ACTIVE_TOKEN"
 export CLOUDDIVE_API_TOKEN="$ACTIVE_TOKEN"
-unset ACTIVE_TOKEN
+export CLOUDDIVE_ENV_TOKEN_HASH="$ENV_TOKEN_HASH"
+unset ACTIVE_TOKEN RAW_ENV_TOKEN
 
 # 3. Boot gateway & desktop session.
 if [ ! -x "$BOOT_BIN" ] && [ -x "${RUNTIME_DIR}/boot.sh" ]; then
@@ -229,37 +437,15 @@ if [ -x "$VIEWER_BIN" ]; then
   fi
 fi
 
-echo "================================================================"
-echo "CloudDive ready (profile=${CLOUDDIVE_PROFILE:-standard}, sleep=${CLOUDDIVE_DESKTOP_SLEEP_MS}, token=${TOKEN_SOURCE})"
-if [ -n "$VIEWER_URL" ]; then
-  echo "Viewer URL (valid 30 min):"
-  echo "  ${VIEWER_URL}"
-fi
-echo ""
-echo "Mint a fresh Viewer link anytime:"
-echo "  docker exec clouddive clouddive-viewer"
-echo "================================================================"
-
-if [ "${CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT:-0}" = "1" ]; then
-  exit 0
-fi
-
-# 5. Keep container alive in foreground with clean SIGTERM/SIGINT teardown of server.mjs.
 SRV_PID_FILE="${STATE_DIR}/server.pid"
 SRV_LOG_FILE="${STATE_DIR}/server.log"
-if [ ! -f "$SRV_PID_FILE" ]; then
-  echo "[clouddive] ERROR: missing ${SRV_PID_FILE} after boot." >&2
-  exit 1
-fi
-SRV_PID="$(tr -d '[:space:]' < "$SRV_PID_FILE")"
-touch "$SRV_LOG_FILE"
-
+SRV_PID=""
 TAIL_PID=""
 cleanup() {
   if [ -n "${TAIL_PID:-}" ]; then
     kill "$TAIL_PID" 2>/dev/null || true
   fi
-  if [[ "$SRV_PID" =~ ^[0-9]+$ ]] && kill -0 "$SRV_PID" 2>/dev/null; then
+  if [[ "${SRV_PID:-}" =~ ^[0-9]+$ ]] && kill -0 "$SRV_PID" 2>/dev/null; then
     kill -TERM "$SRV_PID" 2>/dev/null || true
     for _ in $(seq 1 50); do
       kill -0 "$SRV_PID" 2>/dev/null || break
@@ -268,8 +454,35 @@ cleanup() {
   fi
   exit 0
 }
-trap cleanup TERM INT
 
+if [ "${CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT:-0}" != "1" ]; then
+  if [ ! -f "$SRV_PID_FILE" ]; then
+    echo "[clouddive] ERROR: missing ${SRV_PID_FILE} after boot." >&2
+    exit 1
+  fi
+  SRV_PID="$(tr -d '[:space:]' < "$SRV_PID_FILE")"
+  touch "$SRV_LOG_FILE"
+  trap cleanup TERM INT
+fi
+
+echo "================================================================"
+echo "CloudDive ready (tier=${CLOUDDIVE_MACHINE_TIER}, profile=${CLOUDDIVE_PROFILE:-standard}, sleep=${CLOUDDIVE_DESKTOP_SLEEP_MS}, token=${TOKEN_SOURCE})"
+if [ -n "$VIEWER_URL" ]; then
+  echo "Viewer URL (valid 30 min):"
+  echo "  ${VIEWER_URL}"
+fi
+echo ""
+echo "Mint a fresh Viewer link anytime:"
+echo "  docker exec clouddive clouddive-viewer"
+echo "Rotate API token with zero downtime:"
+echo "  docker exec clouddive clouddive-rotate-token"
+echo "================================================================"
+
+if [ "${CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT:-0}" = "1" ]; then
+  exit 0
+fi
+
+# 5. Keep container alive in foreground with clean SIGTERM/SIGINT teardown of server.mjs.
 tail -n +1 -f "$SRV_LOG_FILE" &
 TAIL_PID=$!
 

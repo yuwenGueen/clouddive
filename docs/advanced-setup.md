@@ -258,51 +258,97 @@ clouddive down
 Run a single-node, single-user CloudDive desktop on your own Docker host with local `/workspace` volume persistence and zero CNB/GitHub setup:
 
 - **One-line zero-config start**: The image ships with a native `CMD ["/usr/local/bin/clouddive-entrypoint"]` and `HEALTHCHECK`. If `CLOUDDIVE_API_TOKEN` is omitted, it auto-generates and persists a 48-char random token under root-only `/var/lib/clouddive` (`0700`/`0600`, strictly outside `/workspace` so Chrome / uid 1000 can never read it) and prints a 30-min Viewer link in `docker logs`.
-- **Auto hardware profile (`standard` / `lite`) & low-bandwidth VPS tuning**: Automatically checks cgroup/host CPU & RAM (`<=4C` or `<6 GiB` → `lite`: `1280x800`, 20fps auto cap, 1.8–2.4 Mbps H.264, fast 4:4:4 JPEG crisp stills, 192 KiB WS backpressure drop, low-memory Chrome `--renderer-process-limit=4`; otherwise `standard`: `1920x1080`). For 3–6 Mbps VPS links you can also cap bitrate explicitly with `-e CLOUDDIVE_MAX_BITRATE_KBPS=2000`.
+- **4-tier automatic hardware adaptation (`micro` / `lite` / `standard` / `performance`)**: When launched without explicit overrides, `clouddive-entrypoint` reads container cgroup / host effective CPU & RAM and automatically picks optimal defaults (explicit `docker run -e` flags **always** take precedence):
+
+  | Tier | Effective Resources | Profile | Resolution | H.264 / MJPEG FPS | Default H.264 Bitrate (HD) | Chrome `--renderer-process-limit` | Idle Sleep |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `micro` | `<= 2C` or `< 4096 MiB` (e.g. 2C4G) | `lite` | `1280x800` | `20` / `10` | `1800k / 2400k` | `3` | `30m` |
+  | `lite` | `<= 4C` or `< 8192 MiB` (e.g. 4C8G) | `lite` | `1280x800` | `20` / `10` | `2400k / 3200k` | `4` | `30m` |
+  | `standard` | `<= 8C` and `>= 8192 MiB` (e.g. 8C16G) | `standard` | `1920x1080` | `30` / `12` | Standard dynamic curve | Unlimited (`0`) | `30m` |
+  | `performance` | `>= 16C` and `>= 16384 MiB` | `standard` | `1920x1080` | `60` / `12` | Standard high-FPS curve | Unlimited (`0`) | `30m` |
+
+- **Declarative read-only config mount**: Mount a `KEY=VALUE` file to `/etc/clouddive/config.env:ro` (or pass `-e CLOUDDIVE_CONFIG_FILE=/path/to/config.env`). Parsed safely line-by-line (never `source`d) with a strict allowlist (`CLOUDDIVE_*` plus `TZ`/`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`). Strict precedence: **explicit `-e` env > mounted config file > 4-tier hardware auto-adaptation**.
+- **Agent execution boundary & anti-risk policy (`CLOUDDIVE_AGENT_POLICY` / `CLOUDDIVE_HUMAN_PACING`)**:
+  - `standard` (default): full API with prompt/tool anti-risk boundaries;
+  - `visual-browser` (recommended anti-risk): blocks hidden bypass calls (`POST /web-search` and `browser(action="fetch")` return `403 AGENT_POLICY_BLOCKED`) and auto-enables `CLOUDDIVE_HUMAN_PACING` (gentle 80–260ms randomized human pauses + smooth visible cursor);
+  - `strict-gui` (strictest pure GUI): allows read-only browser observation (`snapshot`/`read`/`url`/`title`/`tabs`/`screenshot`) and real X11 `/desktop` mouse/keyboard only, blocking CDP DOM writes (`click`/`fill`/`type`/`evaluate`/`batch`).
+- **Zero-downtime API token hot rotation**: Rotate `CLOUDDIVE_API_TOKEN` anytime without restarting the container or losing Chrome tabs — all previous tokens, `?ticket=` URLs, `clouddive_viewer` cookies, and active viewer WebSocket/SSE streams are invalidated immediately, and restarting the container preserves the rotated token even if `-e CLOUDDIVE_API_TOKEN=<old>` is still configured (anti-rollback via SHA-256 `rotatedFromEnvHash`; supply a brand-new `-e` value to override).
+  - Inside container: `docker exec clouddive clouddive-rotate-token [--set <new>] [--show] [--url https://desk.example.com]`
+  - Host deploy script: `./docker/deploy.sh rotate-token [--set <new>] [--show]` (also updates `0600` `.env`)
+  - Local CLI: `clouddive rotate-token [--set <new>] [--show] [--json]` (also updates local `0600` `secrets.env`)
 - **Idle desktop sleep & instant wake**: `CLOUDDIVE_DESKTOP_SLEEP_MS=30m` (default; set `0` to disable) stops X11/Chrome after 30 min with no active Viewer or requests while keeping the Node gateway alive (`/health` stays `200 ready: true`). Any Viewer visit, `/viewer-ticket`, `/browser`, `/desktop`, or `clouddive up` automatically wakes the desktop via a single-flight lock.
-- **Unified image & multi-language / region flags**: GHCR and CNB publish the exact same image with 8 built-in UTF-8 locales (`en_US`, `zh_CN`, `zh_TW`, `ja_JP`, `ko_KR`, `fr_FR`, `de_DE`, `es_ES`; rare locales still pass `--lang` to Chrome while keeping glibc safely on `C.UTF-8`). Explicit flags always override `CLOUDDIVE_REGION`:
+- **Docker Full Startup Parameters Quick Reference**:
 
-  | Env var | Default (Docker) | Effect / Options |
+  | Env var | Default (Docker) | Valid values & notes |
   | --- | --- | --- |
-  | `CLOUDDIVE_REGION` | `auto` (global) | `global` (Google + EN + UTC) or `cn` (Baidu + ZH + Asia/Shanghai) |
-  | `CLOUDDIVE_TZ` (or `TZ`) | `UTC` | IANA timezone (e.g. `Asia/Tokyo`, `Asia/Shanghai`, `America/New_York`) |
-  | `CLOUDDIVE_LANG` | `en_US.UTF-8` | `en`, `zh`, `zh-TW`, `ja`, `ko`, `fr`, `de`, `es` (or full `ja_JP.UTF-8` / `ko-KR`) |
-  | `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`, `google`, `baidu`, `bing`, `duckduckgo` |
-  | `CLOUDDIVE_VIEWER_LANG` | `auto` (browser) | `zh` / `en` initial Viewer shell language (never overwrites manual toggle) |
-
-  Quick examples: default global (`ghcr.io/...`), China (`-e CLOUDDIVE_REGION=cn` or `./docker/deploy.sh up --region cn`), Japan (`-e CLOUDDIVE_TZ=Asia/Tokyo -e CLOUDDIVE_LANG=ja` or `./docker/deploy.sh up --tz Asia/Tokyo --lang ja`).
+  | `CLOUDDIVE_API_TOKEN` | Auto-generated (`0600` in `/var/lib/clouddive`) | Min 16 chars, no whitespace; hot-rotatable via `clouddive-rotate-token` / `POST /auth/rotate-token` |
+  | `CLOUDDIVE_CONFIG_FILE` | `/etc/clouddive/config.env` (if present) | Path to read-only `KEY=VALUE` config file (safe allowlist parser; `-e` always wins) |
+  | `CLOUDDIVE_PROFILE` | Auto by 4-tier matrix | `standard` \| `lite` \| `auto` |
+  | `CLOUDDIVE_RESOLUTION` | Auto (`1280x800` in `micro`/`lite`, `1920x1080` in `standard`/`performance`) | `default` \| `auto` \| even `WxH` (`640..3840` × `480..2160`) |
+  | `CLOUDDIVE_FPS` | `auto` | `auto` \| `20` \| `30` \| `60` (takes effect immediately at boot) |
+  | `CLOUDDIVE_QUALITY` | `hd` | `sd` \| `hd` \| `ultra` (default stream quality at boot) |
+  | `CLOUDDIVE_MAX_BITRATE_KBPS` | `0` (auto by tier/profile) | `0` or integer `400..50000` (e.g. `2000` for 3–6 Mbps VPS) |
+  | `CLOUDDIVE_CHROME_RENDERER_LIMIT` | Auto (`micro`=3, `lite`=4, `standard`/`performance`=0) | `0` (unlimited) or integer `1..16` |
+  | `CLOUDDIVE_AGENT_POLICY` | `standard` | `standard` \| `visual-browser` \| `strict-gui` |
+  | `CLOUDDIVE_HUMAN_PACING` | `auto` (`1` on `visual-browser`/`strict-gui`, `0` on `standard`) | `auto` \| `0` \| `1` |
+  | `CLOUDDIVE_PORT` | `18866` | Gateway listening port (`1..65535`). For multiple instances on one host, use `--name <name> --port <port>` with `-p 127.0.0.1:<port>:18866` and **avoid `--network host`** to prevent port conflicts |
+  | `CLOUDDIVE_REGION` | `auto` (`global`) | `auto` \| `global` (Google/EN/UTC) \| `cn` (Baidu/ZH/Asia/Shanghai) |
+  | `CLOUDDIVE_TZ` (or `TZ`) | `UTC` | IANA timezone (e.g. `Asia/Shanghai`, `Asia/Tokyo`, `America/New_York`, `auto`) |
+  | `CLOUDDIVE_LANG` | `en_US.UTF-8` | `en`, `zh`, `zh-TW`, `ja`, `ko`, `fr`, `de`, `es` (8 baked UTF-8 locales; rare locales pass `--lang` to Chrome and keep glibc on `C.UTF-8`) |
+  | `CLOUDDIVE_SEARCH_ENGINE` | `auto` (follows region) | `auto` \| `google` \| `baidu` \| `bing` \| `duckduckgo` |
+  | `CLOUDDIVE_VIEWER_LANG` | `auto` (browser language) | `auto` \| `zh` \| `en` (initial Viewer UI language; never overrides manual toggle) |
+  | `CLOUDDIVE_DESKTOP_SLEEP_MS` | `30m` | Duration (`30m`, `1800000`, `0` to disable) |
+  | `CLOUDDIVE_IDLE_TIMEOUT_MS` | `0` | Idle self-shutdown timer (`0` disabled on Docker) |
+  | `CLOUDDIVE_TRUST_PROXY` | `0` | `0` \| `1..5` \| `true` \| `loopback` \| `private` (enable behind Caddy/Nginx) |
+  | `CLOUDDIVE_BASE_PATH` | *(empty)* | Subpath prefix such as `/clouddive` (narrows cookie to `Path=/clouddive`) |
+  | `CLOUDDIVE_EMBED_ALLOWED_ORIGINS` | *(empty)* | Comma-separated `https://` origins allowed for iframe embedding |
+  | `CLOUDDIVE_START_URL` | *(empty)* | Optional `http://` or `https://` initial Chrome URL (query redacted in status) |
+  | `CLOUDDIVE_PROXY` | *(empty)* | `http://`, `https://`, `socks5://`, `socks5h://` (credentials redacted; SOCKS5 isolates DNS) |
+  | `CLOUDDIVE_HIDE_DOCK` | `0` | `0` \| `1` (auto-hide floating `tint2` dock) |
+  | `CLOUDDIVE_AUTO_OVERLAY` | `1` | `1` \| `0` (enable/suppress automatic Skydive cursor/callout overlays) |
+  | `CLOUDDIVE_AUDIO` | `1` | `1` (on-demand zero-viewer zero-CPU PulseAudio) \| `0` |
+  | `CLOUDDIVE_DISPLAY_BACKEND` | `auto` | `auto` (prefers `xtigervnc` live resize) \| `xtigervnc` \| `xvfb` |
+  | `CLOUDDIVE_DROP_PRIVILEGES` | `0` | `0` \| `1` (drops desktop/Chrome/`/exec` to uid `1000` `clouddive` via `setpriv --no-new-privs`) |
 - **Public security & reverse proxy (subdomain or subpath)**: Always bind `127.0.0.1:18866` only and terminate HTTPS with Caddy ([`docker/Caddyfile.example`](../docker/Caddyfile.example)) or Nginx ([`docker/nginx.conf.example`](../docker/nginx.conf.example)). HTTPS also unlocks WebCodecs H.264 (much smoother than plain-HTTP MJPEG on 3–6 Mbps servers). Set `-e CLOUDDIVE_TRUST_PROXY=1` behind a local proxy so login rate-limiting reads the real client IP safely; if sharing an existing domain on a subpath (e.g. `/clouddive/`), also pass `-e CLOUDDIVE_BASE_PATH=/clouddive` (narrows session cookies to `Path=/clouddive`; a dedicated subdomain is still recommended for full Same-Origin isolation).
-- **Network troubleshooting**: If a host Clash/Mihomo TUN interface blocks outbound traffic from Docker `bridge` containers, check `docker0` forwarding/iptables rules or test temporarily with `--network host`.
+- **Network troubleshooting**: If a host Clash/Mihomo TUN interface blocks outbound traffic from Docker `bridge` containers, check `docker0` forwarding/iptables rules or test temporarily with `--network host` (note: do not use `--network host` when running multiple CloudDive instances on the same host — use distinct `--name` and `--port` with bridge port mapping instead).
 
 ```bash
-# 1. Fastest 1-line start (no git clone, no .env needed)
+# 1. Fastest 1-line start (auto-adapts across 4 tiers; no git clone, no .env needed)
 #    Global (GHCR) — China mirror: docker.cnb.cool/yuwen-gueen/clouddive:latest
 docker run -d --name clouddive --init --shm-size=1g \
   -p 127.0.0.1:18866:18866 \
   -v clouddive-workspace:/workspace \
+  -v clouddive-state:/var/lib/clouddive \
   ghcr.io/yuwengueen/clouddive:latest
 
-# Get the 30-min Viewer link (printed on boot, or mint a fresh one anytime)
+# Optional: mount a read-only config file + enable anti-risk visual-browser policy
+docker run -d --name clouddive-safe --init --shm-size=1g \
+  -p 127.0.0.1:18867:18866 \
+  -v clouddive-safe-ws:/workspace \
+  -v clouddive-safe-state:/var/lib/clouddive \
+  -v "$(pwd)/my-config.env:/etc/clouddive/config.env:ro" \
+  -e CLOUDDIVE_AGENT_POLICY=visual-browser \
+  ghcr.io/yuwengueen/clouddive:latest
+
+# Get a 30-min Viewer link or hot-rotate API token with zero downtime
 docker logs clouddive
 docker exec clouddive clouddive-viewer
-# Behind a reverse proxy domain:
-docker exec clouddive clouddive-viewer --url https://desk.example.com
+docker exec clouddive clouddive-rotate-token --url https://desk.example.com
 
-# 2. Or use Docker Compose / guided deploy script (writes 0600 .env + resource limits)
+# 2. Or use Docker Compose / guided deploy script (supports multi-instance & flexible flags)
 docker compose up -d                            # Zero-config compose start
-./docker/deploy.sh up                           # Guided deploy (add `--mirror cnb` in China)
-./docker/deploy.sh status                       # Version, profile, sleep state
+./docker/deploy.sh up --name desk2 --port 18867 --resolution 1280x800 --fps 20 --quality sd --policy visual-browser
+./docker/deploy.sh status                       # Version, tier, profile, policy, sleep state
 ./docker/deploy.sh viewer                       # Mint 30-min Viewer link
+./docker/deploy.sh rotate-token                 # Zero-downtime hot rotation + syncs 0600 .env
 ./docker/deploy.sh update                       # Pull latest image & recreate
 ./docker/deploy.sh down                         # Stop container (keeps /workspace volume)
 
 # 3. Connect local CLI & MCP (`clouddive mcp` works identically with `--backend docker`)
-#    Pass -e CLOUDDIVE_API_TOKEN=... on docker run, or use ./docker/deploy.sh connect
 clouddive init --backend docker --docker-url https://desk.example.com --api-token "<token>"
-# Localhost loopback works over http:// directly:
-# clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token "<token>"
 clouddive doctor
 clouddive up && clouddive viewer --window       # Wakes sleeping desktop if needed
+clouddive rotate-token                          # Remote hot-rotate + auto-updates local 0600 secrets.env
 clouddive down                                  # Sleeps desktop to free RAM (container stays ready)
 ```
 

@@ -751,6 +751,12 @@ export function createAudioStreamHub({
     socket.on("error", () => closeClient(client));
   }
 
+  function disconnectAllClients() {
+    for (const c of [...clients]) {
+      closeClient(c);
+    }
+  }
+
   function shutdown() {
     closedAll = true;
     playingWatchActive = false;
@@ -798,6 +804,7 @@ export function createAudioStreamHub({
     probePlaying,
     setPlayingWatchActive,
     ensureAudio: () => triggerSelfHeal("manual"),
+    disconnectAllClients,
     shutdown,
     stats,
   };

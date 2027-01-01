@@ -3300,6 +3300,7 @@ function normalizeQualityParam(raw) {
   return q === "sd" || q === "ultra" ? q : "hd";
 }
 let requestedMode = ["auto", "h264", "jpeg", "novnc"].includes(params.get("mode")) ? params.get("mode") : "auto";
+let explicitQualityRequested = ["sd", "hd", "ultra"].includes(String(params.get("quality") || "").trim().toLowerCase());
 let requestedQuality = normalizeQualityParam(params.get("quality"));
 let activeCodec = "connecting";
 let lastEffectiveQuality = requestedQuality;
@@ -3842,6 +3843,7 @@ function toggleQuality() {
     return;
   }
   requestedQuality = next;
+  explicitQualityRequested = true;
   stillLock.onLocalUnlock();
   pendingStill = null;
   if (streamWs && streamWs.readyState === WebSocket.OPEN) {
@@ -4407,6 +4409,7 @@ function downgradeH264Decoder(ws) {
   if (isHighAvcCodec(decoderCodec) && !highProfileFailed && h264CodecSupport.get(AVC_BASELINE) !== false && requestedQuality !== "sd") {
     highProfileFailed = true;
     requestedQuality = "sd";
+    explicitQualityRequested = true;
     stillLock.onLocalUnlock();
     pendingStill = null;
     updateHud();
@@ -4633,12 +4636,14 @@ async function startStream(mode = requestedMode) {
       codecParam = "h264";
       if (requestedQuality !== "sd" && !highOk && baseOk) {
         requestedQuality = "sd";
+        explicitQualityRequested = true;
       }
     }
   }
 
   if (isLifecycleInactive()) return;
-  const ws = new WebSocket(wsUrl(`./stream?codec=${codecParam}&quality=${requestedQuality}`));
+  const qualityQuery = explicitQualityRequested ? `&quality=${requestedQuality}` : "";
+  const ws = new WebSocket(wsUrl(`./stream?codec=${codecParam}${qualityQuery}`));
   ws.binaryType = "arraybuffer";
   streamWs = ws;
 
@@ -6154,6 +6159,7 @@ async function handleHostCommand(message) {
   }
   if (message.type === "set_quality" && message.quality) {
     requestedQuality = normalizeQualityParam(message.quality);
+    explicitQualityRequested = true;
     stillLock.onLocalUnlock();
     pendingStill = null;
     if (streamWs && streamWs.readyState === WebSocket.OPEN) {

@@ -116,11 +116,19 @@ RUN printf '%s\n' \
       'if [ "$IS_LOW_MEM" -eq 0 ] && [ "$(printf "%s" "${DESK_PROFILE:-${CLOUDDIVE_PROFILE:-}}" | tr "[:upper:]" "[:lower:]")" = "lite" ]; then' \
       '  IS_LOW_MEM=1' \
       'fi' \
-      'if [ "$IS_LOW_MEM" -eq 1 ]; then' \
-      '  if [ "$HAS_RENDERER_LIMIT" -eq 0 ]; then' \
-      '    EXTRA_ARGS+=("--renderer-process-limit=4")' \
+      '_rlimit_raw="${DESK_CHROME_RENDERER_LIMIT:-${CLOUDDIVE_CHROME_RENDERER_LIMIT:-}}"' \
+      'if [ "$HAS_RENDERER_LIMIT" -eq 0 ]; then' \
+      '  if [[ "$_rlimit_raw" =~ ^[0-9]+$ ]] && [ "$_rlimit_raw" -ge 1 ] && [ "$_rlimit_raw" -le 16 ]; then' \
+      '    EXTRA_ARGS+=("--renderer-process-limit=${_rlimit_raw}")' \
+      '  elif [ "$_rlimit_raw" != "0" ] && [ "$IS_LOW_MEM" -eq 1 ]; then' \
+      '    if [ "$(printf "%s" "${DESK_MACHINE_TIER:-${CLOUDDIVE_MACHINE_TIER:-}}" | tr "[:upper:]" "[:lower:]")" = "micro" ]; then' \
+      '      EXTRA_ARGS+=("--renderer-process-limit=3")' \
+      '    else' \
+      '      EXTRA_ARGS+=("--renderer-process-limit=4")' \
+      '    fi' \
       '  fi' \
-      'else' \
+      'fi' \
+      'if [ "$IS_LOW_MEM" -eq 0 ]; then' \
       '  EXTRA_ARGS+=(--disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows)' \
       'fi' \
       'if [ "$HAS_DISABLED_FEATURES" -eq 0 ]; then' \
@@ -217,6 +225,7 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run /va
     && chmod +x /opt/clouddive/runtime/boot.sh \
                 /opt/clouddive/runtime/docker-entrypoint.sh \
                 /opt/clouddive/runtime/docker-viewer.sh \
+                /opt/clouddive/runtime/docker-rotate-token.sh \
                 /opt/clouddive/runtime/desktop-session.sh \
                 /opt/clouddive/runtime/endstage-save.sh \
                 /opt/clouddive/runtime/server.mjs \
@@ -239,7 +248,8 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run /va
                 /opt/clouddive/runtime/automation/daemon.py \
     && ln -sfn /opt/clouddive/runtime/boot.sh /usr/local/bin/clouddive-boot \
     && ln -sfn /opt/clouddive/runtime/docker-entrypoint.sh /usr/local/bin/clouddive-entrypoint \
-    && ln -sfn /opt/clouddive/runtime/docker-viewer.sh /usr/local/bin/clouddive-viewer
+    && ln -sfn /opt/clouddive/runtime/docker-viewer.sh /usr/local/bin/clouddive-viewer \
+    && ln -sfn /opt/clouddive/runtime/docker-rotate-token.sh /usr/local/bin/clouddive-rotate-token
 
 # Build-time verification of all desktop, IME, and clean-room runtime modules
 RUN node -v | grep -q '^v22\.' \
@@ -289,6 +299,7 @@ RUN node -v | grep -q '^v22\.' \
     && test -x /usr/local/bin/clouddive-boot \
     && test -x /usr/local/bin/clouddive-entrypoint \
     && test -x /usr/local/bin/clouddive-viewer \
+    && test -x /usr/local/bin/clouddive-rotate-token \
     && test -d /var/lib/clouddive \
     && test "$(stat -c %a /var/lib/clouddive)" = "700" \
     && runuser -u clouddive -- test ! -r /var/lib/clouddive \
@@ -314,6 +325,7 @@ RUN node -v | grep -q '^v22\.' \
     && bash -n /opt/clouddive/runtime/boot.sh \
     && bash -n /opt/clouddive/runtime/docker-entrypoint.sh \
     && bash -n /opt/clouddive/runtime/docker-viewer.sh \
+    && bash -n /opt/clouddive/runtime/docker-rotate-token.sh \
     && bash -n /opt/clouddive/runtime/desktop-session.sh \
     && bash -n /opt/clouddive/runtime/endstage-save.sh \
     && test -f /opt/clouddive/runtime/viewer/core/rfb.js \

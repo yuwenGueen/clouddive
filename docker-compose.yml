@@ -29,10 +29,18 @@ services:
       CLOUDDIVE_EPHEMERAL: "${CLOUDDIVE_EPHEMERAL:-1}"
       # Leave blank to auto-generate and persist a strong token in /var/lib/clouddive (outside /workspace):
       CLOUDDIVE_API_TOKEN: "${CLOUDDIVE_API_TOKEN:-}"
-      # Leave blank to auto-detect (<=4C or <6GiB -> lite, else standard), or pin standard|lite:
+      # Leave blank to auto-detect 4-tier (micro/lite/standard/performance), or pin standard|lite:
       CLOUDDIVE_PROFILE: "${CLOUDDIVE_PROFILE:-}"
+      # Default stream FPS (auto|20|30|60) and quality (sd|hd|ultra):
+      CLOUDDIVE_FPS: "${CLOUDDIVE_FPS:-auto}"
+      CLOUDDIVE_QUALITY: "${CLOUDDIVE_QUALITY:-hd}"
       # Optional H.264 bitrate cap in kbps (0 = auto; valid 400..50000, e.g. 2400 for 3-6Mbps VPS):
       CLOUDDIVE_MAX_BITRATE_KBPS: "${CLOUDDIVE_MAX_BITRATE_KBPS:-0}"
+      # Chrome renderer process limit (blank/auto follows tier: micro=3, lite=4, standard/perf=0 unlimited; 1..16 or 0):
+      CLOUDDIVE_CHROME_RENDERER_LIMIT: "${CLOUDDIVE_CHROME_RENDERER_LIMIT:-}"
+      # Agent execution boundary policy (standard | visual-browser | strict-gui) & human pacing (auto | 0 | 1):
+      CLOUDDIVE_AGENT_POLICY: "${CLOUDDIVE_AGENT_POLICY:-standard}"
+      CLOUDDIVE_HUMAN_PACING: "${CLOUDDIVE_HUMAN_PACING:-auto}"
       CLOUDDIVE_DESKTOP_SLEEP_MS: "${CLOUDDIVE_DESKTOP_SLEEP_MS:-30m}"
       CLOUDDIVE_IDLE_TIMEOUT_MS: "${CLOUDDIVE_IDLE_TIMEOUT_MS:-0}"
       # Reverse proxy / subpath security (enable CLOUDDIVE_TRUST_PROXY=1 behind Caddy/Nginx):
@@ -61,6 +69,8 @@ services:
     volumes:
       - clouddive-workspace:/workspace
       - clouddive-state:/var/lib/clouddive
+      # Optional read-only declarative config mount (explicit `environment:` vars always take precedence):
+      # - ./config.env:/etc/clouddive/config.env:ro
     healthcheck:
       test: ["CMD-SHELL", "curl --noproxy '*' -fsS http://127.0.0.1:18866/health | grep -q '\"ready\":true'"]
       interval: 10s

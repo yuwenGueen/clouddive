@@ -18,21 +18,30 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+import { createHash } from "node:crypto";
 import {
   SUPPORTED_SYSTEM_LOCALES,
+  classifyMachineTier,
   extractClientIp,
   isLoopbackIp,
   isPrivateOrLoopbackIp,
+  parseAgentPolicySetting,
   parseBasePath,
+  parseChromeRendererLimit,
   parseDesktopSleepSetting,
   parseEmbedAllowedOrigins,
+  parseFpsSetting,
+  parseHumanPacingDelayRange,
+  parseHumanPacingSetting,
   parseMaxBitrateKbps,
   parseProfileSetting,
+  parseQualitySetting,
   parseTrustProxySetting,
   resolveDesktopEnv,
   resolveDesktopSleepMs,
   toPublicDesktopEnvMeta,
 } from "../runtime/desktop-env.mjs";
+import { buildChatSystemPrompt } from "../runtime/chat-agent.mjs";
 import {
   VIEWER_LANG_STORAGE_KEY,
   applyServerDefaultViewerLang,
@@ -69,6 +78,7 @@ const RESOLUTION_SCRIPT = join(RUNTIME_DIR, "resolution.mjs");
 const SESSION_SCRIPT = join(RUNTIME_DIR, "desktop-session.sh");
 const ENTRYPOINT_SCRIPT = join(RUNTIME_DIR, "docker-entrypoint.sh");
 const VIEWER_SCRIPT = join(RUNTIME_DIR, "docker-viewer.sh");
+const ROTATE_SCRIPT = join(RUNTIME_DIR, "docker-rotate-token.sh");
 const DEPLOY_SCRIPT = join(ROOT, "docker", "deploy.sh");
 
 function makeTempDir(t, prefix = "cd-docker-standalone-") {
@@ -1702,4 +1712,793 @@ test("CLOUDDIVE_VIEWER_LANG controls default unlock & Viewer UI language without
   assert.equal(st.effectiveLang, "ja_JP.UTF-8");
   assert.equal(st.effectiveChromeLang, "ja-JP");
   assert.deepEqual(st.supportedLocales, [...SUPPORTED_SYSTEM_LOCALES]);
+});
+
+test("Agent execution boundary policy (standard / visual-browser / strict-gui) and human pacing", async (t) => {
+  // 1. Parser validation & defaults
+  assert.deepEqual(parseAgentPolicySetting(undefined), { agentPolicy: "standard", valid: true, warning: null });
+  assert.deepEqual(parseAgentPolicySetting("visual-browser"), { agentPolicy: "visual-browser", valid: true, warning: null });
+  assert.deepEqual(parseAgentPolicySetting("STRICT_GUI"), { agentPolicy: "strict-gui", valid: true, warning: null });
+  const badPol = parseAgentPolicySetting("yolo");
+  assert.equal(badPol.valid, false);
+  assert.equal(badPol.agentPolicy, "standard");
+
+  assert.equal(parseHumanPacingSetting("auto", "standard").enabled, false);
+  assert.equal(parseHumanPacingSetting("auto", "visual-browser").enabled, true);
+  assert.equal(parseHumanPacingSetting("auto", "strict-gui").enabled, true);
+  assert.equal(parseHumanPacingSetting("0", "visual-browser").enabled, false);
+  assert.equal(parseHumanPacingSetting("1", "standard").enabled, true);
+  assert.deepEqual(parseHumanPacingDelayRange({ CLOUDDIVE_HUMAN_PACING_MIN_MS: "25", CLOUDDIVE_HUMAN_PACING_MAX_MS: "40" }), { minMs: 25, maxMs: 40 });
+
+  // Built-in chat agent prompt encodes anti-risk boundaries
+  const sysPrompt = buildChatSystemPrompt({ width: 1280, height: 800 });
+  assert.ok(sysPrompt.includes("AGENT_POLICY_BLOCKED"));
+  assert.ok(sysPrompt.includes("HUMAN_CONTROL_ACTIVE"));
+  assert.ok(sysPrompt.includes("严禁"));
+
+  async function bootPolicyServer(extraEnv = {}) {
+    const tmp = makeTempDir(t, "cd-policy-");
+    const stateDir = join(tmp, "state");
+    const runDir = join(tmp, "run");
+    const workDir = join(tmp, "workspace");
+    mkdirSync(stateDir, { recursive: true });
+    mkdirSync(runDir, { recursive: true });
+    mkdirSync(workDir, { recursive: true });
+    writeFileSync(join(stateDir, "ready"), "");
+    const fakeXdotool = join(tmp, "fake-xdotool.sh");
+    writeFileSync(fakeXdotool, "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(fakeXdotool, 0o755);
+
+    const port = await getFreePort();
+    const apiToken = "policy-test-token-0123456789abcdef";
+    const child = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        PATH: process.env.PATH,
+        HOME: tmp,
+        CLOUDDIVE_HOST: "127.0.0.1",
+        CLOUDDIVE_PORT: String(port),
+        CLOUDDIVE_STATE_DIR: stateDir,
+        CLOUDDIVE_RUN_DIR: runDir,
+        CLOUDDIVE_CWD: workDir,
+        CLOUDDIVE_API_TOKEN: apiToken,
+        CLOUDDIVE_BACKEND: "docker",
+        CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+        CLOUDDIVE_SESSION_SCRIPT: join(tmp, "no-session.sh"),
+        CLOUDDIVE_XDOTOOL_BIN: fakeXdotool,
+        CLOUDDIVE_AUDIO: "0",
+        ...extraEnv,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    t.after(() => {
+      try { child.kill("SIGKILL"); } catch {}
+    });
+    const base = `http://127.0.0.1:${port}`;
+    for (let i = 0; i < 40; i++) {
+      try {
+        if ((await fetch(`${base}/health`)).status === 200) break;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    return { base, auth: { authorization: `Bearer ${apiToken}`, "content-type": "application/json" } };
+  }
+
+  // 2. visual-browser mode blocks /web-search, browser(fetch), and batch containing fetch; enables humanPacing
+  const vb = await bootPolicyServer({
+    CLOUDDIVE_AGENT_POLICY: "visual-browser",
+    CLOUDDIVE_HUMAN_PACING: "auto",
+    CLOUDDIVE_HUMAN_PACING_MIN_MS: "0",
+    CLOUDDIVE_HUMAN_PACING_MAX_MS: "0",
+  });
+  const vbHealth = await fetch(`${vb.base}/health`).then((r) => r.json());
+  assert.equal(vbHealth.agentPolicy, "visual-browser");
+  assert.equal(vbHealth.humanPacing, true);
+  const vbStatus = await fetch(`${vb.base}/status`, { headers: vb.auth }).then((r) => r.json());
+  assert.equal(vbStatus.agentPolicy, "visual-browser");
+  assert.equal(vbStatus.humanPacing, true);
+
+  const vbWs = await fetch(`${vb.base}/web-search`, {
+    method: "POST",
+    headers: vb.auth,
+    body: JSON.stringify({ query: "test" }),
+  });
+  assert.equal(vbWs.status, 403);
+  assert.equal((await vbWs.json()).code, "AGENT_POLICY_BLOCKED");
+
+  const vbFetch = await fetch(`${vb.base}/browser`, {
+    method: "POST",
+    headers: vb.auth,
+    body: JSON.stringify({ action: "fetch", url: "/api/me" }),
+  });
+  assert.equal(vbFetch.status, 403);
+  assert.equal((await vbFetch.json()).code, "AGENT_POLICY_BLOCKED");
+
+  const vbBatchFetch = await fetch(`${vb.base}/browser`, {
+    method: "POST",
+    headers: vb.auth,
+    body: JSON.stringify({ action: "batch", steps: [{ action: "url" }, { action: "fetch", url: "/api/me" }] }),
+  });
+  assert.equal(vbBatchFetch.status, 403);
+  assert.equal((await vbBatchFetch.json()).code, "AGENT_POLICY_BLOCKED");
+
+  const vbReadProbe = await fetch(`${vb.base}/browser`, {
+    method: "POST",
+    headers: vb.auth,
+    body: JSON.stringify({ action: "url", observe_current: true }),
+  });
+  assert.equal(vbReadProbe.status, 200);
+
+  // 3. strict-gui mode blocks CDP write/batch/fetch/web-search, allows read-only observation & /desktop X11 with pacing
+  const sg = await bootPolicyServer({
+    CLOUDDIVE_AGENT_POLICY: "strict-gui",
+    CLOUDDIVE_HUMAN_PACING: "auto",
+    CLOUDDIVE_HUMAN_PACING_MIN_MS: "50",
+    CLOUDDIVE_HUMAN_PACING_MAX_MS: "60",
+  });
+  const sgHealth = await fetch(`${sg.base}/health`).then((r) => r.json());
+  assert.equal(sgHealth.agentPolicy, "strict-gui");
+  assert.equal(sgHealth.humanPacing, true);
+
+  for (const blockedBody of [
+    { action: "click", ref: 1 },
+    { action: "fill", ref: 1, value: "hi" },
+    { action: "type", ref: 1, value: "hi" },
+    { action: "evaluate", script: "1+1" },
+    { action: "fetch", url: "/api/me" },
+    { action: "batch", steps: [{ action: "click", ref: 1 }] },
+  ]) {
+    const r = await fetch(`${sg.base}/browser`, {
+      method: "POST",
+      headers: sg.auth,
+      body: JSON.stringify(blockedBody),
+    });
+    assert.equal(r.status, 403, `strict-gui must block ${blockedBody.action}`);
+    assert.equal((await r.json()).code, "AGENT_POLICY_BLOCKED");
+  }
+
+  const sgProbe = await fetch(`${sg.base}/browser`, {
+    method: "POST",
+    headers: sg.auth,
+    body: JSON.stringify({ action: "url", observe_current: true }),
+  });
+  assert.equal(sgProbe.status, 200);
+
+  const t0 = Date.now();
+  const sgDesk = await fetch(`${sg.base}/desktop`, {
+    method: "POST",
+    headers: sg.auth,
+    body: JSON.stringify({ action: "click", x: 100, y: 120 }),
+  });
+  const elapsedMs = Date.now() - t0;
+  assert.equal(sgDesk.status, 200);
+  const sgDeskJson = await sgDesk.json();
+  assert.equal(sgDeskJson.exitCode, 0);
+  assert.ok(elapsedMs >= 40, `Expected human pacing delay >= 40ms, got ${elapsedMs}ms`);
+
+  // 4. standard mode allows /web-search (returns 400 on missing query instead of 403) and keeps humanPacing=false
+  const std = await bootPolicyServer({});
+  const stdHealth = await fetch(`${std.base}/health`).then((r) => r.json());
+  assert.equal(stdHealth.agentPolicy, "standard");
+  assert.equal(stdHealth.humanPacing, false);
+  const stdWs = await fetch(`${std.base}/web-search`, {
+    method: "POST",
+    headers: std.auth,
+    body: JSON.stringify({}),
+  });
+  assert.equal(stdWs.status, 400);
+});
+
+test("4-tier hardware auto-adaptation (micro/lite/standard/performance) and explicit override precedence", async (t) => {
+  // 1. classifyMachineTier matrix
+  assert.equal(classifyMachineTier({ cpus: 2, memMb: 4096 }).tier, "micro");
+  assert.equal(classifyMachineTier({ cpus: 2, memMb: 4096 }).chromeRendererLimit, 3);
+  assert.equal(classifyMachineTier({ cpus: 4, memMb: 3072 }).tier, "micro");
+  assert.equal(classifyMachineTier({ cpus: 4, memMb: 8192 }).tier, "lite");
+  assert.equal(classifyMachineTier({ cpus: 4, memMb: 8192 }).chromeRendererLimit, 4);
+  assert.equal(classifyMachineTier({ cpus: 8, memMb: 6144 }).tier, "lite");
+  assert.equal(classifyMachineTier({ cpus: 8, memMb: 16384 }).tier, "standard");
+  assert.equal(classifyMachineTier({ cpus: 8, memMb: 16384 }).h264Fps, 30);
+  assert.equal(classifyMachineTier({ cpus: 16, memMb: 16384 }).tier, "performance");
+  assert.equal(classifyMachineTier({ cpus: 16, memMb: 16384 }).h264Fps, 60);
+
+  // Stream bitrate differentiation between micro (1800k/2400k) and lite (2400k/3200k)
+  const microSpec = resolveH264EncodingSpec("hd", 1280, 800, 20, { profile: "lite", machineTier: "micro", cpuCount: 2 });
+  assert.equal(microSpec.bitrate, "1800k");
+  assert.equal(microSpec.maxrate, "2400k");
+  const liteTierSpec = resolveH264EncodingSpec("hd", 1280, 800, 20, { profile: "lite", machineTier: "lite", cpuCount: 4 });
+  assert.equal(liteTierSpec.bitrate, "2400k");
+  assert.equal(liteTierSpec.maxrate, "3200k");
+
+  // 2. docker-entrypoint.sh 4-tier auto-adaptation & explicit override precedence
+  const tmp = makeTempDir(t, "cd-4tier-");
+  const wsDir = join(tmp, "workspace");
+  const tokenDir = join(tmp, "token-dir");
+  const stateDir = join(tmp, "state");
+  mkdirSync(wsDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+
+  const port = await getFreePort();
+  const mockSrv = createServer((req, res) => {
+    if (req.url === "/viewer-ticket" && req.method === "POST") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, viewerPath: "/viewer/index.html?ticket=v1.tier.mock" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockSrv.listen(port, "127.0.0.1", r));
+  t.after(() => mockSrv.close());
+
+  const captureFile = join(tmp, "captured.env");
+  const fakeBoot = join(tmp, "fake-boot.sh");
+  writeFileSync(
+    fakeBoot,
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf 'TIER=%s\\nPROFILE=%s\\nRLIMIT=%s\\nRES=%s\\nFPS=%s\\nQUALITY=%s\\nPOLICY=%s\\n' \\
+  "\${CLOUDDIVE_MACHINE_TIER:-}" "\${CLOUDDIVE_PROFILE:-}" "\${CLOUDDIVE_CHROME_RENDERER_LIMIT:-}" \\
+  "\${CLOUDDIVE_RESOLUTION:-}" "\${CLOUDDIVE_FPS:-}" "\${CLOUDDIVE_QUALITY:-}" "\${CLOUDDIVE_AGENT_POLICY:-}" > "${captureFile}"
+`,
+  );
+  chmodSync(fakeBoot, 0o755);
+
+  const cases = [
+    { cpus: "2", mem: "4096", tier: "micro", profile: "lite", rlimit: "3", res: "1280x800", fps: "20(auto)" },
+    { cpus: "4", mem: "8192", tier: "lite", profile: "lite", rlimit: "4", res: "1280x800", fps: "20(auto)" },
+    { cpus: "8", mem: "16384", tier: "standard", profile: "standard", rlimit: "0", res: "1920x1080", fps: "30(auto)" },
+    { cpus: "16", mem: "16384", tier: "performance", profile: "standard", rlimit: "0", res: "1920x1080", fps: "60(auto)" },
+  ];
+  for (const c of cases) {
+    const res = await execFileAsync("bash", [ENTRYPOINT_SCRIPT], {
+      env: {
+        PATH: process.env.PATH,
+        CLOUDDIVE_PORT: String(port),
+        CLOUDDIVE_WORKSPACE: wsDir,
+        CLOUDDIVE_TOKEN_DIR: tokenDir,
+        CLOUDDIVE_STATE_DIR: stateDir,
+        CLOUDDIVE_BOOT_BIN: fakeBoot,
+        CLOUDDIVE_VIEWER_BIN: VIEWER_SCRIPT,
+        CLOUDDIVE_ENTRYPOINT_DETECT_CPUS: c.cpus,
+        CLOUDDIVE_ENTRYPOINT_DETECT_MEM_MB: c.mem,
+        CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT: "1",
+      },
+      encoding: "utf8",
+    });
+    assert.ok(
+      res.stdout.includes(`auto-adapted tier=${c.tier} (effective=${c.cpus}C/${c.mem}MiB -> profile=${c.profile}, res=${c.res}, fps=${c.fps}`),
+      `Unexpected summary for ${c.tier}: ${res.stdout}`,
+    );
+    const cap = readFileSync(captureFile, "utf8");
+    assert.match(cap, new RegExp(`^TIER=${c.tier}$`, "m"));
+    assert.match(cap, new RegExp(`^PROFILE=${c.profile}$`, "m"));
+    assert.match(cap, new RegExp(`^RLIMIT=${c.rlimit}$`, "m"));
+  }
+
+  // Explicit parameters ALWAYS override micro auto-adaptation
+  const overrideRes = await execFileAsync("bash", [ENTRYPOINT_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_WORKSPACE: wsDir,
+      CLOUDDIVE_TOKEN_DIR: tokenDir,
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_BOOT_BIN: fakeBoot,
+      CLOUDDIVE_VIEWER_BIN: VIEWER_SCRIPT,
+      CLOUDDIVE_ENTRYPOINT_DETECT_CPUS: "2",
+      CLOUDDIVE_ENTRYPOINT_DETECT_MEM_MB: "4096",
+      CLOUDDIVE_PROFILE: "standard",
+      CLOUDDIVE_RESOLUTION: "1920x1080",
+      CLOUDDIVE_FPS: "30",
+      CLOUDDIVE_QUALITY: "ultra",
+      CLOUDDIVE_CHROME_RENDERER_LIMIT: "6",
+      CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT: "1",
+    },
+    encoding: "utf8",
+  });
+  assert.ok(overrideRes.stdout.includes("profile=standard, res=1920x1080, fps=30, rendererLimit=6"), overrideRes.stdout);
+  const ovCap = readFileSync(captureFile, "utf8");
+  assert.match(ovCap, /^PROFILE=standard$/m);
+  assert.match(ovCap, /^RLIMIT=6$/m);
+  assert.match(ovCap, /^RES=1920x1080$/m);
+  assert.match(ovCap, /^FPS=30$/m);
+  assert.match(ovCap, /^QUALITY=ultra$/m);
+
+  // 3. Dockerfile clouddive-chrome respects micro=3, explicit limit=6, and explicit 0=unlimited
+  const dockerfile = readFileSync(join(ROOT, "docker", "Dockerfile"), "utf8");
+  const chromeBlockMatch = dockerfile.match(
+    /printf '%s\\n' \\\n\s*'#!\/usr\/bin\/env bash'[\s\S]*?> \/usr\/local\/bin\/clouddive-chrome/,
+  );
+  assert.ok(chromeBlockMatch);
+  const wrapperPath = join(tmp, "clouddive-chrome");
+  spawnSync("sh", ["-c", chromeBlockMatch[0].replace("/usr/local/bin/clouddive-chrome", wrapperPath)], { encoding: "utf8" });
+  chmodSync(wrapperPath, 0o755);
+  const fakeBin = join(tmp, "bin");
+  const fakeProf = join(tmp, "prof");
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(fakeProf, { recursive: true });
+  writeFileSync(join(fakeBin, "google-chrome-stable"), '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n');
+  chmodSync(join(fakeBin, "google-chrome-stable"), 0o755);
+
+  const microChrome = spawnSync("bash", [wrapperPath], {
+    env: { PATH: `${fakeBin}:${process.env.PATH}`, CLOUDDIVE_CHROME_DIR: fakeProf, DESK_LOW_MEM: "1", DESK_MACHINE_TIER: "micro" },
+    encoding: "utf8",
+  });
+  assert.ok(microChrome.stdout.includes("--renderer-process-limit=3"), microChrome.stdout);
+
+  const explicitSix = spawnSync("bash", [wrapperPath], {
+    env: { PATH: `${fakeBin}:${process.env.PATH}`, CLOUDDIVE_CHROME_DIR: fakeProf, DESK_CHROME_RENDERER_LIMIT: "6" },
+    encoding: "utf8",
+  });
+  assert.ok(explicitSix.stdout.includes("--renderer-process-limit=6"), explicitSix.stdout);
+
+  const explicitZero = spawnSync("bash", [wrapperPath], {
+    env: { PATH: `${fakeBin}:${process.env.PATH}`, CLOUDDIVE_CHROME_DIR: fakeProf, DESK_LOW_MEM: "1", DESK_CHROME_RENDERER_LIMIT: "0" },
+    encoding: "utf8",
+  });
+  assert.equal(explicitZero.stdout.includes("--renderer-process-limit="), false);
+});
+
+test("Flexible startup parameters (CLOUDDIVE_FPS/QUALITY/CHROME_RENDERER_LIMIT), declarative config file security, and deploy.sh flags", async (t) => {
+  // 1. Validators
+  assert.deepEqual(parseFpsSetting("30"), { fpsMode: 30, valid: true, warning: null });
+  assert.deepEqual(parseFpsSetting("auto"), { fpsMode: "auto", valid: true, warning: null });
+  assert.equal(parseFpsSetting("99").valid, false);
+  assert.deepEqual(parseQualitySetting("sd"), { quality: "sd", valid: true, warning: null });
+  assert.deepEqual(parseQualitySetting("ultra"), { quality: "ultra", valid: true, warning: null });
+  assert.equal(parseQualitySetting("4k").valid, false);
+  assert.equal(parseChromeRendererLimit("5", { lowMem: false }).chromeRendererLimit, 5);
+  assert.equal(parseChromeRendererLimit("0", { lowMem: true, machineTier: "micro" }).chromeRendererLimit, 0);
+  assert.equal(parseChromeRendererLimit("auto", { lowMem: true, machineTier: "micro" }).chromeRendererLimit, 3);
+  assert.equal(parseChromeRendererLimit("99", { lowMem: true, machineTier: "lite" }).valid, false);
+
+  // 2. Live server applies CLOUDDIVE_FPS=30, CLOUDDIVE_QUALITY=sd, CLOUDDIVE_CHROME_RENDERER_LIMIT=5 at boot
+  const tmp = makeTempDir(t, "cd-flex-params-");
+  const stateDir = join(tmp, "state");
+  const runDir = join(tmp, "run");
+  const workDir = join(tmp, "workspace");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(join(stateDir, "ready"), "");
+
+  const port = await getFreePort();
+  const apiToken = "flex-params-token-0123456789abcdef";
+  const child = spawn(process.execPath, [SERVER_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: tmp,
+      CLOUDDIVE_HOST: "127.0.0.1",
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_RUN_DIR: runDir,
+      CLOUDDIVE_CWD: workDir,
+      CLOUDDIVE_API_TOKEN: apiToken,
+      CLOUDDIVE_BACKEND: "docker",
+      CLOUDDIVE_CPUS: "4",
+      CLOUDDIVE_MEM_MB: "8192",
+      CLOUDDIVE_PROFILE: "lite",
+      CLOUDDIVE_FPS: "30",
+      CLOUDDIVE_QUALITY: "sd",
+      CLOUDDIVE_CHROME_RENDERER_LIMIT: "5",
+      CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      CLOUDDIVE_SESSION_SCRIPT: join(tmp, "no-session.sh"),
+      CLOUDDIVE_AUDIO: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    try { child.kill("SIGKILL"); } catch {}
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  let health = null;
+  for (let i = 0; i < 40; i++) {
+    try {
+      const r = await fetch(`${base}/health`);
+      if (r.status === 200) {
+        health = await r.json();
+        break;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  assert.ok(health);
+  assert.equal(health.machineTier, "lite");
+  assert.equal(health.effectiveMemMb, 8192);
+  assert.equal(health.chromeRendererLimit, 5);
+  assert.equal(health.fpsMode, 30);
+  assert.equal(health.fps, 30);
+  assert.equal(health.defaultQuality, "sd");
+
+  // StreamHub honors defaultQuality="sd" when WS query omits ?quality=
+  const hub = createStreamHub({
+    width: 1280,
+    height: 800,
+    cpuCount: 4,
+    profile: "lite",
+    machineTier: "lite",
+    fpsMode: 30,
+    defaultQuality: "sd",
+    capabilitiesOverride: { hasFfmpeg: true, hasH264: true, hasPng: true },
+    customProducerFactory: {
+      startJpeg: () => ({ kill() {} }),
+      captureStill: async () => null,
+    },
+  });
+  t.after(() => hub.shutdown());
+  const wsWrites = [];
+  const fakeSock = {
+    destroyed: false,
+    writableLength: 0,
+    setNoDelay() {},
+    write(chunk) { wsWrites.push(Buffer.from(chunk)); return true; },
+    end() { this.destroyed = true; },
+    destroy() { this.destroyed = true; },
+    on() {},
+  };
+  await hub.handleUpgrade(
+    { url: "/viewer/stream?codec=jpeg", headers: { "sec-websocket-key": Buffer.from("def-qual-key1234").toString("base64") } },
+    fakeSock,
+    Buffer.alloc(0),
+  );
+  const { frames } = decodeWsFrames(Buffer.concat(wsWrites.slice(1)));
+  const hello = JSON.parse(frames.find((f) => f.opcode === 0x01).payload.toString("utf8"));
+  assert.equal(hello.quality, "sd");
+  assert.equal(hello.fpsMode, 30);
+  assert.equal(hub.stats().defaultQuality, "sd");
+
+  // 3. docker-entrypoint.sh declarative config file allowlist + anti-injection + precedence (-e > config > auto)
+  const pwnFile = join(tmp, "pwned");
+  const cfgFile = join(tmp, "config.env");
+  writeFileSync(
+    cfgFile,
+    [
+      "# Safe declarative config",
+      "CLOUDDIVE_FPS=30",
+      "CLOUDDIVE_QUALITY=sd",
+      "CLOUDDIVE_AGENT_POLICY=visual-browser",
+      "TZ=Asia/Tokyo",
+      `CLOUDDIVE_START_URL="https://example.com/$(touch ${pwnFile})"`,
+      `PATH=/tmp/evil`,
+      `LD_PRELOAD=/tmp/evil.so`,
+      `CLOUDDIVE_BOOT_BIN=/bin/evil`,
+      `$(touch ${pwnFile})`,
+    ].join("\n") + "\n",
+  );
+  const capEnv = join(tmp, "cfg-boot.env");
+  const fakeBoot = join(tmp, "cfg-boot.sh");
+  writeFileSync(
+    fakeBoot,
+    `#!/usr/bin/env bash
+printf 'FPS=%s\\nQUALITY=%s\\nPOLICY=%s\\nTZ=%s\\nLD_PRELOAD=%s\\nSTART_URL=%s\\n' \\
+  "\${CLOUDDIVE_FPS:-}" "\${CLOUDDIVE_QUALITY:-}" "\${CLOUDDIVE_AGENT_POLICY:-}" \\
+  "\${TZ:-}" "\${LD_PRELOAD:-}" "\${CLOUDDIVE_START_URL:-}" > "${capEnv}"
+`,
+  );
+  chmodSync(fakeBoot, 0o755);
+
+  const mockPort = await getFreePort();
+  const mockSrv = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, viewerPath: "/viewer/index.html?ticket=v1.cfg" }));
+  });
+  await new Promise((r) => mockSrv.listen(mockPort, "127.0.0.1", r));
+  t.after(() => mockSrv.close());
+
+  const cfgRes = await execFileAsync("bash", [ENTRYPOINT_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      CLOUDDIVE_PORT: String(mockPort),
+      CLOUDDIVE_WORKSPACE: workDir,
+      CLOUDDIVE_TOKEN_DIR: join(tmp, "cfg-tok"),
+      CLOUDDIVE_STATE_DIR: join(tmp, "cfg-st"),
+      CLOUDDIVE_BOOT_BIN: fakeBoot,
+      CLOUDDIVE_VIEWER_BIN: VIEWER_SCRIPT,
+      CLOUDDIVE_CONFIG_FILE: cfgFile,
+      CLOUDDIVE_QUALITY: "ultra", // explicit -e MUST beat config.env's sd
+      CLOUDDIVE_ENTRYPOINT_DETECT_CPUS: "4",
+      CLOUDDIVE_ENTRYPOINT_DETECT_MEM_MB: "8192",
+      CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT: "1",
+    },
+    encoding: "utf8",
+  });
+  assert.equal(existsSync(pwnFile), false, "config.env parser must NEVER execute shell command substitution");
+  assert.match(cfgRes.stderr, /ignoring disallowed key 'PATH'/);
+  assert.match(cfgRes.stderr, /ignoring disallowed key 'LD_PRELOAD'/);
+  assert.match(cfgRes.stderr, /ignoring disallowed key 'CLOUDDIVE_BOOT_BIN'/);
+  const capText = readFileSync(capEnv, "utf8");
+  assert.match(capText, /^FPS=30$/m);
+  assert.match(capText, /^QUALITY=ultra$/m, "Explicit -e CLOUDDIVE_QUALITY must win over config.env");
+  assert.match(capText, /^POLICY=visual-browser$/m);
+  assert.match(capText, /^TZ=Asia\/Tokyo$/m);
+  assert.match(capText, /^LD_PRELOAD=$/m);
+
+  // 4. deploy.sh supports --name, --resolution, --fps, --quality, --policy, --bitrate, --config-file
+  const envMulti = join(tmp, "desk2.env");
+  const dRes = spawnSync(
+    "bash",
+    [
+      DEPLOY_SCRIPT, "up", "--init-only",
+      "--name", "desk2",
+      "--port", "18877",
+      "--resolution", "1600x900",
+      "--fps", "30",
+      "--quality", "ultra",
+      "--policy", "visual-browser",
+      "--bitrate", "2800",
+      "--config-file", cfgFile,
+      "--env-file", envMulti,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(dRes.status, 0, dRes.stderr);
+  const dContent = readFileSync(envMulti, "utf8");
+  assert.match(dContent, /^CLOUDDIVE_CONTAINER_NAME=desk2$/m);
+  assert.match(dContent, /^CLOUDDIVE_PORT=18877$/m);
+  assert.match(dContent, /^CLOUDDIVE_RESOLUTION=1600x900$/m);
+  assert.match(dContent, /^CLOUDDIVE_FPS=30$/m);
+  assert.match(dContent, /^CLOUDDIVE_QUALITY=ultra$/m);
+  assert.match(dContent, /^CLOUDDIVE_AGENT_POLICY=visual-browser$/m);
+  assert.match(dContent, /^CLOUDDIVE_MAX_BITRATE_KBPS=2800$/m);
+  assert.match(dContent, /^CLOUDDIVE_CONFIG_FILE=/m);
+});
+
+test("Zero-downtime API token hot rotation: POST /auth/rotate-token, SIGHUP, active WS/SSE eviction, docker-rotate-token.sh, deploy.sh rotate-token & restart anti-rollback", async (t) => {
+  const tmp = makeTempDir(t, "cd-rotate-");
+  const stateDir = join(tmp, "state");
+  const runDir = join(tmp, "run");
+  const workDir = join(tmp, "workspace");
+  const tokenDir = join(tmp, "token-dir");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(stateDir, "ready"), "");
+
+  const port = await getFreePort();
+  const token1 = "initial-rotate-token-0123456789abcdef";
+  const child = spawn(process.execPath, [SERVER_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: tmp,
+      CLOUDDIVE_HOST: "127.0.0.1",
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_RUN_DIR: runDir,
+      CLOUDDIVE_CWD: workDir,
+      CLOUDDIVE_TOKEN_DIR: tokenDir,
+      CLOUDDIVE_API_TOKEN: token1,
+      CLOUDDIVE_BACKEND: "docker",
+      CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      CLOUDDIVE_SESSION_SCRIPT: join(tmp, "no-session.sh"),
+      CLOUDDIVE_AUDIO: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let srvLogs = "";
+  child.stdout.on("data", (d) => (srvLogs += d.toString()));
+  child.stderr.on("data", (d) => (srvLogs += d.toString()));
+  t.after(() => {
+    try { child.kill("SIGKILL"); } catch {}
+  });
+  writeFileSync(join(stateDir, "server.pid"), `${child.pid}\n`);
+
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 40; i++) {
+    try {
+      if ((await fetch(`${base}/health`)).status === 200) break;
+    } catch {}
+    await new Promise((r) => setTimeout(r, 60));
+  }
+
+  // Mint ticket + session cookie under token1
+  const tk1 = await fetch(`${base}/viewer-ticket`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token1}` },
+  }).then((r) => r.json());
+  assert.equal(tk1.ok, true);
+  const ex1 = await fetch(`${base}/?ticket=${encodeURIComponent(tk1.ticket)}`, { redirect: "manual" });
+  assert.equal(ex1.status, 302);
+  const cookie1 = (ex1.headers.get("set-cookie") || "").split(";")[0];
+  assert.ok(cookie1.startsWith("clouddive_viewer="));
+
+  // Verify Cookie-only POST /auth/rotate-token is REJECTED with 401 (Bearer-only anti-CSRF!)
+  const cookieRotate = await fetch(`${base}/auth/rotate-token`, {
+    method: "POST",
+    headers: { cookie: cookie1, origin: base, "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(cookieRotate.status, 401, "Cookie-only POST /auth/rotate-token must return 401");
+
+  // Open an active SSE /viewer/events stream AND an active WS /viewer/input connection under cookie1
+  const { closed: sseClosed } = await new Promise((resolveReady, rejectReady) => {
+    const req = createConnection({ host: "127.0.0.1", port });
+    let ready = false;
+    let buf = "";
+    let closeResolve;
+    const closedPromise = new Promise((r) => { closeResolve = r; });
+    req.on("error", (err) => { if (!ready) rejectReady(err); else closeResolve(true); });
+    req.on("close", () => closeResolve(true));
+    req.on("end", () => closeResolve(true));
+    req.on("connect", () => {
+      req.write(`GET /viewer/events HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: ${cookie1}\r\n\r\n`);
+    });
+    req.on("data", (d) => {
+      if (!ready) {
+        buf += d.toString("latin1");
+        if (buf.includes("\r\n\r\n")) {
+          ready = true;
+          assert.ok(buf.startsWith("HTTP/1.1 200"));
+          resolveReady({ closed: closedPromise });
+        }
+      }
+    });
+  });
+  const { closed: wsInputClosed } = await new Promise((resolveReady, rejectReady) => {
+    const sock = createConnection({ host: "127.0.0.1", port });
+    let buf = "";
+    let upgraded = false;
+    let closeResolve;
+    const closedPromise = new Promise((r) => { closeResolve = r; });
+    sock.on("error", (err) => { if (!upgraded) rejectReady(err); else closeResolve(true); });
+    sock.on("close", () => closeResolve(true));
+    sock.on("end", () => closeResolve(true));
+    sock.on("connect", () => {
+      const key = Buffer.from("rot-ws-input1234").toString("base64");
+      sock.write(
+        `GET /viewer/input HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nCookie: ${cookie1}\r\n` +
+          `Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    sock.on("data", (d) => {
+      if (!upgraded) {
+        buf += d.toString("latin1");
+        if (buf.includes("\r\n\r\n")) {
+          upgraded = true;
+          assert.ok(buf.startsWith("HTTP/1.1 101"));
+          resolveReady({ closed: closedPromise });
+        }
+      }
+    });
+  });
+  await new Promise((r) => setTimeout(r, 80));
+
+  // Rotate via Bearer POST /auth/rotate-token (auto-generate 48-char hex)
+  const rot1Resp = await fetch(`${base}/auth/rotate-token`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token1}`, "content-type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(rot1Resp.status, 200);
+  const rot1 = await rot1Resp.json();
+  assert.equal(rot1.ok, true);
+  assert.equal(rot1.tokenEpoch, 2);
+  assert.match(rot1.newToken, /^[0-9a-f]{48}$/);
+  assert.notEqual(rot1.newToken, token1);
+  assert.match(rot1.viewerPath, /^\/viewer\/index\.html\?ticket=/);
+  assert.equal(srvLogs.includes(rot1.newToken), false, "newToken must NEVER appear in server logs");
+
+  // Active SSE and WS connections MUST be forcibly closed immediately on rotation
+  const [sseDidClose, wsDidClose] = await Promise.all([
+    Promise.race([sseClosed, new Promise((r) => setTimeout(() => r(false), 1500))]),
+    Promise.race([wsInputClosed, new Promise((r) => setTimeout(() => r(false), 1500))]),
+  ]);
+  assert.equal(sseDidClose, true, "Active SSE stream must be terminated on token rotation");
+  assert.equal(wsDidClose, true, "Active WS /viewer/input must be terminated on token rotation");
+
+  // Old Bearer token, old ?ticket=, and old Cookie MUST all immediately fail with 401
+  assert.equal((await fetch(`${base}/status`, { headers: { authorization: `Bearer ${token1}` } })).status, 401);
+  assert.equal((await fetch(`${base}/viewer/state`, { headers: { "x-clouddive-ticket": tk1.ticket } })).status, 401);
+  assert.equal((await fetch(`${base}/viewer/state`, { headers: { cookie: cookie1 } })).status, 401);
+
+  // New Bearer token and new viewerPath ticket immediately succeed
+  const st2 = await fetch(`${base}/status`, { headers: { authorization: `Bearer ${rot1.newToken}` } });
+  assert.equal(st2.status, 200);
+  assert.equal((await st2.json()).tokenEpoch, 2);
+
+  // Persisted 0600 files & token-meta.json recorded rotatedFromEnvHash = sha256(token1)
+  assert.equal(statSync(join(tokenDir, "api-token")).mode & 0o777, 0o600);
+  assert.equal(readFileSync(join(tokenDir, "api-token"), "utf8").trim(), rot1.newToken);
+  const meta1 = JSON.parse(readFileSync(join(tokenDir, "token-meta.json"), "utf8"));
+  assert.equal(meta1.rotatedFromEnvHash, createHash("sha256").update(token1).digest("hex"));
+
+  // SIGHUP refuses world-readable active-token (0644)
+  const insecureTok = "insecure-perm-token-0123456789abcdef";
+  writeFileSync(join(tokenDir, "active-token"), `${insecureTok}\n`, { mode: 0o644 });
+  chmodSync(join(tokenDir, "active-token"), 0o644);
+  child.kill("SIGHUP");
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal((await fetch(`${base}/status`, { headers: { authorization: `Bearer ${insecureTok}` } })).status, 401);
+  assert.equal((await fetch(`${base}/status`, { headers: { authorization: `Bearer ${rot1.newToken}` } })).status, 200);
+
+  // docker-rotate-token.sh rotates via SIGHUP, verifies /viewer-ticket, hides raw token by default
+  const token3 = "script-rotated-token-0123456789abcdef";
+  const shRot = await execFileAsync("bash", [ROTATE_SCRIPT, "--set", token3, "--url", "https://desk.example.com"], {
+    env: {
+      PATH: process.env.PATH,
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_TOKEN_DIR: tokenDir,
+      CLOUDDIVE_WORKSPACE: workDir,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(shRot.stdout.includes(token3), false, "docker-rotate-token.sh must hide plaintext token without --show");
+  assert.match(shRot.stdout, /https:\/\/desk\.example\.com\/viewer\/index\.html\?ticket=/);
+  assert.equal((await fetch(`${base}/status`, { headers: { authorization: `Bearer ${rot1.newToken}` } })).status, 401);
+  const st3 = await fetch(`${base}/status`, { headers: { authorization: `Bearer ${token3}` } });
+  assert.equal(st3.status, 200);
+  assert.equal((await st3.json()).tokenEpoch, 3);
+
+  // docker/deploy.sh rotate-token syncs 0600 .env & prints raw token ONLY with --show
+  const deployEnv = join(tmp, "deploy.env");
+  writeFileSync(deployEnv, `CLOUDDIVE_API_TOKEN=${token3}\nCLOUDDIVE_PORT=${port}\n`, { mode: 0o600 });
+  const depRot = await execFileAsync("bash", [DEPLOY_SCRIPT, "rotate-token", "--env-file", deployEnv], {
+    env: { PATH: process.env.PATH },
+    encoding: "utf8",
+  });
+  const token4 = readFileSync(deployEnv, "utf8").match(/^CLOUDDIVE_API_TOKEN=([0-9a-f]+)$/m)?.[1];
+  assert.ok(token4 && token4.length === 48);
+  assert.equal(depRot.stdout.includes(token4), false, "deploy.sh rotate-token must hide raw token without --show");
+  assert.match(depRot.stdout, /Viewer \(30 min\):/);
+  assert.equal((await fetch(`${base}/status`, { headers: { authorization: `Bearer ${token3}` } })).status, 401);
+  assert.equal((await fetch(`${base}/status`, { headers: { authorization: `Bearer ${token4}` } })).status, 200);
+
+  // Restart anti-rollback protection in docker-entrypoint.sh
+  const rbDir = join(tmp, "rollback");
+  const rbTokDir = join(rbDir, "tok");
+  const rbCap = join(rbDir, "boot.token");
+  mkdirSync(rbDir, { recursive: true });
+  const rbBoot = join(rbDir, "boot.sh");
+  writeFileSync(rbBoot, `#!/usr/bin/env bash\nprintf '%s' "$CLOUDDIVE_API_TOKEN" > "${rbCap}"\n`);
+  chmodSync(rbBoot, 0o755);
+
+  const mockPort = await getFreePort();
+  const mockSrv = createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, viewerPath: "/viewer/index.html?ticket=v1.rb" }));
+  });
+  await new Promise((r) => mockSrv.listen(mockPort, "127.0.0.1", r));
+  t.after(() => mockSrv.close());
+
+  const oldEnvKey = "original-env-token-0123456789abcdef";
+  const rotatedKey = "rotated-persisted-key-0123456789abcd";
+  const brandNewEnvKey = "brand-new-override-key-9876543210fed";
+  const rbBaseEnv = {
+    PATH: process.env.PATH,
+    CLOUDDIVE_PORT: String(mockPort),
+    CLOUDDIVE_WORKSPACE: workDir,
+    CLOUDDIVE_TOKEN_DIR: rbTokDir,
+    CLOUDDIVE_STATE_DIR: join(rbDir, "st"),
+    CLOUDDIVE_BOOT_BIN: rbBoot,
+    CLOUDDIVE_VIEWER_BIN: VIEWER_SCRIPT,
+    CLOUDDIVE_ENTRYPOINT_DETECT_CPUS: "4",
+    CLOUDDIVE_ENTRYPOINT_DETECT_MEM_MB: "8192",
+    CLOUDDIVE_ENTRYPOINT_EXIT_AFTER_BOOT: "1",
+  };
+
+  // Boot 1 with oldEnvKey
+  await execFileAsync("bash", [ENTRYPOINT_SCRIPT], { env: { ...rbBaseEnv, CLOUDDIVE_API_TOKEN: oldEnvKey }, encoding: "utf8" });
+  assert.equal(readFileSync(rbCap, "utf8"), oldEnvKey);
+
+  // Simulate online rotation having persisted rotatedKey & rotatedFromEnvHash=sha256(oldEnvKey)
+  writeFileSync(join(rbTokDir, "api-token"), `${rotatedKey}\n`, { mode: 0o600 });
+  writeFileSync(join(rbTokDir, "active-token"), `${rotatedKey}\n`, { mode: 0o600 });
+  writeFileSync(
+    join(rbTokDir, "token-meta.json"),
+    JSON.stringify({ rotatedAt: "2027-01-01T00:00:00Z", rotatedFromEnvHash: createHash("sha256").update(oldEnvKey).digest("hex"), source: "api" }),
+    { mode: 0o600 },
+  );
+
+  // Boot 2 (docker restart with SAME oldEnvKey) -> MUST keep rotatedKey!
+  const rb2 = await execFileAsync("bash", [ENTRYPOINT_SCRIPT], { env: { ...rbBaseEnv, CLOUDDIVE_API_TOKEN: oldEnvKey }, encoding: "utf8" });
+  assert.equal(readFileSync(rbCap, "utf8"), rotatedKey, "Restart with rotated-out env token must preserve rotated key");
+  assert.match(rb2.stdout, /preserving previously rotated API token/);
+  assert.match(rb2.stdout, /token=rotated-persisted/);
+
+  // Boot 3 (recreate with brandNewEnvKey) -> MUST adopt brandNewEnvKey!
+  const rb3 = await execFileAsync("bash", [ENTRYPOINT_SCRIPT], { env: { ...rbBaseEnv, CLOUDDIVE_API_TOKEN: brandNewEnvKey }, encoding: "utf8" });
+  assert.equal(readFileSync(rbCap, "utf8"), brandNewEnvKey, "Brand new CLOUDDIVE_API_TOKEN env must override rotated key");
+  assert.match(rb3.stdout, /token=env/);
 });

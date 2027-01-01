@@ -4,6 +4,7 @@
 import http.server
 import json
 import os
+import secrets
 import shutil
 import socketserver
 import stat
@@ -33,6 +34,9 @@ class _MockGatewayState:
         self.version = "1.0.0"
         self.profile = "lite"
         self.low_mem = True
+        self.api_token = TEST_TOKEN
+        self.token_epoch = 1
+        self.rotate_calls = []
 
 
 def _start_mock_gateway(state: _MockGatewayState):
@@ -49,7 +53,7 @@ def _start_mock_gateway(state: _MockGatewayState):
             self.wfile.write(raw)
 
         def _check_auth(self):
-            if self.headers.get("Authorization") != f"Bearer {TEST_TOKEN}":
+            if self.headers.get("Authorization") != f"Bearer {state.api_token}":
                 self._send_json(401, {"error": "unauthorized"})
                 return False
             return True
@@ -124,6 +128,28 @@ def _start_mock_gateway(state: _MockGatewayState):
             if not self._check_auth():
                 return
             body = self._read_body()
+            if path == "/auth/rotate-token":
+                state.rotate_calls.append(body)
+                new_tok = str(body.get("newToken") or "").strip() if isinstance(body, dict) else ""
+                if not new_tok:
+                    new_tok = secrets.token_hex(24)
+                elif len(new_tok) < 16:
+                    self._send_json(400, {"ok": False, "error": "API token must be at least 16 characters."})
+                    return
+                state.api_token = new_tok
+                state.token_epoch += 1
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "rotatedAt": "2027-01-01T12:00:00Z",
+                        "tokenEpoch": state.token_epoch,
+                        "newToken": new_tok,
+                        "tokenPrefix": f"{new_tok[:4]}****",
+                        "viewerPath": f"/viewer/index.html?ticket=v1.ep{state.token_epoch}.sig",
+                    },
+                )
+                return
             if path == "/desktop/wake":
                 was_sleeping = state.sleeping
                 state.sleeping = False
@@ -530,8 +556,12 @@ class DockerBackendTests(unittest.TestCase):
 
         tools = responses[2]["result"]["tools"]
         self.assertEqual(len(tools), 18)
-        up_tool = next(t for t in tools if t["name"] == "clouddive_up")
-        self.assertIn("Docker", up_tool["description"])
+        tool_map = {t["name"]: t for t in tools}
+        self.assertIn("Docker", tool_map["clouddive_up"]["description"])
+        self.assertIn("AGENT_POLICY_BLOCKED", tool_map["clouddive_web_search"]["description"])
+        self.assertIn("HUMAN_CONTROL_ACTIVE", tool_map["clouddive_browser"]["description"])
+        self.assertIn("strict-gui", tool_map["clouddive_desktop"]["description"])
+        self.assertIn("curl", tool_map["clouddive_exec"]["description"])
 
         def tool_json(req_id):
             resp = responses[req_id]
@@ -563,6 +593,61 @@ class DockerBackendTests(unittest.TestCase):
         dn_out = tool_json(9)
         self.assertEqual(dn_out["action"], "desktop-sleep")
         self.assertEqual(self.state.sleeping, True)
+
+    def test_rotate_token_cli_updates_local_secrets_and_clears_cache(self):
+        init_r = self._run(
+            "init",
+            "--backend", "docker",
+            "--docker-url", self.gw_url,
+            "--api-token", TEST_TOKEN,
+            "--json",
+        )
+        self.assertEqual(init_r.returncode, 0, init_r.stderr)
+
+        # Populate state.json cache first via up
+        up_r = self._run("up", "--json")
+        self.assertEqual(up_r.returncode, 0, up_r.stderr)
+        self.assertTrue((self.cfg_dir / "state.json").is_file())
+
+        # Reject short --set token locally before calling gateway
+        bad_r = self._run("rotate-token", "--set", "too-short", "--json")
+        self.assertNotEqual(bad_r.returncode, 0)
+        self.assertEqual(len(self.state.rotate_calls), 0)
+
+        # Auto-generated rotation: hides newToken by default, updates 0600 secrets.env, clears state.json
+        rot1 = self._run("rotate-token", "--json")
+        self.assertEqual(rot1.returncode, 0, rot1.stderr)
+        d1 = json.loads(rot1.stdout)
+        self.assertEqual(d1["ok"], True)
+        self.assertEqual(d1["tokenEpoch"], 2)
+        self.assertNotIn("newToken", d1)
+        self.assertNotIn(self.state.api_token, rot1.stdout, "rotate-token must hide plaintext token without --show")
+        self.assertIn("/viewer/index.html?ticket=v1.ep2.sig", d1["viewerUrl"])
+        self.assertFalse((self.cfg_dir / "state.json").exists(), "rotate-token must clear cached active state")
+
+        sec_path = self.cfg_dir / "secrets.env"
+        self.assertEqual(stat.S_IMODE(sec_path.stat().st_mode), 0o600)
+        self.assertIn(f"CLOUDDIVE_API_TOKEN={self.state.api_token}", sec_path.read_text("utf-8"))
+
+        # Subsequent status works immediately using the newly rotated token
+        st_after = self._run("status", "--json")
+        self.assertEqual(st_after.returncode, 0, st_after.stderr)
+        self.assertEqual(json.loads(st_after.stdout)["runningCount"], 1)
+
+        # Explicit --set + --show returns newToken once and updates secrets.env again
+        explicit_tok = "explicit-cli-rotated-token-9876543210"
+        rot2 = self._run("rotate-token", "--set", explicit_tok, "--show", "--json")
+        self.assertEqual(rot2.returncode, 0, rot2.stderr)
+        d2 = json.loads(rot2.stdout)
+        self.assertEqual(d2["ok"], True)
+        self.assertEqual(d2["tokenEpoch"], 3)
+        self.assertEqual(d2["newToken"], explicit_tok)
+        self.assertEqual(self.state.api_token, explicit_tok)
+        self.assertIn(f"CLOUDDIVE_API_TOKEN={explicit_tok}", sec_path.read_text("utf-8"))
+
+        st_after2 = self._run("status", "--json")
+        self.assertEqual(st_after2.returncode, 0, st_after2.stderr)
+        self.assertEqual(json.loads(st_after2.stdout)["runningCount"], 1)
 
 
 if __name__ == "__main__":

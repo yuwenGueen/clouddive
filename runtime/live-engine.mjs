@@ -1042,17 +1042,22 @@ export function createLiveEngine({
     socket.on("error", cleanup);
   }
 
-  function shutdown() {
+  function disconnectAllSessions() {
     for (const s of [...activeSessions]) {
       try { s.close(); } catch {}
     }
     activeSessions.clear();
+  }
+
+  function shutdown() {
+    disconnectAllSessions();
     debug.shutdown();
   }
 
   return {
     getProvidersInfo,
     handleUpgrade,
+    disconnectAllSessions,
     shutdown,
     activeCount: () => activeSessions.size,
     debugApi: debug.api,
