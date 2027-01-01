@@ -59,6 +59,16 @@ docker logs clouddive
 docker exec clouddive clouddive-viewer
 ```
 
+**Single-Image Language & Region Flags** (explicit flags always override `CLOUDDIVE_REGION`):
+
+| Env var | Default (Docker) | Examples / Options |
+| --- | --- | --- |
+| `CLOUDDIVE_REGION` | `auto` (global) | `global` (Google + EN + UTC) / `cn` (Baidu + ZH + Shanghai) |
+| `CLOUDDIVE_TZ` (or `TZ`) | `UTC` | `Asia/Tokyo`, `Asia/Shanghai`, `America/New_York` |
+| `CLOUDDIVE_LANG` | `en_US.UTF-8` | 8 built-in UTF-8 locales: `en`, `zh`, `zh-TW`, `ja`, `ko`, `fr`, `de`, `es` |
+| `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`, `google`, `baidu`, `bing`, `duckduckgo` |
+| `CLOUDDIVE_VIEWER_LANG` | `auto` (browser) | `zh` / `en` (initial Viewer UI language; never overrides manual toggle) |
+
 For Compose management (`./docker/deploy.sh up`), remote HTTPS with [`docker/Caddyfile.example`](docker/Caddyfile.example), or connecting local CLI/MCP (`clouddive init --backend docker`), see [advanced setup](docs/advanced-setup.md).
 
 ## Level 2 · Ask an AI agent

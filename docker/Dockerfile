@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       zstd xz-utils unzip p7zip-full sqlite3 jq procps libatomic1 \
       dbus dbus-x11 openssh-client openssh-server \
       iputils-ping dnsutils netcat-openbsd \
-    && sed -i 's/^# *\(en_US\.UTF-8\|zh_CN\.UTF-8\)/\1/' /etc/locale.gen \
+    && sed -i 's/^# *\(\(en_US\|zh_CN\|zh_TW\|ja_JP\|ko_KR\|fr_FR\|de_DE\|es_ES\)\.UTF-8\)/\1/' /etc/locale.gen \
     && locale-gen \
     && rm -rf /var/lib/apt/lists/*
 
@@ -243,6 +243,9 @@ RUN mkdir -p /opt/clouddive/runtime/viewer /tmp/clouddive /tmp/clouddive-run /va
 
 # Build-time verification of all desktop, IME, and clean-room runtime modules
 RUN node -v | grep -q '^v22\.' \
+    && for loc in en_US zh_CN zh_TW ja_JP ko_KR fr_FR de_DE es_ES; do \
+         locale -a | grep -qiE "^${loc}\.utf-?8$" || { echo "Missing system locale: ${loc}.UTF-8" >&2; exit 1; }; \
+       done \
     && python3 -c "import playwright, websockify, PIL; print('python deps ok')" \
     && google-chrome-stable --version \
     && test -f /etc/opt/chrome/policies/managed/clouddive.json \

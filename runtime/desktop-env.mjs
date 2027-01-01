@@ -48,6 +48,18 @@ export const DEFAULT_IDLE_TIMEOUT_MS = 1_800_000;
 export const DEFAULT_DESKTOP_SLEEP_MS = 0;
 export const VALID_PROFILES = Object.freeze(["standard", "lite"]);
 export const VALID_REGIONS = Object.freeze(["auto", "global", "cn"]);
+export const VALID_VIEWER_LANGS = Object.freeze(["auto", "zh", "en"]);
+export const SUPPORTED_SYSTEM_LOCALES = Object.freeze([
+  "en_US.UTF-8",
+  "zh_CN.UTF-8",
+  "zh_TW.UTF-8",
+  "ja_JP.UTF-8",
+  "ko_KR.UTF-8",
+  "fr_FR.UTF-8",
+  "de_DE.UTF-8",
+  "es_ES.UTF-8",
+]);
+const SUPPORTED_SYSTEM_LOCALE_SET = new Set(SUPPORTED_SYSTEM_LOCALES);
 export const MIN_MAX_BITRATE_KBPS = 400;
 export const MAX_MAX_BITRATE_KBPS = 50_000;
 const BASE_PATH_SEGMENT_RE = /^[A-Za-z0-9._~-]+$/;
@@ -129,6 +141,29 @@ export function parseRegionSetting(rawRegion) {
     region: "auto",
     valid: false,
     warning: "Invalid CLOUDDIVE_REGION value (use auto, global, or cn); defaulting to auto.",
+  };
+}
+
+export function isSupportedSystemLocale(locale) {
+  const norm = String(locale ?? "").trim();
+  return norm === "C.UTF-8" || SUPPORTED_SYSTEM_LOCALE_SET.has(norm);
+}
+
+export function parseViewerLangSetting(raw) {
+  const norm = String(raw ?? "").trim().toLowerCase().replace(/_/g, "-");
+  if (!norm || norm === "auto") {
+    return { viewerLang: "auto", valid: true, warning: null };
+  }
+  if (norm === "zh" || norm.startsWith("zh-")) {
+    return { viewerLang: "zh", valid: true, warning: null };
+  }
+  if (norm === "en" || norm.startsWith("en-")) {
+    return { viewerLang: "en", valid: true, warning: null };
+  }
+  return {
+    viewerLang: "auto",
+    valid: false,
+    warning: "Invalid CLOUDDIVE_VIEWER_LANG value (use auto, zh, or en); defaulting to auto.",
   };
 }
 
@@ -966,6 +1001,7 @@ export function resolveDesktopEnv(env = process.env) {
   const ephemeral = parseEphemeralFlag(src.CLOUDDIVE_EPHEMERAL);
   const profileInfo = parseProfileSetting(src.CLOUDDIVE_PROFILE, src.CLOUDDIVE_LOW_MEM);
   const regionInfo = parseRegionSetting(src.CLOUDDIVE_REGION);
+  const viewerLangInfo = parseViewerLangSetting(src.CLOUDDIVE_VIEWER_LANG);
   const desktopSleepInfo = parseDesktopSleepSetting(src.CLOUDDIVE_DESKTOP_SLEEP_MS);
   const maxBitrateInfo = parseMaxBitrateKbps(src.CLOUDDIVE_MAX_BITRATE_KBPS);
   const trustProxyInfo = parseTrustProxySetting(src.CLOUDDIVE_TRUST_PROXY);
@@ -996,6 +1032,7 @@ export function resolveDesktopEnv(env = process.env) {
   for (const item of [
     profileInfo,
     regionInfo,
+    viewerLangInfo,
     desktopSleepInfo,
     maxBitrateInfo,
     trustProxyInfo,
@@ -1044,6 +1081,8 @@ export function resolveDesktopEnv(env = process.env) {
   }
   const effectiveRegion = preferChinese ? "cn" : "global";
   const effectiveLangs = resolveEffectiveLang(langInfo, preferChinese);
+  const systemLocaleSupported = isSupportedSystemLocale(effectiveLangs.effectiveDesktopLang);
+  const effectiveSystemLang = systemLocaleSupported ? effectiveLangs.effectiveDesktopLang : "C.UTF-8";
   const defaultLiveLang = deriveDefaultLiveVoiceLang(effectiveLangs.effectiveDesktopLang, preferChinese);
   let searchEngineMode = String(src.CLOUDDIVE_SEARCH_ENGINE ?? "").trim().toLowerCase() || "auto";
   if (searchEngineMode !== "auto" && !Object.hasOwn(SEARCH_PROVIDERS, searchEngineMode)) {
@@ -1086,6 +1125,10 @@ export function resolveDesktopEnv(env = process.env) {
     language: langInfo.language,
     langMode,
     ...effectiveLangs,
+    effectiveSystemLang,
+    systemLocaleSupported,
+    viewerLang: viewerLangInfo.viewerLang,
+    supportedLocales: SUPPORTED_SYSTEM_LOCALES,
     defaultLiveLang,
     searchEngineMode,
     searchEngine: searchEngineMode === "auto" ? (preferBaidu ? "baidu" : "google") : searchEngineMode,
@@ -1119,8 +1162,14 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     effectiveTimezone: resolved.effectiveTimezone || resolved.timezone || "UTC",
     tzMode: resolved.tzMode || "auto",
     lang: resolved.effectiveDesktopLang || resolved.desktopLang || fallbackLang || "C.UTF-8",
+    effectiveLang: resolved.effectiveDesktopLang || resolved.desktopLang || fallbackLang || "C.UTF-8",
+    effectiveSystemLang: resolved.effectiveSystemLang || "C.UTF-8",
+    systemLocaleSupported: resolved.systemLocaleSupported !== false,
     langMode: resolved.langMode || "auto",
     chromeLang: resolved.effectiveChromeLang || resolved.chromeLang || "",
+    effectiveChromeLang: resolved.effectiveChromeLang || resolved.chromeLang || "",
+    viewerLang: resolved.viewerLang || "auto",
+    supportedLocales: [...SUPPORTED_SYSTEM_LOCALES],
     searchEngine: resolved.searchEngine,
     chromeTranslate: Boolean(resolved.chromeTranslate),
     proxyConfigured: Boolean(resolved.proxyConfigured),
@@ -1254,8 +1303,11 @@ function runCli(argv) {
       ["DESK_CHROME_LANG", resolved.chromeLang],
       ["DESK_LANGUAGE", resolved.language],
       ["DESK_EFFECTIVE_LANG", resolved.effectiveDesktopLang],
+      ["DESK_EFFECTIVE_SYSTEM_LANG", resolved.effectiveSystemLang || "C.UTF-8"],
+      ["DESK_SYSTEM_LOCALE_SUPPORTED", resolved.systemLocaleSupported ? "1" : "0"],
       ["DESK_EFFECTIVE_CHROME_LANG", resolved.effectiveChromeLang],
       ["DESK_EFFECTIVE_LANGUAGE", resolved.effectiveLanguage],
+      ["DESK_VIEWER_LANG", resolved.viewerLang || "auto"],
       ["DESK_SEARCH_ENGINE", resolved.searchEngine],
       ["DESK_CHROME_TRANSLATE", resolved.chromeTranslate ? "1" : "0"],
       ["DESK_PROXY", resolved.proxy],

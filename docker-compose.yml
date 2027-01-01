@@ -41,12 +41,15 @@ services:
       CLOUDDIVE_EMBED_ALLOWED_ORIGINS: "${CLOUDDIVE_EMBED_ALLOWED_ORIGINS:-}"
       # Region preset: global (default: Google + en_US.UTF-8 + UTC) | cn (Baidu + zh_CN.UTF-8 + Asia/Shanghai) | auto
       CLOUDDIVE_REGION: "${CLOUDDIVE_REGION:-global}"
-      # Optional search engine override (baidu | google | bing | duckduckgo; leave blank to follow CLOUDDIVE_REGION):
-      CLOUDDIVE_SEARCH_ENGINE: "${CLOUDDIVE_SEARCH_ENGINE:-}"
+      # Search engine: auto (follows CLOUDDIVE_REGION) | google | baidu | bing | duckduckgo
+      CLOUDDIVE_SEARCH_ENGINE: "${CLOUDDIVE_SEARCH_ENGINE:-auto}"
       # Leave empty to follow CLOUDDIVE_PROFILE (standard=1920x1080, lite=1280x800), or pin e.g. 1920x1080:
       CLOUDDIVE_RESOLUTION: "${CLOUDDIVE_RESOLUTION:-}"
+      # System & Chrome locale/timezone (8 built-in UTF-8 locales: en, zh, zh-TW, ja, ko, fr, de, es)
       CLOUDDIVE_TZ: "${CLOUDDIVE_TZ:-auto}"
       CLOUDDIVE_LANG: "${CLOUDDIVE_LANG:-auto}"
+      # Viewer shell UI default language (auto = follows browser | zh | en; never overrides manual toggle)
+      CLOUDDIVE_VIEWER_LANG: "${CLOUDDIVE_VIEWER_LANG:-auto}"
       CLOUDDIVE_HIDE_DOCK: "${CLOUDDIVE_HIDE_DOCK:-0}"
       CLOUDDIVE_AUTO_OVERLAY: "${CLOUDDIVE_AUTO_OVERLAY:-1}"
       # Optional display/audio/privilege-drop knobs:

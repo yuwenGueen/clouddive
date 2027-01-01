@@ -13,6 +13,9 @@ CMD_SET=0
 MIRROR=""
 PROFILE_OPT=""
 REGION_OPT=""
+LANG_OPT=""
+TZ_OPT=""
+SEARCH_OPT=""
 PORT_OPT=""
 TAG_OPT=""
 PUBLIC_URL_OPT=""
@@ -38,6 +41,9 @@ Options:
   --mirror github|cnb      Image registry mirror (default: github)
   --profile standard|lite  Resource preset (default: auto-detect by CPU/RAM)
   --region global|cn       Region preset: global (Google/EN/UTC, default) or cn (Baidu/ZH/Shanghai)
+  --lang <lang>            Desktop & Chrome language (e.g. en, zh, zh-TW, ja, ko, fr, de, es, auto)
+  --tz <timezone>          IANA timezone (e.g. UTC, Asia/Shanghai, Asia/Tokyo, auto)
+  --search <engine>        Default search engine: auto, google, baidu, bing, duckduckgo
   --port <port>            Local loopback port on 127.0.0.1 (default: 18866)
   --tag <tag>              Image tag (default: latest, e.g. v1.0.0)
   --url <https_url>        Public HTTPS URL behind reverse proxy (saved to .env)
@@ -71,6 +77,21 @@ while [ "$#" -gt 0 ]; do
     --region)
       [ "$#" -ge 2 ] || { echo "Error: --region requires global or cn" >&2; exit 2; }
       REGION_OPT="$2"
+      shift 2
+      ;;
+    --lang)
+      [ "$#" -ge 2 ] || { echo "Error: --lang requires a language value (e.g. en, zh, ja, auto)" >&2; exit 2; }
+      LANG_OPT="$2"
+      shift 2
+      ;;
+    --tz)
+      [ "$#" -ge 2 ] || { echo "Error: --tz requires an IANA timezone or auto" >&2; exit 2; }
+      TZ_OPT="$2"
+      shift 2
+      ;;
+    --search)
+      [ "$#" -ge 2 ] || { echo "Error: --search requires auto, google, baidu, bing, or duckduckgo" >&2; exit 2; }
+      SEARCH_OPT="$2"
       shift 2
       ;;
     --port)
@@ -125,6 +146,26 @@ validate_options() {
     case "$REGION_OPT" in
       global|cn) ;;
       *) echo "Error: invalid --region '${REGION_OPT}' (use global or cn)." >&2; exit 2 ;;
+    esac
+  fi
+  if [ -n "$LANG_OPT" ]; then
+    if ! [[ "$LANG_OPT" =~ ^[A-Za-z0-9._-]+$ ]] || [ "${#LANG_OPT}" -gt 32 ]; then
+      echo "Error: invalid --lang '${LANG_OPT}' (e.g. auto, en, zh, zh-TW, ja, ko, fr, de, es, ja_JP.UTF-8)." >&2
+      exit 2
+    fi
+  fi
+  if [ -n "$TZ_OPT" ]; then
+    if [[ "$TZ_OPT" == *..* ]] || ! [[ "$TZ_OPT" =~ ^[A-Za-z0-9_/+.-]+$ ]] || [ "${#TZ_OPT}" -gt 64 ]; then
+      echo "Error: invalid --tz '${TZ_OPT}' (expected IANA timezone like Asia/Tokyo, UTC, or auto)." >&2
+      exit 2
+    fi
+  fi
+  if [ -n "$SEARCH_OPT" ]; then
+    local s_low
+    s_low="$(printf '%s' "$SEARCH_OPT" | tr '[:upper:]' '[:lower:]')"
+    case "$s_low" in
+      auto|google|baidu|bing|duckduckgo) SEARCH_OPT="$s_low" ;;
+      *) echo "Error: invalid --search '${SEARCH_OPT}' (use auto, google, baidu, bing, or duckduckgo)." >&2; exit 2 ;;
     esac
   fi
   if [ -n "$PORT_OPT" ]; then
@@ -282,7 +323,7 @@ ensure_env_file() {
   local created=0
   if [ ! -f "$ENV_FILE" ]; then
     created=1
-    local host_cpus host_mem_mb auto_profile mem_limit shm_size cpu_limit image_ref token_val port_val tag_val mirror_val region_val
+    local host_cpus host_mem_mb auto_profile mem_limit shm_size cpu_limit image_ref token_val port_val tag_val mirror_val region_val tz_val lang_val search_val
     host_cpus="$(detect_host_cpus)"
     host_mem_mb="$(detect_host_mem_mb)"
     if [ -n "$PROFILE_OPT" ]; then
@@ -308,6 +349,9 @@ ensure_env_file() {
     tag_val="${TAG_OPT:-latest}"
     port_val="${PORT_OPT:-18866}"
     region_val="${REGION_OPT:-global}"
+    tz_val="${TZ_OPT:-auto}"
+    lang_val="${LANG_OPT:-auto}"
+    search_val="${SEARCH_OPT:-auto}"
     image_ref="$(image_for_mirror "$mirror_val" "$tag_val")"
     token_val="$(generate_token)"
 
@@ -318,13 +362,15 @@ ensure_env_file() {
       echo "CLOUDDIVE_IMAGE=${image_ref}"
       echo "CLOUDDIVE_PROFILE=${auto_profile}"
       echo "CLOUDDIVE_REGION=${region_val}"
+      echo "CLOUDDIVE_SEARCH_ENGINE=${search_val}"
       echo "CLOUDDIVE_DESKTOP_SLEEP_MS=30m"
       echo "CLOUDDIVE_MEM_LIMIT=${mem_limit}"
       echo "CLOUDDIVE_CPUS=${cpu_limit}"
       echo "CLOUDDIVE_SHM_SIZE=${shm_size}"
       echo "CLOUDDIVE_PORT=${port_val}"
-      echo "CLOUDDIVE_TZ=auto"
-      echo "CLOUDDIVE_LANG=auto"
+      echo "CLOUDDIVE_TZ=${tz_val}"
+      echo "CLOUDDIVE_LANG=${lang_val}"
+      echo "CLOUDDIVE_VIEWER_LANG=auto"
       if [ -n "$PUBLIC_URL_OPT" ]; then
         echo "CLOUDDIVE_PUBLIC_URL=${PUBLIC_URL_OPT}"
       fi
@@ -372,6 +418,15 @@ ensure_env_file() {
     fi
     if [ -n "$REGION_OPT" ]; then
       set_env_val "$ENV_FILE" CLOUDDIVE_REGION "$REGION_OPT"
+    fi
+    if [ -n "$LANG_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_LANG "$LANG_OPT"
+    fi
+    if [ -n "$TZ_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_TZ "$TZ_OPT"
+    fi
+    if [ -n "$SEARCH_OPT" ]; then
+      set_env_val "$ENV_FILE" CLOUDDIVE_SEARCH_ENGINE "$SEARCH_OPT"
     fi
     if [ -n "$PORT_OPT" ]; then
       set_env_val "$ENV_FILE" CLOUDDIVE_PORT "$PORT_OPT"

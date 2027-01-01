@@ -2168,6 +2168,17 @@ export function setViewerLang(nextLang, { persist = true, storage, doc } = {}) {
   return activeLang;
 }
 
+export function applyServerDefaultViewerLang(serverLang, { search, storage, doc } = {}) {
+  const normalized = normalizeViewerLang(serverLang);
+  if (!normalized) return false;
+  const effectiveSearch = search !== undefined ? search : (typeof location !== "undefined" ? location.search : "");
+  if (parseLangFromSearch(effectiveSearch)) return false;
+  const effectiveStorage = storage !== undefined ? storage : (typeof localStorage !== "undefined" ? localStorage : null);
+  if (readStoredLang(effectiveStorage)) return false;
+  setViewerLang(normalized, { persist: false, storage: effectiveStorage, doc });
+  return true;
+}
+
 export function toggleViewerLang(opts = {}) {
   return setViewerLang(activeLang === "zh" ? "en" : "zh", opts);
 }

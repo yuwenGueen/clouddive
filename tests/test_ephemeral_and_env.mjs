@@ -100,6 +100,10 @@ try {
     [{ CODESPACES: "true", CNB_BUILD_ID: "1", TZ: "Asia/Shanghai" }, "en_US.UTF-8", "en-US", "en_US:en", "google"],
     [{ GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: "example.test", TZ: "Asia/Shanghai" }, "en_US.UTF-8", "en-US", "en_US:en", "google"],
     [{ CLOUDDIVE_LANG: "ja", CNB_WORKSPACE: "1" }, "ja_JP.UTF-8", "ja-JP", "ja_JP:ja", "baidu"],
+    [{ CLOUDDIVE_LANG: "ko", CLOUDDIVE_BACKEND: "docker" }, "ko_KR.UTF-8", "ko-KR", "ko_KR:ko", "google"],
+    [{ CLOUDDIVE_LANG: "fr", CLOUDDIVE_BACKEND: "docker" }, "fr_FR.UTF-8", "fr-FR", "fr_FR:fr", "google"],
+    [{ CLOUDDIVE_LANG: "de", CLOUDDIVE_BACKEND: "docker" }, "de_DE.UTF-8", "de-DE", "de_DE:de", "google"],
+    [{ CLOUDDIVE_LANG: "es", CLOUDDIVE_BACKEND: "docker" }, "es_ES.UTF-8", "es-ES", "es_ES:es", "google"],
     [{ CLOUDDIVE_LANG: "C.UTF-8", CNB_WORKSPACE: "1" }, "C.UTF-8", "", "", "baidu"],
     [{ CLOUDDIVE_LANG: "zh-Hant", CODESPACES: "true" }, "zh_TW.UTF-8", "zh-TW", "zh_TW:zh", "google"],
   ]) {
@@ -108,7 +112,14 @@ try {
     assert.equal(resolved.effectiveChromeLang, chrome);
     assert.equal(resolved.effectiveLanguage, language);
     assert.equal(resolved.searchEngine, engine);
+    assert.equal(resolved.systemLocaleSupported, true);
+    assert.equal(resolved.effectiveSystemLang, desktop);
   }
+  const rareLocale = resolveDesktopEnv({ CLOUDDIVE_BACKEND: "docker", CLOUDDIVE_LANG: "pt-BR" });
+  assert.equal(rareLocale.effectiveDesktopLang, "pt_BR.UTF-8");
+  assert.equal(rareLocale.effectiveChromeLang, "pt-BR");
+  assert.equal(rareLocale.systemLocaleSupported, false);
+  assert.equal(rareLocale.effectiveSystemLang, "C.UTF-8");
 
   // Proxy validation & strict credential redaction
   const secretPass = "SuperSecretProxyPass9876";

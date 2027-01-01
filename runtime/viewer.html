@@ -2982,6 +2982,7 @@ import {
   shouldHoldKeyboardLock,
 } from "./viewer-math.mjs";
 import {
+  applyServerDefaultViewerLang,
   getDefaultLiveVoiceLang,
   getViewerLang,
   initViewerI18n,
@@ -7582,6 +7583,9 @@ hudDragCtrl.reflow();
 voiceStripDragCtrl.reflow();
 void probeGatewayState().then((probe) => {
   if (probe?.reachable && probe.data) {
+    if (probe.data.viewerLang && probe.data.viewerLang !== "auto") {
+      applyServerDefaultViewerLang(probe.data.viewerLang);
+    }
     if (probe.data.backend) updateBrowserBackendBadge(probe.data.backend);
     if (typeof probe.data.userControl === "boolean") control = probe.data.userControl;
     if (typeof probe.data.revision === "number") revision = probe.data.revision;

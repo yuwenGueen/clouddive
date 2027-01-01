@@ -36,6 +36,8 @@ DESK_ALLOW_SUDO=0
 DESK_TZ=""
 DESK_EFFECTIVE_TZ=""
 DESK_LANG="en_US.UTF-8"
+DESK_SYSTEM_LANG="en_US.UTF-8"
+DESK_SYSTEM_LOCALE_SUPPORTED=1
 DESK_CHROME_LANG="en-US"
 DESK_LANGUAGE="en_US:en"
 DESK_SEARCH_ENGINE="google"
@@ -57,6 +59,8 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
       DESK_TZ) DESK_TZ="$_v" ;;
       DESK_EFFECTIVE_TZ) DESK_EFFECTIVE_TZ="$_v" ;;
       DESK_EFFECTIVE_LANG) DESK_LANG="$_v" ;;
+      DESK_EFFECTIVE_SYSTEM_LANG) DESK_SYSTEM_LANG="$_v" ;;
+      DESK_SYSTEM_LOCALE_SUPPORTED) DESK_SYSTEM_LOCALE_SUPPORTED="$_v" ;;
       DESK_EFFECTIVE_CHROME_LANG) DESK_CHROME_LANG="$_v" ;;
       DESK_EFFECTIVE_LANGUAGE) DESK_LANGUAGE="$_v" ;;
       DESK_SEARCH_ENGINE) DESK_SEARCH_ENGINE="$_v" ;;
@@ -162,8 +166,13 @@ if [ -n "$DESK_EFFECTIVE_TZ" ]; then
 elif [ -n "$DESK_TZ" ]; then
   export TZ="$DESK_TZ"
 fi
-unset LC_ALL
-export LANG="$DESK_LANG"
+if [ "$DESK_SYSTEM_LOCALE_SUPPORTED" = "1" ]; then
+  unset LC_ALL
+  export LANG="${DESK_SYSTEM_LANG:-$DESK_LANG}"
+else
+  export LANG="C.UTF-8"
+  export LC_ALL="C.UTF-8"
+fi
 export DESK_CHROME_TRANSLATE
 export DESK_PROFILE
 export DESK_LOW_MEM

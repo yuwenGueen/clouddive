@@ -126,6 +126,9 @@ jobs:
             ffmpeg -hide_banner -formats | grep pulse >/dev/null
             ffmpeg -hide_banner -h demuxer=pulse | grep -q fragment_size
             command -v Xtigervnc Xvfb xrandr xsetroot openbox tint2 xfce4-terminal pcmanfm mousepad fcitx5 xdotool wmctrl xclip pulseaudio pactl zstd import sshd setpriv runuser
+            for loc in en_US zh_CN zh_TW ja_JP ko_KR fr_FR de_DE es_ES; do
+              locale -a | grep -qiE "^${loc}\.utf-?8$" || { echo "Missing system locale: ${loc}.UTF-8" >&2; exit 1; }
+            done
             id -u clouddive | grep -qx 1000
             runuser -u clouddive -- test -r /opt/clouddive/runtime/build-info.json
 

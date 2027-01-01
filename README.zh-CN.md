@@ -59,6 +59,16 @@ docker logs clouddive
 docker exec clouddive clouddive-viewer
 ```
 
+**同镜像多语言与区域启动参数**（显式参数永远优先于 `CLOUDDIVE_REGION`）：
+
+| 参数 | Docker 默认 | 常用取值 |
+| --- | --- | --- |
+| `CLOUDDIVE_REGION` | `auto`（海外） | `global`（Google + 英文 + UTC）/ `cn`（百度 + 中文 + 上海） |
+| `CLOUDDIVE_TZ`（兼容 `TZ`） | `UTC` | `Asia/Shanghai`、`Asia/Tokyo`、`America/New_York` |
+| `CLOUDDIVE_LANG` | `en_US.UTF-8` | 内置 8 种 UTF-8：`en`、`zh`、`zh-TW`、`ja`、`ko`、`fr`、`de`、`es` |
+| `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`、`google`、`baidu`、`bing`、`duckduckgo` |
+| `CLOUDDIVE_VIEWER_LANG` | `auto`（跟浏览器） | `zh` / `en`（网页控制台默认语言，不覆盖用户手动切换） |
+
 需要 Compose 托管（`./docker/deploy.sh up`）、[`docker/Caddyfile.example`](docker/Caddyfile.example) 自动 HTTPS 反代，或接入本机 CLI / MCP（`clouddive init --backend docker`），见[进阶配置](docs/advanced-setup.zh-CN.md)。
 
 ## Level 2 · 一句话交给 AI Agent

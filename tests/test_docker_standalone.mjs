@@ -19,6 +19,7 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 import {
+  SUPPORTED_SYSTEM_LOCALES,
   extractClientIp,
   isLoopbackIp,
   isPrivateOrLoopbackIp,
@@ -32,6 +33,12 @@ import {
   resolveDesktopSleepMs,
   toPublicDesktopEnvMeta,
 } from "../runtime/desktop-env.mjs";
+import {
+  VIEWER_LANG_STORAGE_KEY,
+  applyServerDefaultViewerLang,
+  getViewerLang,
+  initViewerI18n,
+} from "../runtime/viewer-i18n.mjs";
 import { parseResolutionSpec } from "../runtime/resolution.mjs";
 import {
   FRAME_H264_DELTA,
@@ -540,6 +547,52 @@ test("docker/deploy.sh auto-detects low-spec vs standard hardware, validates URL
   assert.notEqual(badRegion.status, 0);
   assert.match(badRegion.stderr, /invalid --region/);
 
+  // deploy.sh --tz, --lang, --search write & update cleanly and reject invalid values
+  const envJp = join(tmp, "jp.env");
+  const rJp = spawnSync(
+    "bash",
+    [
+      DEPLOY_SCRIPT,
+      "up",
+      "--init-only",
+      "--tz", "Asia/Tokyo",
+      "--lang", "ja",
+      "--search", "Google",
+      "--env-file", envJp,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(rJp.status, 0, rJp.stderr);
+  const cJp = readFileSync(envJp, "utf8");
+  assert.match(cJp, /^CLOUDDIVE_TZ=Asia\/Tokyo$/m);
+  assert.match(cJp, /^CLOUDDIVE_LANG=ja$/m);
+  assert.match(cJp, /^CLOUDDIVE_SEARCH_ENGINE=google$/m);
+  assert.match(cJp, /^CLOUDDIVE_VIEWER_LANG=auto$/m);
+
+  const rJpUpd = spawnSync(
+    "bash",
+    [DEPLOY_SCRIPT, "up", "--init-only", "--lang", "ko", "--tz", "Asia/Seoul", "--search", "bing", "--env-file", envJp],
+    { encoding: "utf8" },
+  );
+  assert.equal(rJpUpd.status, 0, rJpUpd.stderr);
+  const cJpUpd = readFileSync(envJp, "utf8");
+  assert.match(cJpUpd, /^CLOUDDIVE_LANG=ko$/m);
+  assert.match(cJpUpd, /^CLOUDDIVE_TZ=Asia\/Seoul$/m);
+  assert.match(cJpUpd, /^CLOUDDIVE_SEARCH_ENGINE=bing$/m);
+
+  assert.notEqual(
+    spawnSync("bash", [DEPLOY_SCRIPT, "up", "--init-only", "--search", "yahoo", "--env-file", join(tmp, "bad-s.env")], { encoding: "utf8" }).status,
+    0,
+  );
+  assert.notEqual(
+    spawnSync("bash", [DEPLOY_SCRIPT, "up", "--init-only", "--tz", "../etc/passwd", "--env-file", join(tmp, "bad-tz.env")], { encoding: "utf8" }).status,
+    0,
+  );
+  assert.notEqual(
+    spawnSync("bash", [DEPLOY_SCRIPT, "up", "--init-only", "--lang", "ja;id", "--env-file", join(tmp, "bad-l.env")], { encoding: "utf8" }).status,
+    0,
+  );
+
   // 5. Rejects remote plaintext http:// in --url
   const badUrl = spawnSync("bash", [DEPLOY_SCRIPT, "up", "--init-only", "--url", "http://vps.example.com:18866", "--env-file", join(tmp, "bad.env")], {
     encoding: "utf8",
@@ -655,8 +708,10 @@ test("VERSION sync script, deployment examples, and dual-platform Tag release CI
   assert.ok(cnbYml.includes("CNB_EVENT"));
   assert.ok(cnbYml.includes("test -x /usr/local/bin/clouddive-entrypoint"));
   assert.ok(cnbYml.includes("test -x /usr/local/bin/clouddive-viewer"));
+  assert.ok(cnbYml.includes("for loc in en_US zh_CN zh_TW ja_JP ko_KR fr_FR de_DE es_ES"));
   assert.ok(ghYml.includes("test -x /usr/local/bin/clouddive-entrypoint"));
   assert.ok(ghYml.includes("test -x /usr/local/bin/clouddive-viewer"));
+  assert.ok(ghYml.includes("for loc in en_US zh_CN zh_TW ja_JP ko_KR fr_FR de_DE es_ES"));
 
   // Verify Dockerfile uses CMD (never ENTRYPOINT), HEALTHCHECK, 0700 /var/lib/clouddive, and symlinks
   const dockerfile = readFileSync(join(ROOT, "docker", "Dockerfile"), "utf8");
@@ -672,6 +727,8 @@ test("VERSION sync script, deployment examples, and dual-platform Tag release CI
   assert.doesNotMatch(composeYml, /^\s*command:/m, "docker-compose.yml should use image default CMD");
   assert.ok(composeYml.includes('CLOUDDIVE_API_TOKEN: "${CLOUDDIVE_API_TOKEN:-}"'));
   assert.ok(composeYml.includes('CLOUDDIVE_REGION: "${CLOUDDIVE_REGION:-global}"'));
+  assert.ok(composeYml.includes('CLOUDDIVE_VIEWER_LANG: "${CLOUDDIVE_VIEWER_LANG:-auto}"'));
+  assert.ok(composeYml.includes('CLOUDDIVE_SEARCH_ENGINE: "${CLOUDDIVE_SEARCH_ENGINE:-auto}"'));
 });
 
 test("docker-entrypoint.sh & docker-viewer.sh: auto profile, root-only token persistence, zero leak, Viewer link & SIGTERM", async (t) => {
@@ -1536,5 +1593,113 @@ test("server.mjs & desktop-env --session-env expose CLOUDDIVE_REGION=cn (baidu/z
   assert.equal(status.effectiveRegion, "cn");
   assert.equal(status.searchEngine, "bing");
   assert.equal(status.lang, "zh_CN.UTF-8");
+  assert.equal(status.effectiveLang, "zh_CN.UTF-8");
+  assert.equal(status.effectiveChromeLang, "zh-CN");
   assert.equal(status.effectiveTimezone, "Asia/Shanghai");
+  assert.equal(status.viewerLang, "auto");
+  assert.deepEqual(status.supportedLocales, [...SUPPORTED_SYSTEM_LOCALES]);
+  assert.deepEqual(health.supportedLocales, [...SUPPORTED_SYSTEM_LOCALES]);
+  assert.equal(health.effectiveLang, "zh_CN.UTF-8");
+  assert.equal(health.effectiveChromeLang, "zh-CN");
+  assert.equal(health.effectiveTimezone, "Asia/Shanghai");
+  assert.equal(health.viewerLang, "auto");
+});
+
+test("CLOUDDIVE_VIEWER_LANG controls default unlock & Viewer UI language without overwriting manual toggle", async (t) => {
+  // 1. viewer-i18n.mjs applyServerDefaultViewerLang respects localStorage and ?lang= precedence
+  const storeMap = new Map();
+  const memStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+  };
+  initViewerI18n({ search: "", storage: memStorage, navigatorObj: { language: "en-US" }, doc: null });
+  assert.equal(getViewerLang(), "en");
+  // No stored toggle & no ?lang -> server default "zh" applies without persisting to localStorage
+  assert.equal(applyServerDefaultViewerLang("zh", { search: "", storage: memStorage, doc: null }), true);
+  assert.equal(getViewerLang(), "zh");
+  assert.equal(memStorage.getItem(VIEWER_LANG_STORAGE_KEY), null, "server default must not overwrite localStorage");
+
+  // Once user manually stored "en" in localStorage, server default "zh" MUST NOT override it
+  memStorage.setItem(VIEWER_LANG_STORAGE_KEY, "en");
+  initViewerI18n({ search: "", storage: memStorage, navigatorObj: { language: "zh-CN" }, doc: null });
+  assert.equal(getViewerLang(), "en");
+  assert.equal(applyServerDefaultViewerLang("zh", { search: "", storage: memStorage, doc: null }), false);
+  assert.equal(getViewerLang(), "en");
+
+  // Explicit ?lang=en also wins over server default "zh"
+  storeMap.clear();
+  initViewerI18n({ search: "?lang=en", storage: memStorage, navigatorObj: { language: "zh-CN" }, doc: null });
+  assert.equal(applyServerDefaultViewerLang("zh", { search: "?lang=en", storage: memStorage, doc: null }), false);
+  assert.equal(getViewerLang(), "en");
+
+  // 2. Live server.mjs with CLOUDDIVE_VIEWER_LANG=en + CLOUDDIVE_LANG=ja + CLOUDDIVE_TZ=Asia/Tokyo
+  const tmp = makeTempDir(t, "cd-viewer-lang-");
+  const stateDir = join(tmp, "state");
+  const runDir = join(tmp, "run");
+  const workDir = join(tmp, "workspace");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+  writeFileSync(join(stateDir, "ready"), "");
+
+  const port = await getFreePort();
+  const apiToken = "docker-vlang-test-token-0123456789abcdef";
+  const child = spawn(process.execPath, [SERVER_SCRIPT], {
+    env: {
+      PATH: process.env.PATH,
+      HOME: tmp,
+      CLOUDDIVE_HOST: "127.0.0.1",
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_STATE_DIR: stateDir,
+      CLOUDDIVE_RUN_DIR: runDir,
+      CLOUDDIVE_CWD: workDir,
+      CLOUDDIVE_API_TOKEN: apiToken,
+      CLOUDDIVE_BACKEND: "docker",
+      CLOUDDIVE_TZ: "Asia/Tokyo",
+      CLOUDDIVE_LANG: "ja",
+      CLOUDDIVE_VIEWER_LANG: "en",
+      CLOUDDIVE_IDLE_TIMEOUT_MS: "0",
+      CLOUDDIVE_SESSION_SCRIPT: join(tmp, "no-session.sh"),
+      CLOUDDIVE_AUDIO: "0",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => {
+    try { child.kill("SIGKILL"); } catch {}
+  });
+
+  const base = `http://127.0.0.1:${port}`;
+  let health = null;
+  for (let i = 0; i < 40; i++) {
+    try {
+      const r = await fetch(`${base}/health`);
+      if (r.status === 200) {
+        health = await r.json();
+        break;
+      }
+    } catch {}
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  assert.ok(health);
+  assert.equal(health.effectiveLang, "ja_JP.UTF-8");
+  assert.equal(health.effectiveChromeLang, "ja-JP");
+  assert.equal(health.effectiveTimezone, "Asia/Tokyo");
+  assert.equal(health.searchEngine, "google");
+  assert.equal(health.viewerLang, "en");
+
+  // Unlock page respects CLOUDDIVE_VIEWER_LANG=en even with Accept-Language: zh-CN, while ?lang=zh overrides
+  const unlockEn = await fetch(`${base}/`, { headers: { "accept-language": "zh-CN,zh;q=0.9" } }).then((r) => r.text());
+  assert.ok(unlockEn.includes('<html lang="en">'));
+  assert.ok(unlockEn.includes('var SERVER_VIEWER_LANG = "en";'));
+  const unlockZhOverride = await fetch(`${base}/?lang=zh`).then((r) => r.text());
+  assert.ok(unlockZhOverride.includes('<html lang="zh-CN">'));
+
+  // /viewer/state exposes viewerLang="en" so viewer.html can apply it on initial load
+  const st = await fetch(`${base}/viewer/state`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  assert.equal(st.viewerLang, "en");
+  assert.equal(st.effectiveLang, "ja_JP.UTF-8");
+  assert.equal(st.effectiveChromeLang, "ja-JP");
+  assert.deepEqual(st.supportedLocales, [...SUPPORTED_SYSTEM_LOCALES]);
 });

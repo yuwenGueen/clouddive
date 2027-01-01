@@ -291,6 +291,7 @@ const MAX_BITRATE_KBPS = desktopEnv.maxBitrateKbps || 0;
 const TRUST_PROXY = desktopEnv.trustProxy;
 const EMBED_ALLOWED_ORIGINS = new Set(desktopEnv.embedAllowedOrigins || []);
 const BASE_PATH = desktopEnv.basePath || "";
+const VIEWER_LANG_DEFAULT = desktopEnv.viewerLang || "auto";
 const DESKTOP_SLEEP_MS = desktopEnv.desktopSleepMs || 0;
 const DESKTOP_SLEEP_CHECK_INTERVAL_MS =
   DESKTOP_SLEEP_MS > 0
@@ -406,14 +407,15 @@ function desktopEnvPublicMeta() {
 
 // Unified secret-stripped environment shared by /exec, X11 tools, Chrome, desktop apps, and packages.py.
 const childEnvExtra = {
-  LC_ALL: undefined,
-  LANG: desktopEnv.effectiveDesktopLang,
+  LC_ALL: desktopEnv.systemLocaleSupported ? undefined : "C.UTF-8",
+  LANG: desktopEnv.effectiveSystemLang || desktopEnv.effectiveDesktopLang,
   LANGUAGE: desktopEnv.effectiveLanguage || undefined,
   DESK_CHROME_TRANSLATE: desktopEnv.chromeTranslate ? "1" : "0",
   DESK_PROFILE: desktopEnv.profile || "standard",
   DESK_LOW_MEM: desktopEnv.lowMem ? "1" : "0",
   DESK_REGION: desktopEnv.region || "auto",
   DESK_EFFECTIVE_REGION: desktopEnv.effectiveRegion || "global",
+  DESK_VIEWER_LANG: VIEWER_LANG_DEFAULT,
   DESK_MAX_BITRATE_KBPS: String(MAX_BITRATE_KBPS),
   DESK_BASE_PATH: BASE_PATH,
 };
@@ -768,6 +770,7 @@ function detectRequestUiLang(req, url = null, fallback = "zh") {
   if (q) return q;
   const hdr = normalizeUiLang(req?.headers?.["x-clouddive-lang"]);
   if (hdr) return hdr;
+  if (VIEWER_LANG_DEFAULT === "zh" || VIEWER_LANG_DEFAULT === "en") return VIEWER_LANG_DEFAULT;
   const acc = String(req?.headers?.["accept-language"] || "").trim().toLowerCase();
   if (acc) {
     const primary = acc.split(",")[0]?.split(";")[0]?.trim() || "";
@@ -972,6 +975,7 @@ ${noscriptFallback}
       netErr: "Network error. Check your connection and try again."
     }
   };
+  var SERVER_VIEWER_LANG = ${JSON.stringify(VIEWER_LANG_DEFAULT === "zh" || VIEWER_LANG_DEFAULT === "en" ? VIEWER_LANG_DEFAULT : "")};
   function detectLang() {
     try {
       var sp = new URLSearchParams(window.location.search || "");
@@ -983,6 +987,7 @@ ${noscriptFallback}
       var st = String(window.localStorage && window.localStorage.getItem("clouddive_viewer_lang") || "").trim().toLowerCase();
       if (st === "zh" || st === "en") return st;
     } catch (_e) {}
+    if (SERVER_VIEWER_LANG === "zh" || SERVER_VIEWER_LANG === "en") return SERVER_VIEWER_LANG;
     var nav = typeof navigator !== "undefined" ? String(navigator.language || "").trim().toLowerCase() : "";
     if (nav) return nav === "zh" || nav.indexOf("zh-") === 0 ? "zh" : "en";
     return "en";
@@ -1962,6 +1967,7 @@ function buildSessionScriptEnv() {
     CLOUDDIVE_PROFILE: desktopEnv.profile || "standard",
     CLOUDDIVE_LOW_MEM: desktopEnv.lowMem ? "1" : "0",
     CLOUDDIVE_REGION: desktopEnv.region || "auto",
+    CLOUDDIVE_VIEWER_LANG: VIEWER_LANG_DEFAULT,
     CLOUDDIVE_DESKTOP_SLEEP_MS: String(DESKTOP_SLEEP_MS),
     CLOUDDIVE_DISPLAY_BACKEND: desktopEnv.displayBackend || "auto",
     CLOUDDIVE_AUDIO: AUDIO_ENABLED ? "1" : "0",
@@ -4991,7 +4997,12 @@ async function handle(req, res) {
       lowMem: Boolean(desktopEnv.lowMem),
       region: desktopEnv.region || "auto",
       effectiveRegion: desktopEnv.effectiveRegion || "global",
+      effectiveLang: desktopEnv.effectiveDesktopLang,
+      effectiveChromeLang: desktopEnv.effectiveChromeLang,
+      effectiveTimezone: desktopEnv.effectiveTimezone,
       searchEngine: desktopEnv.searchEngine,
+      viewerLang: VIEWER_LANG_DEFAULT,
+      supportedLocales: [...desktopEnv.supportedLocales],
       maxBitrateKbps: MAX_BITRATE_KBPS,
       basePath: BASE_PATH,
       trustProxy: TRUST_PROXY.enabled,
