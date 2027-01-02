@@ -1,7 +1,7 @@
 {
   "name": "clouddive",
   "version": "0.6.1",
-  "description": "On-demand cloud Linux desktop and headed Chrome on CNB or GitHub Codespaces, with encrypted snapshots, live overlays, and human handoff.",
+  "description": "On-demand cloud Linux desktop and headed Chrome on Standalone Docker or GitHub Codespaces, with persistent sessions, live overlays, and human handoff.",
   "author": {
     "name": "CloudDive Contributors",
     "url": "https://github.com/yuwenGueen/clouddive"
@@ -15,7 +15,7 @@
     "linux",
     "browser-automation",
     "sandbox",
-    "cnb",
+    "docker",
     "codespaces",
     "mcp"
   ],
@@ -25,7 +25,7 @@
   "interface": {
     "displayName": "CloudDive",
     "shortDescription": "On-demand cloud Linux desktop and Chrome browser",
-    "longDescription": "Run an isolated cloud Linux desktop with headed Chrome on CNB or GitHub Codespaces. Keep logins across runs with encrypted snapshots, annotate steps on screen, and hand control to a human whenever QR login or CAPTCHA appears.",
+    "longDescription": "Run an isolated cloud Linux desktop with headed Chrome on Standalone Docker or GitHub Codespaces. Keep sessions across runs via local volumes or encrypted snapshots, annotate steps on screen, and hand control to a human for interactive sign-in or manual verification.",
     "developerName": "CloudDive Contributors",
     "category": "Developer Tools",
     "capabilities": [
@@ -34,7 +34,7 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Launch my CloudDive desktop, open a web portal, and hand control to me if login or QR scan is needed.",
+      "Launch my CloudDive desktop, open a web portal, and hand control to me if interactive sign-in or QR scan is needed.",
       "Use the CloudDive cloud browser to compare these pages across sites and summarize the differences with links.",
       "Clone and test this GitHub repo inside my isolated CloudDive Linux sandbox without touching my local machine."
     ],

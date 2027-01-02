@@ -3602,14 +3602,110 @@ class DockerBackend:
         }
 
 
+def _extract_docker_base_path(raw_url):
+    val = str(raw_url or "").strip()
+    if not val:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(val)
+    except Exception:
+        return ""
+    raw_path = (parsed.path or "").strip()
+    if not raw_path or raw_path == "/":
+        return ""
+    return "/" + raw_path.strip("/")
+
+
+def _normalize_base_path_value(raw_path):
+    val = str(raw_path or "").strip()
+    if not val or val == "/":
+        return ""
+    return "/" + val.strip("/")
+
+
+def _extract_docker_runtime_meta(url_base_path, hdata=None, sdata=None):
+    hd = hdata if isinstance(hdata, dict) else {}
+    sd = sdata if isinstance(sdata, dict) else {}
+
+    def _pick(key, default=None):
+        if key in sd and sd.get(key) is not None and sd.get(key) != "":
+            return sd.get(key)
+        if key in hd and hd.get(key) is not None and hd.get(key) != "":
+            return hd.get(key)
+        return default
+
+    gw_base_path = _normalize_base_path_value(_pick("basePath", ""))
+    eff_base_path = gw_base_path or url_base_path
+    tier = str(_pick("machineTier", "") or _pick("tier", "") or "").strip()
+    token_epoch_raw = _pick("tokenEpoch", None)
+    token_epoch = token_epoch_raw if isinstance(token_epoch_raw, int) and not isinstance(token_epoch_raw, bool) else None
+    token_rotated_at = str(_pick("tokenRotatedAt", "") or "").strip()
+    token_source_raw = str(_pick("tokenSource", "") or "").strip()
+    token_source = token_source_raw if token_source_raw in ("env", "file", "rotated", "auto", "generated", "config") else ""
+    token_rotated = bool(token_rotated_at or (token_epoch is not None and token_epoch > 1) or token_source == "rotated")
+    desktop_sleep_ms_raw = _pick("desktopSleepMs", None)
+    desktop_sleep_ms = (
+        desktop_sleep_ms_raw
+        if isinstance(desktop_sleep_ms_raw, int) and not isinstance(desktop_sleep_ms_raw, bool)
+        else None
+    )
+    human_pacing_raw = _pick("humanPacing", None)
+    human_pacing = bool(human_pacing_raw) if human_pacing_raw is not None else None
+    trust_proxy_raw = _pick("trustProxy", None)
+    trust_proxy = bool(trust_proxy_raw) if trust_proxy_raw is not None else None
+    ephemeral_raw = _pick("ephemeral", None)
+    ephemeral = bool(ephemeral_raw) if ephemeral_raw is not None else None
+
+    out = {
+        "urlBasePath": url_base_path,
+        "gatewayBasePath": gw_base_path,
+        "basePath": eff_base_path,
+        "hasBasePath": bool(eff_base_path),
+        "version": str(_pick("version", "") or "").strip(),
+        "imageSha": str(_pick("imageSha", "") or "").strip(),
+        "profile": str(_pick("profile", "standard") or "standard").strip(),
+        "lowMem": bool(hd.get("lowMem") if "lowMem" in hd else sd.get("lowMem", False)),
+        "tier": tier,
+        "machineTier": tier,
+        "region": str(_pick("region", "") or "").strip(),
+        "effectiveRegion": str(_pick("effectiveRegion", "") or "").strip(),
+        "agentPolicy": str(_pick("agentPolicy", "") or "").strip(),
+        "desktopSleeping": bool(hd.get("desktopSleeping") if "desktopSleeping" in hd else sd.get("desktopSleeping", False)),
+        "desktopSleepMs": desktop_sleep_ms,
+        "resolution": str(_pick("resolution", "") or "").strip(),
+        "tokenEpoch": token_epoch,
+        "tokenRotated": token_rotated,
+        "tokenRotatedAt": token_rotated_at,
+    }
+    if token_source:
+        out["tokenSource"] = token_source
+    if human_pacing is not None:
+        out["humanPacing"] = human_pacing
+    if trust_proxy is not None:
+        out["trustProxy"] = trust_proxy
+    if ephemeral is not None:
+        out["ephemeral"] = ephemeral
+    return out
+
+
 def verify_docker_gateway(docker_url, api_token, *, timeout=8):
     """Read-only probe of standalone Docker gateway /health and Bearer /status."""
     base = str(docker_url or "").strip().rstrip("/")
     tok = str(api_token or "").strip()
+    url_base_path = _extract_docker_base_path(base)
+    base_fields = {
+        "dockerUrl": base,
+        "urlBasePath": url_base_path,
+        "gatewayBasePath": "",
+        "basePath": url_base_path,
+        "hasBasePath": bool(url_base_path),
+        "tokenConfigured": bool(tok),
+    }
     try:
         hst, hdata = http_json("GET", f"{base}/health", timeout=timeout)
     except Exception as exc:
         return {
+            **base_fields,
             "ok": False,
             "reachable": False,
             "authOk": False,
@@ -3619,65 +3715,84 @@ def verify_docker_gateway(docker_url, api_token, *, timeout=8):
         }
     if hst != 200 or not isinstance(hdata, dict) or not hdata.get("ok"):
         return {
+            **base_fields,
             "ok": False,
             "reachable": False,
             "authOk": False,
             "httpStatus": hst,
             "message": f"Unexpected /health response from {base} (HTTP {hst}).",
         }
+    health_meta = _extract_docker_runtime_meta(url_base_path, hdata=hdata)
     try:
         sst, sdata = http_json("GET", f"{base}/status", token=tok, timeout=timeout)
     except Exception as exc:
         return {
+            **base_fields,
+            **health_meta,
             "ok": False,
             "reachable": True,
             "authOk": False,
             "networkError": True,
             "httpStatus": None,
-            "version": hdata.get("version"),
-            "profile": hdata.get("profile", "standard"),
-            "lowMem": bool(hdata.get("lowMem")),
-            "desktopSleeping": bool(hdata.get("desktopSleeping")),
             "message": f"Docker gateway /health reachable, but /status check failed ({exc}).",
         }
     if sst == 401:
+        rot_note = (
+            f" (gateway tokenEpoch={health_meta['tokenEpoch']}; container token may have been hot-rotated)"
+            if health_meta.get("tokenRotated")
+            else ""
+        )
         return {
+            **base_fields,
+            **health_meta,
             "ok": False,
             "reachable": True,
             "authOk": False,
             "httpStatus": 401,
-            "version": hdata.get("version"),
-            "profile": hdata.get("profile", "standard"),
-            "lowMem": bool(hdata.get("lowMem")),
-            "desktopSleeping": bool(hdata.get("desktopSleeping")),
-            "message": "Docker gateway reachable, but CLOUDDIVE_API_TOKEN was rejected (HTTP 401).",
+            "message": (
+                "Docker gateway reachable, but CLOUDDIVE_API_TOKEN is missing (HTTP 401)."
+                if not tok
+                else f"Docker gateway reachable, but CLOUDDIVE_API_TOKEN was rejected (HTTP 401){rot_note}."
+            ),
         }
     if sst != 200 or not isinstance(sdata, dict) or not sdata.get("ok"):
         return {
+            **base_fields,
+            **health_meta,
             "ok": False,
             "reachable": True,
             "authOk": False,
             "httpStatus": sst,
-            "version": hdata.get("version"),
-            "profile": hdata.get("profile", "standard"),
-            "lowMem": bool(hdata.get("lowMem")),
-            "desktopSleeping": bool(hdata.get("desktopSleeping")),
             "message": f"Docker gateway /status returned HTTP {sst}.",
         }
-    ver = hdata.get("version") or sdata.get("version") or ""
-    prof = hdata.get("profile") or sdata.get("profile") or "standard"
-    sleeping = bool(hdata.get("desktopSleeping"))
+    full_meta = _extract_docker_runtime_meta(url_base_path, hdata=hdata, sdata=sdata)
+    ver = full_meta["version"]
+    prof = full_meta["profile"]
+    sleeping = full_meta["desktopSleeping"]
     state_txt = "sleeping" if sleeping else "awake"
+    detail_parts = [f"version={ver or 'unknown'}", f"profile={prof}"]
+    if full_meta.get("tier"):
+        detail_parts.append(f"tier={full_meta['tier']}")
+    if full_meta.get("effectiveRegion"):
+        detail_parts.append(f"region={full_meta['effectiveRegion']}")
+    if full_meta.get("agentPolicy"):
+        detail_parts.append(f"policy={full_meta['agentPolicy']}")
+    if full_meta.get("basePath"):
+        detail_parts.append(f"basePath={full_meta['basePath']}")
+    if full_meta.get("tokenEpoch") is not None:
+        tok_txt = f"epoch={full_meta['tokenEpoch']}"
+        if full_meta.get("tokenRotated"):
+            tok_txt += ",rotated"
+        detail_parts.append(f"token={tok_txt}")
+    detail_parts.append(f"desktop={state_txt}")
     return {
+        **base_fields,
+        **full_meta,
         "ok": True,
         "reachable": True,
         "authOk": True,
         "httpStatus": 200,
-        "version": ver,
-        "profile": prof,
-        "lowMem": bool(hdata.get("lowMem")),
-        "desktopSleeping": sleeping,
-        "message": f"Docker gateway healthy & authenticated (version={ver or 'unknown'}, profile={prof}, desktop={state_txt}).",
+        "message": f"Docker gateway healthy & authenticated ({', '.join(detail_parts)}).",
     }
 
 
@@ -5151,6 +5266,8 @@ def op_doctor(cfg, *, skip_network=False):
 
     # 1. Config & repository/endpoint check
     docker_url_valid = False
+    validated_docker_url = ""
+    docker_url_base_path = _extract_docker_base_path(docker_url) if backend == "docker" else ""
     if uninitialized_isolated:
         is_def_proj = project in ("", DEFAULT_PROJECT)
         proj_flag = "" if is_def_proj else f"--project {project} "
@@ -5177,23 +5294,29 @@ def op_doctor(cfg, *, skip_network=False):
                 "initialized": False,
                 "backend": "docker",
                 "dockerUrl": "",
+                "basePath": "",
+                "hasBasePath": False,
                 "message": "CLOUDDIVE_DOCKER_URL is not configured for docker backend.",
                 "fix": "Run `clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token <token>`.",
             })
         else:
             try:
-                validated_url = validate_docker_url(
+                validated_docker_url = validate_docker_url(
                     docker_url, allow_insecure_http=docker_allow_insecure, label="CLOUDDIVE_DOCKER_URL"
                 )
                 docker_url_valid = True
+                docker_url_base_path = _extract_docker_base_path(validated_docker_url)
+                bp_note = f", basePath={docker_url_base_path}" if docker_url_base_path else ""
                 checks.append({
                     "id": "config",
                     "name": "Configuration & Docker Gateway",
                     "status": "pass",
                     "initialized": True,
                     "backend": "docker",
-                    "dockerUrl": validated_url,
-                    "message": f"Configured backend=docker, url={validated_url} (identity={identity}, mode={bot_mode}).",
+                    "dockerUrl": validated_docker_url,
+                    "basePath": docker_url_base_path,
+                    "hasBasePath": bool(docker_url_base_path),
+                    "message": f"Configured backend=docker, url={validated_docker_url}{bp_note} (identity={identity}, mode={bot_mode}).",
                 })
             except CloudDiveError as url_err:
                 checks.append({
@@ -5203,6 +5326,8 @@ def op_doctor(cfg, *, skip_network=False):
                     "initialized": True,
                     "backend": "docker",
                     "dockerUrl": docker_url,
+                    "basePath": docker_url_base_path,
+                    "hasBasePath": bool(docker_url_base_path),
                     "message": _clean(str(url_err)),
                     "fix": "Configure an HTTPS reverse proxy (docker/Caddyfile.example) and pass an https:// URL, or pass --allow-insecure-http explicitly.",
                 })
@@ -5253,6 +5378,7 @@ def op_doctor(cfg, *, skip_network=False):
 
     # 2. Platform token / Docker gateway presence + read-only verification
     token_verification = None
+    has_api_token_pre = bool(str(cfg.get("CLOUDDIVE_API_TOKEN") or "").strip())
     if backend == "docker":
         if not docker_url_valid:
             checks.append({
@@ -5260,43 +5386,93 @@ def op_doctor(cfg, *, skip_network=False):
                 "name": "Docker Gateway Health & Auth",
                 "status": "fail",
                 "backend": "docker",
+                "dockerUrl": docker_url,
+                "basePath": docker_url_base_path,
+                "hasBasePath": bool(docker_url_base_path),
+                "tokenConfigured": has_api_token_pre,
                 "reachable": False,
                 "authOk": False,
                 "message": "Skipped Docker gateway probe because CLOUDDIVE_DOCKER_URL is missing or invalid.",
                 "fix": "Run `clouddive init --backend docker --docker-url <url> --api-token <token>`.",
             })
         elif skip_network:
+            bp_note = f", basePath={docker_url_base_path}" if docker_url_base_path else ""
             checks.append({
                 "id": "docker_gateway",
                 "name": "Docker Gateway Health & Auth",
                 "status": "pass",
                 "backend": "docker",
+                "dockerUrl": validated_docker_url,
+                "basePath": docker_url_base_path,
+                "hasBasePath": bool(docker_url_base_path),
+                "tokenConfigured": has_api_token_pre,
                 "verified": False,
-                "message": f"Docker gateway URL configured ({docker_url}; live probe skipped).",
+                "message": f"Docker gateway URL configured ({validated_docker_url}{bp_note}; live probe skipped).",
             })
         else:
-            token_verification = verify_docker_gateway(docker_url, cfg.get("CLOUDDIVE_API_TOKEN") or "")
+            token_verification = verify_docker_gateway(validated_docker_url, cfg.get("CLOUDDIVE_API_TOKEN") or "", timeout=5)
             chk = {
                 "id": "docker_gateway",
                 "name": "Docker Gateway Health & Auth",
                 "backend": "docker",
+                "dockerUrl": token_verification.get("dockerUrl") or validated_docker_url,
+                "urlBasePath": token_verification.get("urlBasePath", docker_url_base_path),
+                "gatewayBasePath": token_verification.get("gatewayBasePath", ""),
+                "basePath": token_verification.get("basePath", docker_url_base_path),
+                "hasBasePath": bool(token_verification.get("hasBasePath")),
+                "tokenConfigured": bool(token_verification.get("tokenConfigured", has_api_token_pre)),
                 "reachable": bool(token_verification.get("reachable")),
                 "authOk": bool(token_verification.get("authOk")),
                 "verified": bool(token_verification.get("ok")),
                 "httpStatus": token_verification.get("httpStatus"),
-                "version": token_verification.get("version"),
-                "profile": token_verification.get("profile"),
+                "version": token_verification.get("version", ""),
+                "imageSha": token_verification.get("imageSha", ""),
+                "profile": token_verification.get("profile", ""),
+                "tier": token_verification.get("tier", ""),
+                "machineTier": token_verification.get("machineTier", ""),
+                "region": token_verification.get("region", ""),
+                "effectiveRegion": token_verification.get("effectiveRegion", ""),
+                "agentPolicy": token_verification.get("agentPolicy", ""),
                 "desktopSleeping": token_verification.get("desktopSleeping"),
+                "desktopSleepMs": token_verification.get("desktopSleepMs"),
+                "resolution": token_verification.get("resolution", ""),
+                "tokenEpoch": token_verification.get("tokenEpoch"),
+                "tokenRotated": bool(token_verification.get("tokenRotated")),
+                "tokenRotatedAt": token_verification.get("tokenRotatedAt", ""),
                 "message": _clean(token_verification.get("message", "")),
             }
+            if token_verification.get("tokenSource"):
+                chk["tokenSource"] = token_verification["tokenSource"]
+            if "humanPacing" in token_verification:
+                chk["humanPacing"] = token_verification["humanPacing"]
+            if "trustProxy" in token_verification:
+                chk["trustProxy"] = token_verification["trustProxy"]
+            if "ephemeral" in token_verification:
+                chk["ephemeral"] = token_verification["ephemeral"]
             if token_verification.get("ok"):
                 chk["status"] = "pass"
             else:
                 chk["status"] = "fail"
                 if token_verification.get("httpStatus") == 401:
-                    chk["fix"] = "Update CLOUDDIVE_API_TOKEN via `clouddive init --backend docker --docker-url <url> --api-token <token>`."
+                    if not has_api_token_pre:
+                        chk["fix"] = (
+                            f"Retrieve or verify your container link via `docker exec clouddive clouddive-viewer`, "
+                            f"then run `clouddive init --backend docker --docker-url {validated_docker_url} --api-token <token>`."
+                        )
+                    else:
+                        chk["fix"] = (
+                            "Token mismatch (HTTP 401 — the container token may have been hot-rotated). "
+                            "On the Docker host run `docker exec clouddive clouddive-viewer` or "
+                            "`docker exec clouddive clouddive-rotate-token --show`, then re-sync locally with "
+                            f"`clouddive init --backend docker --docker-url {validated_docker_url} --api-token <token>` "
+                            "(once synced, use `clouddive rotate-token` for future zero-downtime rotations)."
+                        )
                 else:
-                    chk["fix"] = "Start the container on your host (`./docker/deploy.sh up`) or check URL/firewall."
+                    chk["fix"] = (
+                        "Check that the Docker container is running (`./docker/deploy.sh up` or `docker ps`), "
+                        "verify `docker exec clouddive clouddive-viewer`, check URL/basePath/firewall, "
+                        "or reconfigure with `clouddive init --backend docker`."
+                    )
             checks.append(chk)
     elif backend == "github":
         gh_tok = str(cfg.get("GITHUB_TOKEN") or "").strip()
@@ -5833,6 +6009,42 @@ def op_doctor(cfg, *, skip_network=False):
         if fix and fix not in recommendations:
             recommendations.append(_clean(fix))
 
+    docker_summary = None
+    if backend == "docker":
+        tv = token_verification if isinstance(token_verification, dict) else {}
+        eff_bp = tv.get("basePath") if "basePath" in tv else docker_url_base_path
+        docker_summary = {
+            "dockerUrl": validated_docker_url or docker_url,
+            "urlBasePath": docker_url_base_path,
+            "gatewayBasePath": tv.get("gatewayBasePath", ""),
+            "basePath": eff_bp or "",
+            "hasBasePath": bool(eff_bp),
+            "tokenConfigured": has_api_token,
+            "reachable": tv.get("reachable") if token_verification is not None else None,
+            "authOk": tv.get("authOk") if token_verification is not None else None,
+            "httpStatus": tv.get("httpStatus") if token_verification is not None else None,
+            "version": tv.get("version", ""),
+            "imageSha": tv.get("imageSha", ""),
+            "profile": tv.get("profile", ""),
+            "tier": tv.get("tier", ""),
+            "machineTier": tv.get("machineTier", ""),
+            "region": tv.get("region", ""),
+            "effectiveRegion": tv.get("effectiveRegion", ""),
+            "agentPolicy": tv.get("agentPolicy", ""),
+            "desktopSleeping": tv.get("desktopSleeping") if token_verification is not None else None,
+            "desktopSleepMs": tv.get("desktopSleepMs") if token_verification is not None else None,
+            "resolution": tv.get("resolution", ""),
+            "tokenEpoch": tv.get("tokenEpoch") if token_verification is not None else None,
+            "tokenRotated": bool(tv.get("tokenRotated")) if token_verification is not None else False,
+            "tokenRotatedAt": tv.get("tokenRotatedAt", ""),
+        }
+        if tv.get("tokenSource"):
+            docker_summary["tokenSource"] = tv["tokenSource"]
+        if "humanPacing" in tv:
+            docker_summary["humanPacing"] = tv["humanPacing"]
+        if "trustProxy" in tv:
+            docker_summary["trustProxy"] = tv["trustProxy"]
+
     return {
         "ok": not has_fail,
         "status": overall_status,
@@ -5842,7 +6054,7 @@ def op_doctor(cfg, *, skip_network=False):
         "botMode": bot_mode,
         "backend": backend,
         "repo": repo,
-        **({"dockerUrl": docker_url} if backend == "docker" else {}),
+        **({"dockerUrl": validated_docker_url or docker_url, "docker": docker_summary} if backend == "docker" else {}),
         "initialized": (bool(docker_url) if backend == "docker" else bool(repo)) and not uninitialized_isolated,
         "configFile": str(paths["config_file"]),
         "secretsFile": str(paths["secrets_file"]),
@@ -13419,6 +13631,36 @@ def cmd_doctor(cfg, args):
             if out.get("resolution"):
                 spec_parts.append(f"resolution={out['resolution']} ({out.get('resolutionSource', 'default')})")
             print(f"  Spec: {' | '.join(spec_parts)}")
+        if out.get("backend") == "docker" and isinstance(out.get("docker"), dict):
+            dk = out["docker"]
+            dk_parts = []
+            if dk.get("basePath"):
+                dk_parts.append(f"basePath={dk['basePath']}")
+            if dk.get("profile"):
+                prof_s = dk["profile"]
+                if dk.get("tier"):
+                    prof_s += f"/{dk['tier']}"
+                dk_parts.append(f"profile={prof_s}")
+            if dk.get("effectiveRegion") or dk.get("region"):
+                reg_s = dk.get("effectiveRegion") or dk.get("region")
+                dk_parts.append(f"region={reg_s}")
+            if dk.get("agentPolicy"):
+                dk_parts.append(f"policy={dk['agentPolicy']}")
+            if dk.get("desktopSleeping") is not None:
+                sleep_s = "sleeping" if dk["desktopSleeping"] else "awake"
+                if isinstance(dk.get("desktopSleepMs"), int) and dk["desktopSleepMs"] > 0:
+                    sleep_s += f" (idleSleep={round(dk['desktopSleepMs'] / 60000)}m)"
+                dk_parts.append(f"desktop={sleep_s}")
+            tok_s = "configured" if dk.get("tokenConfigured") else "missing"
+            if dk.get("authOk") is True:
+                tok_s += "/ok"
+            elif dk.get("authOk") is False:
+                tok_s += "/rejected"
+            if dk.get("tokenEpoch") is not None:
+                tok_s += f" (epoch={dk['tokenEpoch']}{', rotated' if dk.get('tokenRotated') else ''})"
+            dk_parts.append(f"token={tok_s}")
+            if dk_parts:
+                print(f"  Docker: {' | '.join(dk_parts)}")
         icons = {"pass": "✓ PASS", "warn": "! WARN", "fail": "✗ FAIL", "info": "i INFO", "skip": "- SKIP"}
         for c in out["checks"]:
             tag = icons.get(c["status"], c["status"].upper())

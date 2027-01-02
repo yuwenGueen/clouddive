@@ -6261,6 +6261,129 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
         self.assertNotIn(secret_tok, err_text2)
         self.assertNotIn("u:p@", err_text2)
 
+    def test_doctor_docker_backend_diagnostics_and_redaction(self):
+        secret_tok = "docker_doctor_secret_token_9876543210"
+        leaked_ticket = "v1.1893456000000.deadbeefcafebabe"
+
+        class MockDockerDoctorHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def _send(self, code, payload):
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/desk/health":
+                    self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "ready": True,
+                            "version": "1.0.0",
+                            "profile": "standard",
+                            "machineTier": "standard",
+                            "region": "global",
+                            "effectiveRegion": "global",
+                            "agentPolicy": "strict-gui",
+                            "basePath": "/desk",
+                            "tokenEpoch": 2,
+                            "desktopSleeping": False,
+                            "desktopSleepMs": 1800000,
+                            "viewerTicket": leaked_ticket,
+                        },
+                    )
+                    return
+                if self.path == "/desk/status":
+                    if self.headers.get("Authorization") != f"Bearer {secret_tok}":
+                        self._send(401, {"error": f"unauthorized {secret_tok}"})
+                        return
+                    self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "version": "1.0.0",
+                            "profile": "standard",
+                            "machineTier": "standard",
+                            "region": "global",
+                            "effectiveRegion": "global",
+                            "agentPolicy": "strict-gui",
+                            "basePath": "/desk",
+                            "tokenEpoch": 2,
+                            "tokenRotatedAt": "2027-01-02T00:00:00Z",
+                            "desktopSleeping": False,
+                            "desktopSleepMs": 1800000,
+                            "apiToken": secret_tok,
+                            "ticket": leaked_ticket,
+                        },
+                    )
+                    return
+                self._send(404, {"error": "not found"})
+
+        srv, mock_base = self._start_mock_gateway(MockDockerDoctorHandler)
+        try:
+            home_dk = Path(self.tmp.name) / "clouddive-home-doc-docker"
+            home_dk.mkdir(parents=True, exist_ok=True)
+            docker_url = f"{mock_base}/desk"
+            (home_dk / "config.env").write_text(
+                f"CLOUDDIVE_BACKEND=docker\nCLOUDDIVE_DOCKER_URL={docker_url}\n",
+                encoding="utf-8",
+            )
+            (home_dk / "secrets.env").write_text(f"CLOUDDIVE_API_TOKEN={secret_tok}\n", encoding="utf-8")
+            os.chmod(home_dk / "secrets.env", 0o600)
+            env_dk = self._isolated_home_env(home_dk)
+
+            p_ok = subprocess.run(
+                [sys.executable, str(CLI_PATH), "doctor", "--json"],
+                env=env_dk,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertNotIn(secret_tok, p_ok.stdout + p_ok.stderr)
+            self.assertNotIn(leaked_ticket, p_ok.stdout + p_ok.stderr)
+            d_ok = json.loads(p_ok.stdout)
+            self.assertTrue(d_ok["ok"])
+            self.assertEqual(d_ok["backend"], "docker")
+            self.assertEqual(d_ok["docker"]["basePath"], "/desk")
+            self.assertTrue(d_ok["docker"]["hasBasePath"])
+            self.assertTrue(d_ok["docker"]["tokenConfigured"])
+            self.assertTrue(d_ok["docker"]["authOk"])
+            self.assertEqual(d_ok["docker"]["tier"], "standard")
+            self.assertEqual(d_ok["docker"]["agentPolicy"], "strict-gui")
+            self.assertEqual(d_ok["docker"]["tokenEpoch"], 2)
+            self.assertTrue(d_ok["docker"]["tokenRotated"])
+            self.assertEqual(d_ok["docker"]["desktopSleepMs"], 1800000)
+
+            # Wrong token -> 401 with zero leak of either wrong or real token
+            wrong_tok = "wrong_docker_secret_token_00001111"
+            (home_dk / "secrets.env").write_text(f"CLOUDDIVE_API_TOKEN={wrong_tok}\n", encoding="utf-8")
+            os.chmod(home_dk / "secrets.env", 0o600)
+            p_bad = subprocess.run(
+                [sys.executable, str(CLI_PATH), "doctor", "--json"],
+                env=env_dk,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(p_bad.returncode, 0)
+            combined_bad = p_bad.stdout + p_bad.stderr
+            self.assertNotIn(wrong_tok, combined_bad)
+            self.assertNotIn(secret_tok, combined_bad)
+            self.assertNotIn(leaked_ticket, combined_bad)
+            d_bad = json.loads(p_bad.stdout)
+            self.assertFalse(d_bad["ok"])
+            self.assertTrue(d_bad["docker"]["reachable"])
+            self.assertFalse(d_bad["docker"]["authOk"])
+            gw_bad = next(c for c in d_bad["checks"] if c["id"] == "docker_gateway")
+            self.assertIn("clouddive rotate-token", gw_bad["fix"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

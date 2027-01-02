@@ -2,25 +2,28 @@
 name: clouddive
 description: >-
   Control an on-demand CloudDive cloud Linux desktop and headed Chrome browser
-  on CNB or GitHub Codespaces through the bundled `clouddive_clouddive` MCP
-  tools. Use when the user wants a cloud browser, isolated Linux sandbox,
-  encrypted persistent login sessions, live desktop overlays, or one-step human
-  handoff for login, QR scan, or CAPTCHA.
+  on Standalone Docker or GitHub Codespaces through the bundled
+  `clouddive_clouddive` MCP tools. Use when the user wants a cloud browser,
+  isolated Linux sandbox, persistent login sessions, live desktop overlays, or
+  one-step human-in-the-loop handoff for interactive sign-in, QR scan, or
+  manual verification.
 ---
 
 # CloudDive
 
-CloudDive provides a persistent, encrypted cloud Linux desktop (`1920x1080`
-default) with headed Chrome, shell execution, file transfer, live Skydive
-annotations, and instant human takeover across **CNB (`--backend cnb`)** and
-**GitHub Codespaces (`--backend github`)**.
+CloudDive provides a persistent Linux desktop (`1920x1080` default; auto-adapts
+on lower-memory Docker hosts) with headed Chrome, shell execution, file
+transfer, live Skydive annotations, and instant human takeover across
+**Standalone Docker (`--backend docker`)** and **GitHub Codespaces (`--backend
+github`)**.
 
 ## 1. Fast Start & Preflight
 
 1. **For browser, desktop, or sandbox tasks, call `clouddive_up` directly in
    one step**—do not burn an extra turn calling `clouddive_status` first.
-   `clouddive_up` reuses a running workspace safely (via fast `/health` cache)
-   or boots one automatically if stopped.
+   `clouddive_up` reuses a running workspace safely (via fast `/health` cache),
+   wakes a sleeping Docker desktop (`POST /desktop/wake`), or boots a Codespace
+   automatically if stopped.
    - Use `clouddive_status` only when the user explicitly asks for read-only
      status or when diagnosing an error.
 2. If the `clouddive_clouddive` MCP server is unavailable or reports missing
@@ -31,26 +34,25 @@ annotations, and instant human takeover across **CNB (`--backend cnb`)** and
 3. If `clouddive` is missing, guide the user to run the official one-line
    installer and local setup (never ask the user to paste tokens into chat):
    ```sh
-   # GitHub (global)
    curl -fsSL https://raw.githubusercontent.com/yuwenGueen/clouddive/main/install.sh | sh -s -- --mirror github
-   # CNB (China direct)
-   curl -fsSL https://cnb.cool/yuwen-gueen/clouddive/-/git/raw/main/install.sh | sh
    ```
 4. If uninitialized (`ok: false`), ask the user which backend they prefer before
    running `clouddive init`:
-   - **CNB** (free, China-direct, ~35s cold start): create a token at
-     `https://cnb.cool/profile/token` with `repo-basic-info:r`, `repo-code:rw`,
-     `repo-release:rw`, `repo-cnb-trigger:rw`, `repo-cnb-detail:r`,
-     `repo-cnb-history:r`, `account-engage:rw` (plus `group-resource:rw` to
-     auto-create private repos), then run `clouddive init`.
-   - **GitHub Codespaces** (free 60h/mo on 2-core): run
+   - **Standalone Docker (Recommended, self-hosted server or local Linux/macOS)**:
+     start one container with
+     `docker run -d --name clouddive --init --shm-size=1g -p 127.0.0.1:18866:18866 -v clouddive-workspace:/workspace ghcr.io/yuwengueen/clouddive:latest`,
+     then connect via
+     `clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token <token>`
+     (configured via `CLOUDDIVE_DOCKER_URL` and `CLOUDDIVE_API_TOKEN`; use
+     `https://` behind a reverse proxy for remote hosts).
+   - **GitHub Codespaces (free 60h/mo on 2-core)**: run
      `gh auth login -s codespace,repo` (or create a PAT with `repo,codespace`),
      then run `clouddive init --backend github --create-repo --auto-create --generate-keys`.
 
-## 2. Boot & Open Viewer
+## 2. Boot, Wake & Live Viewer
 
 - Call `clouddive_up` directly to wake or reuse the desktop and restore
-  encrypted state.
+  persistent state (or wake a sleeping Standalone Docker desktop via `wake`).
   - Omit `cpus`, `machine`, and `resolution` unless the user explicitly asks to
     change specs. Never force-restart a running instance.
   - If `restoreFailed: true`, warn the user and **never** call
@@ -58,26 +60,27 @@ annotations, and instant human takeover across **CNB (`--backend cnb`)** and
 - `clouddive_up` already returns a fresh `viewerUrl`; call `clouddive_viewer`
   only if you need a new link later, and share it directly in your reply.
 
-## 3. Non-Blocking Human Handoff (Login / QR / CAPTCHA)
+## 3. Non-Blocking Human-in-the-Loop Handoff
 
 In Antigravity (a pure MCP host), the user cannot see your chat reply while an
 MCP tool call is still running. **Never** call `clouddive_handoff` with
 `wait: true` or block on `clouddive_wait_control` before notifying the user.
 
-Whenever a site requires sign-in, QR scan, SMS verification, or CAPTCHA:
+Whenever a site requires interactive sign-in, QR scan, SMS code, or manual
+verification:
 
 1. **Trigger handoff non-blockingly in one call** (do not loop screenshots):
    ```json
    {
      "tool": "clouddive_handoff",
      "arguments": {
-       "message": "Please complete login / QR scan, then tell me to continue.",
+       "message": "Please complete interactive sign-in or manual verification, then tell me to continue.",
        "open": "window",
        "wait": false
      }
    }
    ```
-   - **Always omit `url` when the target page or login/QR popup is already
+   - **Always omit `url` when the target page or sign-in/QR popup is already
      open**—passing `url` forces a page reload and can wipe out an active QR
      code modal. Pass `url` only when you have not opened that site yet.
    - `open: "window"` pops or brings up the Live Viewer locally; `wait: false`
@@ -85,9 +88,10 @@ Whenever a site requires sign-in, QR scan, SMS verification, or CAPTCHA:
 2. **Reply immediately to the user** so both users already watching the cloud
    desktop window and users who haven't opened it yet can act right away. Keep
    it concise, for example:
-   > Please scan the QR code / sign in on the cloud desktop (if the window
-   > isn't open in front of you, open Live Viewer here: `<viewerUrl>`). Reply
-   > "done" / "继续" once signed in and I'll continue right away.
+   > Please complete the interactive sign-in / manual verification on the cloud
+   > desktop (if the window isn't open in front of you, open Live Viewer here:
+   > `<viewerUrl>`). Reply "done" / "继续" once finished and I'll continue right
+   > away.
 3. **Resume seamlessly on the user's next turn** (e.g., "done", "已登录", "继续"):
    - Call `clouddive_control(owner="agent")` to reclaim control.
    - Call `clouddive_overlay(type="clear")` to remove the handoff banner.
@@ -105,7 +109,7 @@ Whenever a site requires sign-in, QR scan, SMS verification, or CAPTCHA:
     directly on those returned refs, and call `snapshot(scope="viewport")` (or
     `scope="subtree"` with `root`) only when you don't already have fresh refs.
   - **Merge actions with `batch`**: Combine deterministic multi-step flows
-    (e.g., click login button -> wait for QR modal, or fill -> submit -> wait)
+    (e.g., click sign-in button -> wait for QR modal, or fill -> submit -> wait)
     into a single `action: "batch"` call (up to 40 steps, no nested `batch`).
   - For autocomplete/city/search inputs, use `type` with `clear: true` and
     `submit: true` so keyup events fire cleanly.
@@ -120,22 +124,36 @@ Whenever a site requires sign-in, QR scan, SMS verification, or CAPTCHA:
     reply so the user can finish, then reclaim via
     `clouddive_control(owner="agent")` once they tell you to continue (do not
     silently block on `clouddive_wait_control` before replying).
-- **Full desktop, files & packages**:
-  - Use `clouddive_desktop` (`screenshot`, `click`, `type`, `hotkey`, `windows`,
-    `focus`, `launch`) for non-browser Linux apps.
+- **Full desktop, drag-select, files & packages**:
+  - Use `clouddive_desktop` (`screenshot`, `click`, `double_click`,
+    `right_click`, `move`, `drag`, `scroll`, `type`, `key`, `hotkey`, `windows`,
+    `focus`, `launch`) for non-browser Linux apps or pointer drag-to-select.
+  - Live Viewer desktop sessions separate mouse drag-to-select text from touch
+    scrolling via X11 `mouse_down` / `move` / `mouse_up` events (with automatic
+    button release on disconnect and HTTP copy fallback).
   - Use `clouddive_overlay` (`callout`, `box`, `arrow`, `cursor`, `clear`) to
     highlight steps for the user when helpful.
   - Use `clouddive_exec`, `clouddive_upload`, `clouddive_download`,
     `clouddive_install` (`apt:`/`pip:`/`npm:`), and `clouddive_packages` for
     sandboxed dev/test tasks.
 
-## 5. Multi-Profile Isolation & Shutdown
+## 5. Lifecycle, Token Rotation & Multi-Profile Isolation
 
-- Keep the desktop running after interactive tasks—it auto-saves and shuts down
-  after 30 minutes of idle time. Only call `clouddive_down` when the user asks
-  or a purely headless batch job finishes (important on GitHub Codespaces to
-  preserve free storage quota).
+- **Idle sleep/wake & shutdown**:
+  - On **Standalone Docker**, `CLOUDDIVE_DESKTOP_SLEEP_MS` (default `30m`) puts
+    the X11/Chrome desktop to `sleep` to free RAM while the gateway stays ready,
+    and `clouddive_up` triggers on-demand `wake`; `clouddive_down` puts the
+    desktop to `sleep` without destroying the container or `/workspace` volume.
+  - On **GitHub Codespaces**, keep the desktop running after interactive
+    tasks—it auto-saves and shuts down after 30 minutes of idle time. Call
+    `clouddive_down` only when asked or after a headless batch job finishes
+    (reclaims free storage quota).
+- **Zero-downtime token hot rotation (Docker)**: When rotating credentials,
+  guide the user to run `clouddive rotate-token` locally (rotates the live
+  gateway token and updates `0600` `secrets.env` without restarting Chrome) or
+  `docker exec clouddive clouddive-rotate-token` on the host.
 - Call `clouddive_save` before risky changes, and `clouddive_archives` to
-  inspect encrypted snapshots.
+  inspect encrypted snapshots (on Docker, `/workspace` persists directly on the
+  mounted volume).
 - For isolated workspaces per project or agent, set `CLOUDDIVE_PROJECT` and
   `CLOUDDIVE_PROFILE` in the environment (default mode is `isolated`).

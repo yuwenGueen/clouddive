@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Single-source core version sync & parity check anchored on root VERSION.
-// Keeps cli/clouddive (VERSION) and runtime/build-info.mjs (CLOUDDIVE_VERSION)
-// strictly aligned without touching independent plugin versions.
+// Keeps cli/clouddive (VERSION), runtime/build-info.mjs (CLOUDDIVE_VERSION),
+// and server.json (version) strictly aligned without touching independent plugin versions.
 //
 // Usage:
 //   node scripts/sync-version.mjs          # sync core files from root VERSION
@@ -27,6 +27,11 @@ const TARGETS = [
   {
     rel: "runtime/build-info.mjs",
     pattern: /^(export const CLOUDDIVE_VERSION\s*=\s*")([^"]+)(";)$/m,
+    replace: (ver) => `$1${ver}$3`,
+  },
+  {
+    rel: "server.json",
+    pattern: /^(\s{2}"version"\s*:\s*")([^"]+)(")/m,
     replace: (ver) => `$1${ver}$3`,
   },
 ];

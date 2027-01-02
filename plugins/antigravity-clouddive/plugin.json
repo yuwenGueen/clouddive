@@ -3,10 +3,10 @@
   "name": "clouddive",
   "displayName": "CloudDive",
   "version": "1.0.0",
-  "description": "On-demand cloud Linux desktop & headed Chrome on CNB or GitHub Codespaces, with encrypted snapshots, live overlays, and one-step human handoff.",
+  "description": "On-demand cloud Linux desktop & headed Chrome on Standalone Docker or GitHub Codespaces, with persistent sessions, live overlays, and human handoff.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Launch my CloudDive cloud desktop, open a web portal, and hand control to me whenever login or QR scan is needed",
+    "Launch my CloudDive cloud desktop, open a web portal, and hand control to me whenever interactive sign-in or QR scan is needed",
     "Use the CloudDive cloud browser to compare these pages across sites and summarize key findings with links",
     "Clone and test a GitHub repo inside my isolated CloudDive Linux sandbox without touching my local machine"
   ],
@@ -23,7 +23,7 @@
     "linux",
     "browser-automation",
     "sandbox",
-    "cnb",
+    "docker",
     "codespaces",
     "mcp"
   ]

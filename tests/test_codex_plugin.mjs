@@ -275,8 +275,12 @@ test('skills/clouddive/SKILL.md, README.md, and plugins/README.md enforce Codex 
   assert.equal(name, 'clouddive', 'SKILL.md frontmatter name must match skills/clouddive');
   assert.ok(description.length >= 20 && description.length <= 1024);
 
-  assert.match(skillMd, /CNB/i);
+  assert.match(skillMd, /Standalone Docker/i);
   assert.match(skillMd, /GitHub Codespaces/i);
+  assert.match(skillMd, /rotate-token/);
+  assert.match(skillMd, /mouse_down/);
+  assert.match(skillMd, /sleep/);
+  assert.match(skillMd, /wake/);
   assert.match(skillMd, /Call `clouddive_up` directly in one step/i);
   assert.match(skillMd, /do not burn an extra turn calling `clouddive_status` first/i);
   assert.match(skillMd, /clouddive doctor --json/);
@@ -295,12 +299,16 @@ test('skills/clouddive/SKILL.md, README.md, and plugins/README.md enforce Codex 
   assert.match(skillMd, /action="batch"/);
   assert.match(skillMd, /close_tab/);
   assert.match(skillMd, /restoreFailed/);
-  assert.match(skillMd, /CNB_TOKEN/);
+  assert.match(skillMd, /GITHUB_TOKEN/);
+  assert.match(skillMd, /CLOUDDIVE_API_TOKEN/);
   assert.match(skillMd, /public repository/i);
   assert.doesNotMatch(skillMd, /ghost_call|ghost\.json|--orca-tab|orca-plugin\.json|clouddive_clouddive/i, 'Codex skill must not leak Cindy/Orca/Antigravity-specific identifiers');
 
   const pluginReadme = readText('README.md');
   assert.match(pluginReadme, /install\.sh/);
+  assert.match(pluginReadme, /Standalone Docker/i);
+  assert.match(pluginReadme, /rotate-token/);
+  assert.match(pluginReadme, /mouse_down/);
   assert.match(pluginReadme, /codex plugin marketplace add yuwenGueen\/clouddive --ref main/);
   assert.match(pluginReadme, /codex plugin add clouddive@clouddive/);
   assert.match(pluginReadme, /OpenAI Plugin Directory/);
@@ -321,6 +329,8 @@ test('public MIT hygiene: zero credentials, private paths, or commercial/interna
     /\/home\/[A-Za-z0-9._-]+\//,
     /\b(subscription|payment-checkout|billing-plan|paid-tier|paywall)\b/i,
     /\b(internal-only|confidential|proprietary)\b/i,
+    /\bcnb\b/i,
+    /\b(scraping|anti-ban|bypass\s+captcha|circumvent)\b/i,
   ];
   for (const absPath of files) {
     const rel = path.relative(REPO_ROOT, absPath);

@@ -33,9 +33,17 @@ class _MockGatewayState:
         self.control_revision = 0
         self.version = "1.0.0"
         self.profile = "lite"
+        self.machine_tier = "lite"
         self.low_mem = True
+        self.region = "auto"
+        self.effective_region = "global"
+        self.agent_policy = "standard"
+        self.human_pacing = False
+        self.base_path = ""
+        self.desktop_sleep_ms = 1800000
         self.api_token = TEST_TOKEN
         self.token_epoch = 1
+        self.token_rotated_at = ""
         self.rotate_calls = []
 
 
@@ -64,8 +72,16 @@ def _start_mock_gateway(state: _MockGatewayState):
                 return {}
             return json.loads(self.rfile.read(length).decode("utf-8"))
 
+        def _strip_base(self, raw_path):
+            bp = (state.base_path or "").rstrip("/")
+            if bp and raw_path.startswith(bp + "/"):
+                return raw_path[len(bp):]
+            if bp and raw_path == bp:
+                return "/"
+            return raw_path
+
         def do_GET(self):
-            path = self.path.split("?", 1)[0]
+            path = self._strip_base(self.path.split("?", 1)[0])
             if path == "/health":
                 self._send_json(
                     200,
@@ -76,9 +92,16 @@ def _start_mock_gateway(state: _MockGatewayState):
                         "imageSha": "deadbeef1234",
                         "builtAt": "2026-12-31T00:00:00Z",
                         "profile": state.profile,
+                        "machineTier": state.machine_tier,
                         "lowMem": state.low_mem,
+                        "region": state.region,
+                        "effectiveRegion": state.effective_region,
+                        "agentPolicy": state.agent_policy,
+                        "humanPacing": state.human_pacing,
+                        "basePath": state.base_path,
+                        "tokenEpoch": state.token_epoch,
                         "desktopSleeping": state.sleeping,
-                        "desktopSleepMs": 1800000,
+                        "desktopSleepMs": state.desktop_sleep_ms,
                         "chrome": not state.sleeping,
                         "viewer": not state.sleeping,
                         "runtime": not state.sleeping,
@@ -89,26 +112,34 @@ def _start_mock_gateway(state: _MockGatewayState):
             if not self._check_auth():
                 return
             if path == "/status":
-                self._send_json(
-                    200,
-                    {
-                        "ok": True,
-                        "backend": "docker",
-                        "version": state.version,
-                        "imageSha": "deadbeef1234",
-                        "ready": True,
-                        "profile": state.profile,
-                        "lowMem": state.low_mem,
-                        "desktopSleeping": state.sleeping,
-                        "chrome": not state.sleeping,
-                        "viewer": not state.sleeping,
-                        "runtime": not state.sleeping,
-                        "resolution": "1280x800",
-                        "idleMs": 1200,
-                        "idleTimeoutMs": 0,
-                        "restoreFailed": False,
-                    },
-                )
+                status_payload = {
+                    "ok": True,
+                    "backend": "docker",
+                    "version": state.version,
+                    "imageSha": "deadbeef1234",
+                    "ready": True,
+                    "profile": state.profile,
+                    "machineTier": state.machine_tier,
+                    "lowMem": state.low_mem,
+                    "region": state.region,
+                    "effectiveRegion": state.effective_region,
+                    "agentPolicy": state.agent_policy,
+                    "humanPacing": state.human_pacing,
+                    "basePath": state.base_path,
+                    "tokenEpoch": state.token_epoch,
+                    "desktopSleeping": state.sleeping,
+                    "desktopSleepMs": state.desktop_sleep_ms,
+                    "chrome": not state.sleeping,
+                    "viewer": not state.sleeping,
+                    "runtime": not state.sleeping,
+                    "resolution": "1280x800",
+                    "idleMs": 1200,
+                    "idleTimeoutMs": 0,
+                    "restoreFailed": False,
+                }
+                if state.token_rotated_at:
+                    status_payload["tokenRotatedAt"] = state.token_rotated_at
+                self._send_json(200, status_payload)
                 return
             if path == "/control/wait":
                 self._send_json(
@@ -648,6 +679,130 @@ class DockerBackendTests(unittest.TestCase):
         st_after2 = self._run("status", "--json")
         self.assertEqual(st_after2.returncode, 0, st_after2.stderr)
         self.assertEqual(json.loads(st_after2.stdout)["runningCount"], 1)
+
+    def test_doctor_docker_diagnostics_subpath_runtime_meta_401_unreachable_and_zero_leak(self):
+        # Configure subpath + rich runtime state (rotated token, micro tier, visual-browser policy, sleeping desktop)
+        self.state.base_path = "/clouddive"
+        self.state.profile = "lite"
+        self.state.machine_tier = "micro"
+        self.state.region = "auto"
+        self.state.effective_region = "global"
+        self.state.agent_policy = "visual-browser"
+        self.state.human_pacing = True
+        self.state.sleeping = True
+        self.state.desktop_sleep_ms = 1800000
+        self.state.token_epoch = 2
+        self.state.token_rotated_at = "2027-01-02T01:23:45Z"
+        subpath_url = f"{self.gw_url}/clouddive"
+
+        init_r = self._run(
+            "init",
+            "--backend", "docker",
+            "--docker-url", subpath_url,
+            "--api-token", TEST_TOKEN,
+            "--json",
+        )
+        self.assertEqual(init_r.returncode, 0, init_r.stderr)
+
+        # 1. Healthy doctor --json + human output
+        doc_json_r = self._run("doctor", "--json")
+        self.assertEqual(doc_json_r.returncode, 0, doc_json_r.stderr)
+        self.assertNotIn(TEST_TOKEN, doc_json_r.stdout + doc_json_r.stderr)
+        doc = json.loads(doc_json_r.stdout)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["backend"], "docker")
+        self.assertEqual(doc["dockerUrl"], subpath_url)
+        dk = doc["docker"]
+        self.assertEqual(dk["dockerUrl"], subpath_url)
+        self.assertEqual(dk["basePath"], "/clouddive")
+        self.assertTrue(dk["hasBasePath"])
+        self.assertTrue(dk["tokenConfigured"])
+        self.assertTrue(dk["reachable"])
+        self.assertTrue(dk["authOk"])
+        self.assertEqual(dk["profile"], "lite")
+        self.assertEqual(dk["tier"], "micro")
+        self.assertEqual(dk["machineTier"], "micro")
+        self.assertEqual(dk["region"], "auto")
+        self.assertEqual(dk["effectiveRegion"], "global")
+        self.assertEqual(dk["agentPolicy"], "visual-browser")
+        self.assertTrue(dk["humanPacing"])
+        self.assertTrue(dk["desktopSleeping"])
+        self.assertEqual(dk["desktopSleepMs"], 1800000)
+        self.assertEqual(dk["tokenEpoch"], 2)
+        self.assertTrue(dk["tokenRotated"])
+        self.assertEqual(dk["tokenRotatedAt"], "2027-01-02T01:23:45Z")
+
+        gw_chk = next(c for c in doc["checks"] if c["id"] == "docker_gateway")
+        self.assertEqual(gw_chk["status"], "pass")
+        self.assertEqual(gw_chk["basePath"], "/clouddive")
+        self.assertEqual(gw_chk["agentPolicy"], "visual-browser")
+        self.assertEqual(gw_chk["tokenEpoch"], 2)
+
+        doc_human_r = self._run("doctor")
+        self.assertEqual(doc_human_r.returncode, 0, doc_human_r.stderr)
+        self.assertNotIn(TEST_TOKEN, doc_human_r.stdout + doc_human_r.stderr)
+        self.assertIn("basePath=/clouddive", doc_human_r.stdout)
+        self.assertIn("profile=lite/micro", doc_human_r.stdout)
+        self.assertIn("region=global", doc_human_r.stdout)
+        self.assertIn("policy=visual-browser", doc_human_r.stdout)
+        self.assertIn("desktop=sleeping", doc_human_r.stdout)
+        self.assertIn("epoch=2, rotated", doc_human_r.stdout)
+
+        # 2. --skip-network avoids live calls while preserving subpath & tokenConfigured info
+        skip_r = self._run("doctor", "--skip-network", "--json")
+        self.assertEqual(skip_r.returncode, 0, skip_r.stderr)
+        skip_doc = json.loads(skip_r.stdout)
+        self.assertTrue(skip_doc["ok"])
+        self.assertEqual(skip_doc["docker"]["basePath"], "/clouddive")
+        self.assertTrue(skip_doc["docker"]["hasBasePath"])
+        self.assertTrue(skip_doc["docker"]["tokenConfigured"])
+        self.assertIsNone(skip_doc["docker"]["reachable"])
+        self.assertNotIn(TEST_TOKEN, skip_r.stdout + skip_r.stderr)
+
+        # 3. 401 token mismatch after server hot rotation: reports health meta + actionable repair hint, zero leak
+        rotated_secret = "rotated-on-server-secret-999988887777"
+        self.state.api_token = rotated_secret
+        self.state.token_epoch = 3
+        bad_auth_r = self._run("doctor", "--json")
+        self.assertNotEqual(bad_auth_r.returncode, 0)
+        combined_401 = bad_auth_r.stdout + bad_auth_r.stderr
+        self.assertNotIn(TEST_TOKEN, combined_401)
+        self.assertNotIn(rotated_secret, combined_401)
+        doc_401 = json.loads(bad_auth_r.stdout)
+        self.assertFalse(doc_401["ok"])
+        self.assertTrue(doc_401["docker"]["reachable"])
+        self.assertFalse(doc_401["docker"]["authOk"])
+        self.assertTrue(doc_401["docker"]["tokenConfigured"])
+        self.assertEqual(doc_401["docker"]["tokenEpoch"], 3)
+        self.assertTrue(doc_401["docker"]["tokenRotated"])
+        self.assertEqual(doc_401["docker"]["basePath"], "/clouddive")
+        self.assertEqual(doc_401["docker"]["agentPolicy"], "visual-browser")
+        gw_401 = next(c for c in doc_401["checks"] if c["id"] == "docker_gateway")
+        self.assertEqual(gw_401["httpStatus"], 401)
+        self.assertIn("clouddive-viewer", gw_401["fix"])
+        self.assertIn("clouddive init --backend docker", gw_401["fix"])
+        self.assertIn("clouddive rotate-token", gw_401["fix"])
+
+        # 4. Unreachable Docker gateway fails fast with actionable fix and zero secret leak
+        dead_cfg = Path(self.tmp) / "dead-docker-cfg"
+        dead_cfg.mkdir(parents=True, exist_ok=True)
+        (dead_cfg / "config.env").write_text(
+            "CLOUDDIVE_BACKEND=docker\nCLOUDDIVE_DOCKER_URL=http://127.0.0.1:1/clouddive\n",
+            encoding="utf-8",
+        )
+        (dead_cfg / "secrets.env").write_text(f"CLOUDDIVE_API_TOKEN={TEST_TOKEN}\n", encoding="utf-8")
+        os.chmod(dead_cfg / "secrets.env", 0o600)
+        dead_r = self._run("doctor", "--json", env_extra={"CLOUDDIVE_CONFIG_DIR": str(dead_cfg)})
+        self.assertNotEqual(dead_r.returncode, 0)
+        self.assertNotIn(TEST_TOKEN, dead_r.stdout + dead_r.stderr)
+        dead_doc = json.loads(dead_r.stdout)
+        self.assertFalse(dead_doc["ok"])
+        self.assertFalse(dead_doc["docker"]["reachable"])
+        self.assertFalse(dead_doc["docker"]["authOk"])
+        self.assertEqual(dead_doc["docker"]["basePath"], "/clouddive")
+        dead_gw = next(c for c in dead_doc["checks"] if c["id"] == "docker_gateway")
+        self.assertIn("clouddive-viewer", dead_gw["fix"])
+        self.assertIn("clouddive init --backend docker", dead_gw["fix"])
 
 
 if __name__ == "__main__":

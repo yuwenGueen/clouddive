@@ -1,0 +1,66 @@
+# Smithery configuration file: https://smithery.ai/docs/config#smitheryyaml
+# Launches the local CloudDive 18-tool stdio MCP server (`clouddive mcp`).
+# Supports Standalone Docker (`docker`) and GitHub Codespaces (`github`).
+
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    required: []
+    properties:
+      backend:
+        type: string
+        enum:
+          - docker
+          - github
+        description: >-
+          Optional CloudDive backend override (`docker` for Standalone Docker or
+          `github` for GitHub Codespaces). Leave unset to use ~/.config/clouddive.
+      dockerUrl:
+        type: string
+        description: >-
+          Standalone Docker gateway URL (e.g. http://127.0.0.1:18866 or
+          https://desk.example.com) when using the `docker` backend.
+      apiToken:
+        type: string
+        description: >-
+          Optional CLOUDDIVE_API_TOKEN override for gateway authentication.
+          Prefer storing tokens locally via `clouddive init` (0600 secrets.env).
+      repo:
+        type: string
+        description: >-
+          Optional private GitHub repository slug (`owner/repo`) override when
+          using the `github` backend.
+      project:
+        type: string
+        description: >-
+          Optional project namespace override (`CLOUDDIVE_PROJECT`) for
+          multi-workspace isolation.
+      profile:
+        type: string
+        description: >-
+          Optional workspace profile name override (`CLOUDDIVE_PROFILE`).
+      configDir:
+        type: string
+        description: >-
+          Optional custom configuration directory override (`CLOUDDIVE_CONFIG_DIR`).
+  commandFunction: |-
+    (config) => {
+      const cfg = config && typeof config === "object" ? config : {};
+      const env = {};
+      if (cfg.backend) env.CLOUDDIVE_BACKEND = String(cfg.backend);
+      if (cfg.dockerUrl) env.CLOUDDIVE_DOCKER_URL = String(cfg.dockerUrl);
+      if (cfg.apiToken) env.CLOUDDIVE_API_TOKEN = String(cfg.apiToken);
+      if (cfg.repo) env.CLOUDDIVE_REPO = String(cfg.repo);
+      if (cfg.project) env.CLOUDDIVE_PROJECT = String(cfg.project);
+      if (cfg.profile) env.CLOUDDIVE_PROFILE = String(cfg.profile);
+      if (cfg.configDir) env.CLOUDDIVE_CONFIG_DIR = String(cfg.configDir);
+      return {
+        command: "clouddive",
+        args: ["mcp"],
+        env,
+      };
+    }
+  exampleConfig:
+    backend: docker
+    dockerUrl: "http://127.0.0.1:18866"

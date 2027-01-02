@@ -1,0 +1,52 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.yuwenGueen/clouddive",
+  "title": "CloudDive",
+  "description": "On-demand cloud Linux desktop & headed Chrome MCP server (Standalone Docker & GitHub Codespaces).",
+  "version": "1.0.0",
+  "websiteUrl": "https://github.com/yuwenGueen/clouddive",
+  "repository": {
+    "url": "https://github.com/yuwenGueen/clouddive",
+    "source": "github"
+  },
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/yuwenGueen/clouddive/main/docs/brand/clouddive-mark.png",
+      "mimeType": "image/png",
+      "sizes": [
+        "1024x1024"
+      ]
+    },
+    {
+      "src": "https://raw.githubusercontent.com/yuwenGueen/clouddive/main/docs/brand/clouddive-mark.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": [
+        "any"
+      ]
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "transport": "stdio",
+      "command": "clouddive",
+      "args": [
+        "mcp"
+      ],
+      "toolCount": 18,
+      "backends": [
+        "docker",
+        "github"
+      ],
+      "installScript": "https://raw.githubusercontent.com/yuwenGueen/clouddive/main/install.sh",
+      "environmentVariables": [
+        "CLOUDDIVE_BACKEND",
+        "CLOUDDIVE_DOCKER_URL",
+        "CLOUDDIVE_API_TOKEN",
+        "CLOUDDIVE_REPO",
+        "CLOUDDIVE_PROJECT",
+        "CLOUDDIVE_PROFILE",
+        "CLOUDDIVE_CONFIG_DIR"
+      ]
+    }
+  }
+}

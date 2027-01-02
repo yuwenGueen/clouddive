@@ -233,8 +233,12 @@ test('skills/clouddive/SKILL.md, rules/AGENTS.md, README.md, and plugins/README.
   const { name, description } = parseSkillFrontmatter(skillMd);
   assert.equal(name, 'clouddive', 'SKILL.md frontmatter name must match folder skills/clouddive');
   assert.ok(description.length >= 20 && description.length <= 1024, `SKILL.md description must be 20..1024 chars (got ${description.length})`);
-  assert.match(skillMd, /CNB/i);
+  assert.match(skillMd, /Standalone Docker/i);
   assert.match(skillMd, /GitHub Codespaces/i);
+  assert.match(skillMd, /rotate-token/);
+  assert.match(skillMd, /mouse_down/);
+  assert.match(skillMd, /sleep/);
+  assert.match(skillMd, /wake/);
   assert.match(skillMd, /clouddive_up/);
   assert.match(skillMd, /do not burn an extra turn calling `clouddive_status` first/i);
   assert.match(skillMd, /clouddive_status/);
@@ -268,10 +272,14 @@ test('skills/clouddive/SKILL.md, rules/AGENTS.md, README.md, and plugins/README.
   assert.doesNotMatch(rulesMd, /clouddive_overlay\(action=/i, 'clouddive_overlay uses type="clear", not action=');
   assert.match(rulesMd, /close_tab/);
   assert.match(rulesMd, /restoreFailed/);
-  assert.match(rulesMd, /CNB_TOKEN/);
+  assert.match(rulesMd, /GITHUB_TOKEN/);
+  assert.match(rulesMd, /CLOUDDIVE_API_TOKEN/);
 
   const pluginReadme = readText('README.md');
   assert.match(pluginReadme, /install\.sh/);
+  assert.match(pluginReadme, /Standalone Docker/i);
+  assert.match(pluginReadme, /rotate-token/);
+  assert.match(pluginReadme, /mouse_down/);
   assert.match(pluginReadme, /agy plugin install/);
   assert.match(pluginReadme, /agy plugin validate --strict/);
   assert.match(pluginReadme, /antigravity-plugins-partners/);
@@ -291,6 +299,8 @@ test('public MIT hygiene: zero credentials, private paths, or commercial/interna
     /\/home\/[A-Za-z0-9._-]+\//,
     /\b(subscription|payment-checkout|billing-plan|paid-tier|paywall)\b/i,
     /\b(internal-only|confidential|proprietary)\b/i,
+    /\bcnb\b/i,
+    /\b(scraping|anti-ban|bypass\s+captcha|circumvent)\b/i,
   ];
   for (const absPath of files) {
     const rel = path.relative(PLUGIN_DIR, absPath);

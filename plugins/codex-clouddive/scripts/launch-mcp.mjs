@@ -104,9 +104,8 @@ if (!resolved || typeof resolved !== 'string') {
       [
         'CloudDive CLI was not found on PATH or in ~/.local/bin/clouddive.',
         'Install it first (macOS/Linux, Git + Python 3):',
-        '  GitHub: curl -fsSL https://raw.githubusercontent.com/yuwenGueen/clouddive/main/install.sh | sh -s -- --mirror github',
-        '  CNB:    curl -fsSL https://cnb.cool/yuwen-gueen/clouddive/-/git/raw/main/install.sh | sh',
-        'Then run `clouddive init`, or set CLOUDDIVE_BIN to your clouddive executable path.',
+        '  curl -fsSL https://raw.githubusercontent.com/yuwenGueen/clouddive/main/install.sh | sh -s -- --mirror github',
+        'Then run `clouddive init` (Standalone Docker or GitHub Codespaces), or set CLOUDDIVE_BIN to your clouddive executable path.',
       ].join('\n'),
     );
   }
