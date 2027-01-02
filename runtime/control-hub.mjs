@@ -8,6 +8,8 @@ import { chmodSync, chownSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer as createNetServer } from "node:net";
 import { dirname } from "node:path";
 
+import { parseDurationMs } from "./desktop-env.mjs";
+
 export const HANDOFF_EXIT_CODE = 125;
 export const HANDOFF_HTTP_STATUS = 409;
 export const DEFAULT_AUTO_RETURN_MS = 60_000;
@@ -22,10 +24,10 @@ export function parseAutoReturnMs(raw, fallback = DEFAULT_AUTO_RETURN_MS) {
   if (!text) return fallback;
   if (["0", "off", "false", "no", "none", "disabled"].includes(text)) return 0;
   if (["true", "on", "yes", "default"].includes(text)) return fallback;
-  const n = Number(text);
-  if (!Number.isFinite(n)) return fallback;
-  if (n <= 0) return 0;
-  return Math.min(MAX_AUTO_RETURN_MS, Math.max(MIN_AUTO_RETURN_MS, Math.floor(n)));
+  const parsed = parseDurationMs(text);
+  if (parsed === null) return fallback;
+  if (parsed <= 0) return 0;
+  return Math.min(MAX_AUTO_RETURN_MS, Math.max(MIN_AUTO_RETURN_MS, parsed));
 }
 
 export function createControlHub({

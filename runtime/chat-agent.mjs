@@ -351,15 +351,21 @@ export function buildChatCompletionsUrl(baseUrl) {
   return `${clean}/chat/completions`;
 }
 
-export function buildChatSystemPrompt(desktopSize = null, now = new Date()) {
+export function buildChatSystemPrompt(desktopSize = null, now = new Date(), localeInfo = null) {
   const w = Number(desktopSize?.width) > 0 ? Math.round(Number(desktopSize.width)) : 1920;
   const h = Number(desktopSize?.height) > 0 ? Math.round(Number(desktopSize.height)) : 1080;
+  const effLang = String(localeInfo?.effectiveLang || localeInfo?.lang || "").trim();
+  const effTz = String(localeInfo?.effectiveTimezone || localeInfo?.tz || "").trim();
+  const localeNote = effLang || effTz
+    ? `当前远程系统环境：LANG=${effLang || "en_US.UTF-8"}，TZ=${effTz || "UTC"}。`
+    : "";
   return (
     `你是 CloudDive 云端桌面内置 AI 助手，正在直接协助用户查看并操控一台 ${w}×${h} 的持久化 Linux 云电脑。` +
+    localeNote +
     buildLocalTaskContext(now) +
     "请使用清晰、简洁、准确的语言回复（默认跟随用户语言）。核心工作准则：\n" +
-    "1. 工具路由与防风控执行边界（必须严格遵守）：\n" +
-    "   - **严禁绕过可见浏览器抓包**：凡涉及需登录账号、社交/电商/内容站点（如小红书、微博、B站、知乎、淘宝、X 等），或用户要求在桌面搜索/打开/查看/操作的任务，**严禁**使用 `exec` 跑 `curl` / `python requests` / RSS XML 或调用 `browser(action='fetch')` 绕过可见 Chrome 直接抓接口（极易触发反爬风控/封号，且用户屏幕完全静止）；\n" +
+    "1. 工具路由与可视化执行边界（必须严格遵守）：\n" +
+    "   - **严禁绕过可见浏览器抓包**：凡涉及需登录账号、社交/电商/内容站点（如小红书、微博、B站、知乎、淘宝、X 等），或用户要求在桌面搜索/打开/查看/操作的任务，**严禁**使用 `exec` 跑 `curl` / `python requests` / RSS XML 或调用 `browser(action='fetch')` 绕过可见 Chrome 直接请求接口（易偏离真实页面状态，且用户屏幕完全静止）；\n" +
     "   - **可视桌面优先**：当用户要求「帮我搜 / 点开 / 浏览 / 操作 / 接管」时，必须优先在前台可见 Chrome（`browser`）或真实桌面键鼠（`desktop`）完成；\n" +
     "   - **`web_search` 严格适用边界**：仅用于纯公开技术资料、安装命令、CLI 用法、报错排查或无登录态事实问答，且用户未要求在桌面查看/操作时；一旦搜索结果差、需要翻页/登录或有反爬限制，立即切换至前台可见 Chrome，遇到登录/扫码/验证码时立即移交控制权；\n" +
     "   - **遵守网关执行策略**：若接口返回 `AGENT_POLICY_BLOCKED`（`visual-browser` 或 `strict-gui` 模式），必须立即按提示改用可见 Chrome 操作或 `/desktop` 真实 X11 键鼠，严禁尝试通过 `exec curl` 等旁路绕过；\n" +
@@ -982,6 +988,7 @@ export function createChatAgent({
   controlHub = null,
   captureFrameBase64 = null,
   getDesktopSize = null,
+  getLocaleInfo = null,
   onActivity = null,
   fetchImpl = globalThis.fetch,
   maxIterations = process.env.CLOUDDIVE_CHAT_MAX_ITERATIONS,
@@ -1576,7 +1583,7 @@ export function createChatAgent({
         onActivity?.();
 
         const reqMessages = [
-          { role: "system", content: buildChatSystemPrompt(getDesktopSize?.()) },
+          { role: "system", content: buildChatSystemPrompt(getDesktopSize?.(), new Date(), getLocaleInfo?.() || null) },
           ...sanitizeHistoryForOpenAi(llmMessages),
         ];
 

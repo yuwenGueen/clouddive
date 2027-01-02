@@ -307,6 +307,11 @@ export function createToolDrawerController({
   const drawerFpsStatus = document.getElementById("drawerFpsStatus");
   const drawerThemePresets = document.getElementById("drawerThemePresets");
   const drawerLangPresets = document.getElementById("drawerLangPresets");
+  const drawerSyncRemoteLangToggle = document.getElementById("drawerSyncRemoteLangToggle");
+  const drawerRemoteLangSelect = document.getElementById("drawerRemoteLangSelect");
+  const drawerRemoteTzInput = document.getElementById("drawerRemoteTzInput");
+  const drawerRemoteLocaleApplyBtn = document.getElementById("drawerRemoteLocaleApplyBtn");
+  const drawerRemoteLocaleStatus = document.getElementById("drawerRemoteLocaleStatus");
   const drawerLiveEnabledToggle = document.getElementById("drawerLiveEnabledToggle");
   const drawerLiveProvider = document.getElementById("drawerLiveProvider");
   const drawerLiveWsWrap = document.getElementById("drawerLiveWsWrap");
@@ -623,6 +628,90 @@ export function createToolDrawerController({
     }
   }
 
+  let remoteLocaleSyncing = false;
+  let currentRemoteLang = "";
+  let currentRemoteTz = "";
+  let currentRemoteLangMode = "auto";
+  let currentRemoteTzMode = "auto";
+
+  function syncRemoteLocaleUi() {
+    if (drawerRemoteLocaleStatus) {
+      if (remoteLocaleSyncing) {
+        drawerRemoteLocaleStatus.textContent = t("lang.remoteApplying");
+      } else if (currentRemoteLang || currentRemoteTz) {
+        drawerRemoteLocaleStatus.textContent = t("lang.remoteStatus", {
+          lang: currentRemoteLang || "C.UTF-8",
+          tz: currentRemoteTz || "UTC",
+        });
+      }
+    }
+    if (drawerRemoteLocaleApplyBtn) {
+      drawerRemoteLocaleApplyBtn.disabled = remoteLocaleSyncing || getLifecyclePhase?.() !== "running";
+    }
+  }
+
+  function applyLocaleMeta(meta = {}) {
+    if (!meta || typeof meta !== "object") return;
+    if (typeof meta.effectiveLang === "string" && meta.effectiveLang) currentRemoteLang = meta.effectiveLang;
+    else if (typeof meta.lang === "string" && meta.lang) currentRemoteLang = meta.lang;
+    if (typeof meta.effectiveTimezone === "string" && meta.effectiveTimezone) currentRemoteTz = meta.effectiveTimezone;
+    else if (typeof meta.tz === "string" && meta.tz) currentRemoteTz = meta.tz;
+    else if (typeof meta.timezone === "string" && meta.timezone) currentRemoteTz = meta.timezone;
+    if (typeof meta.langMode === "string") currentRemoteLangMode = meta.langMode;
+    if (typeof meta.tzMode === "string") currentRemoteTzMode = meta.tzMode;
+    if (drawerRemoteLangSelect && !remoteLocaleSyncing) {
+      const targetVal = currentRemoteLangMode === "auto" ? "auto" : currentRemoteLang;
+      if ([...drawerRemoteLangSelect.options].some((o) => o.value === targetVal)) {
+        drawerRemoteLangSelect.value = targetVal;
+      }
+    }
+    if (drawerRemoteTzInput && document.activeElement !== drawerRemoteTzInput && !remoteLocaleSyncing) {
+      drawerRemoteTzInput.value = currentRemoteTzMode === "auto" ? "auto" : currentRemoteTz;
+    }
+    if (lastGatewayState) {
+      lastGatewayState = {
+        ...lastGatewayState,
+        lang: currentRemoteLang || lastGatewayState.lang,
+        effectiveLang: currentRemoteLang || lastGatewayState.effectiveLang,
+        effectiveTimezone: currentRemoteTz || lastGatewayState.effectiveTimezone,
+        langMode: currentRemoteLangMode,
+        tzMode: currentRemoteTzMode,
+      };
+      renderStateGrid(lastGatewayState);
+    }
+    syncRemoteLocaleUi();
+  }
+
+  async function requestRemoteLocaleUpdate(payload = {}) {
+    if (remoteLocaleSyncing) return;
+    remoteLocaleSyncing = true;
+    syncRemoteLocaleUi();
+    try {
+      const res = await fetch(withTicket("./locale"), {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-clouddive-lang": getViewerLang() },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        applyLocaleMeta(data);
+        showToast(
+          data.desktopRestarted
+            ? t("lang.remoteAppliedRestarted", { lang: data.effectiveLang || data.lang, tz: data.effectiveTimezone || data.tz })
+            : t("lang.remoteApplied", { lang: data.effectiveLang || data.lang, tz: data.effectiveTimezone || data.tz }),
+          2600,
+        );
+      } else {
+        showToast(t("lang.remoteFailed", { error: localizeServerMessage(data?.error || `HTTP ${res.status}`) }), 2600);
+      }
+    } catch (err) {
+      showToast(t("lang.remoteFailed", { error: err instanceof Error ? err.message : String(err) }), 2600);
+    } finally {
+      remoteLocaleSyncing = false;
+      syncRemoteLocaleUi();
+    }
+  }
+
   function syncLangPresetsUi() {
     const lang = getViewerLang();
     if (drawerLangPresets) {
@@ -630,6 +719,7 @@ export function createToolDrawerController({
         btn.classList.toggle("active", btn.dataset.langMode === lang);
       }
     }
+    syncRemoteLocaleUi();
   }
 
   function syncFpsUi() {
@@ -1234,6 +1324,7 @@ export function createToolDrawerController({
     if (typeof data.resolutionSwitchable === "boolean") resolutionSwitchable = data.resolutionSwitchable;
     if (typeof data.displayBackend === "string" && data.displayBackend) displayBackend = data.displayBackend;
     if (typeof data.audioAvailable === "boolean") onAudioAvailability?.(data.audioAvailable);
+    applyLocaleMeta(data);
     if (typeof data.audioPlaying === "boolean") onAudioPlaying?.(data.audioPlaying);
     else if (typeof data.audio?.playing === "boolean") onAudioPlaying?.(data.audio.playing);
     if (data.selfShutdown && typeof data.selfShutdown === "object") {
@@ -2947,8 +3038,21 @@ export function createToolDrawerController({
     if (btn && btn.dataset.langMode) {
       const next = setViewerLang(btn.dataset.langMode, { persist: true });
       syncLangPresetsUi();
-      showToast(next === "zh" ? t("lang.switchedZh") : t("lang.switchedEn"), 1600);
+      if (drawerSyncRemoteLangToggle?.checked) {
+        const targetLang = next === "zh" ? "zh_CN.UTF-8" : "en_US.UTF-8";
+        void requestRemoteLocaleUpdate({ lang: targetLang, viewerLang: next, applyToDesktop: true });
+      } else {
+        showToast(next === "zh" ? t("lang.switchedZh") : t("lang.switchedEn"), 1600);
+      }
     }
+  });
+  drawerRemoteLocaleApplyBtn?.addEventListener("click", () => {
+    const payload = { applyToDesktop: true };
+    const selLang = String(drawerRemoteLangSelect?.value || "").trim();
+    const selTz = String(drawerRemoteTzInput?.value || "").trim();
+    if (selLang) payload.lang = selLang;
+    if (selTz) payload.tz = selTz;
+    void requestRemoteLocaleUpdate(payload);
   });
   drawerLiveProvider?.addEventListener("change", () => {
     const prov = drawerLiveProvider.value || "qwen";
@@ -3178,6 +3282,7 @@ export function createToolDrawerController({
     showCopySyncHint,
     hideCopySyncHint,
     applyGatewayStateMeta,
+    applyLocaleMeta,
     applyResolutionMeta,
     applyFpsMeta,
     applyViewerTheme,

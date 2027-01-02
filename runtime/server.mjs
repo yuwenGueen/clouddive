@@ -44,17 +44,26 @@ import {
 } from "./chat-secrets.mjs";
 import { createControlHub } from "./control-hub.mjs";
 import {
+  buildChromeManagedPolicy,
+  buildEffectiveConfig,
   buildPrivilegeDropCommand,
   extractClientIp,
   isPrivateOrLoopbackIp,
   isTrustedProxyPeer,
   mergeNoProxy,
   parseHumanPacingDelayRange,
+  parseLangConfig,
+  parseRuntimeLocaleFile,
   parseStrictBoolFlag,
   parseTruthyFlag,
+  parseViewerLangSetting,
   resolveDesktopEnv,
   resolveIdleTimeoutMs,
+  resolveRuntimeLocaleFilePath,
   toPublicDesktopEnvMeta,
+  validateTimezone,
+  writeChromeManagedPolicyFile,
+  writeRuntimeLocaleFile,
 } from "./desktop-env.mjs";
 import { buildSanitizedEnv } from "./env-policy.mjs";
 import { createFeedbackController } from "./feedback.mjs";
@@ -182,9 +191,6 @@ const DISPLAY_BACKEND_FILE = join(RUN_DIR, "display-backend");
 
 const MAX_OUTPUT = 16 * 1024 * 1024;
 const MAX_TIMEOUT_MS = 2 * 60 * 60_000;
-const TICKET_TTL_MS = 30 * 60_000;
-const DEFAULT_VIEWER_SESSION_TTL_MS = 12 * 60 * 60_000;
-const MAX_VIEWER_SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
 const DEFAULT_WAIT_TIMEOUT_MS = 25_000;
 const MAX_WAIT_TIMEOUT_MS = 30_000;
 
@@ -220,12 +226,6 @@ function parsePositiveInt(raw, fallback, { min = 1, max = Number.MAX_SAFE_INTEGE
   if (!Number.isFinite(n) || !Number.isInteger(n) || n < min) return fallback;
   return Math.min(max, n);
 }
-
-const VIEWER_SESSION_TTL_MS = parsePositiveInt(
-  process.env.CLOUDDIVE_VIEWER_SESSION_TTL_MS,
-  DEFAULT_VIEWER_SESSION_TTL_MS,
-  { min: 1, max: MAX_VIEWER_SESSION_TTL_MS },
-);
 
 const BATCH_MAX_STEPS = 40;
 const BATCH_MAX_WAIT_SECONDS = 10;
@@ -329,10 +329,39 @@ if (!currentApiToken || currentApiToken.length < 16) {
   process.exit(1);
 }
 
-const desktopEnv = resolveDesktopEnv(process.env);
+let runtimeLocaleFilePath = "";
+try {
+  runtimeLocaleFilePath = resolveRuntimeLocaleFilePath({
+    env: process.env,
+    workspaceDir: CWD,
+    stateDir: STATE_DIR,
+  });
+} catch (err) {
+  console.warn(`[clouddive] warning: ${err instanceof Error ? err.message : String(err)}`);
+  runtimeLocaleFilePath = join(STATE_DIR, "runtime-locale.env");
+}
+
+const persistedRuntimeLocaleAtBoot = parseRuntimeLocaleFile(runtimeLocaleFilePath);
+const runtimeLocaleOverrides = {};
+const runtimeLocaleOverrideKeys = new Set();
+for (const [k, v] of Object.entries(persistedRuntimeLocaleAtBoot)) {
+  const curEnv = String(process.env[k] ?? "").trim();
+  if (!curEnv || curEnv.toLowerCase() === "auto") {
+    process.env[k] = v;
+    runtimeLocaleOverrides[k] = v;
+    runtimeLocaleOverrideKeys.add(k);
+  }
+}
+
+let desktopEnv = resolveDesktopEnv(process.env);
 for (const w of desktopEnv.warnings) {
   console.warn(`[clouddive] warning: ${w}`);
 }
+for (const k of desktopEnv.runtimeOverrideKeys || []) {
+  runtimeLocaleOverrideKeys.add(k);
+}
+const TICKET_TTL_MS = desktopEnv.ticketTtlMs;
+const VIEWER_SESSION_TTL_MS = desktopEnv.sessionTtlMs;
 const MACHINE_TIER = desktopEnv.machineTier || "standard";
 const EFFECTIVE_MEM_MB = desktopEnv.effectiveMemMb || 0;
 const CHROME_RENDERER_LIMIT = desktopEnv.chromeRendererLimit || 0;
@@ -345,7 +374,11 @@ const MAX_BITRATE_KBPS = desktopEnv.maxBitrateKbps || 0;
 const TRUST_PROXY = desktopEnv.trustProxy;
 const EMBED_ALLOWED_ORIGINS = new Set(desktopEnv.embedAllowedOrigins || []);
 const BASE_PATH = desktopEnv.basePath || "";
-const VIEWER_LANG_DEFAULT = desktopEnv.viewerLang || "auto";
+let viewerLangDefault = desktopEnv.viewerLang || "auto";
+let resolutionSourceOverride = null;
+let fpsSourceOverride = null;
+let autoReturnSourceOverride = null;
+let autoOverlaySourceOverride = null;
 const DESKTOP_SLEEP_MS = desktopEnv.desktopSleepMs || 0;
 const DESKTOP_SLEEP_CHECK_INTERVAL_MS =
   DESKTOP_SLEEP_MS > 0
@@ -459,45 +492,127 @@ function desktopEnvPublicMeta() {
   };
 }
 
+function buildLocalePublicSnapshot({ desktopRestarted = false, persisted = undefined } = {}) {
+  return {
+    lang: desktopEnv.effectiveDesktopLang,
+    effectiveLang: desktopEnv.effectiveDesktopLang,
+    effectiveSystemLang: desktopEnv.effectiveSystemLang || "C.UTF-8",
+    systemLocaleSupported: desktopEnv.systemLocaleSupported !== false,
+    langMode: desktopEnv.langMode || "auto",
+    chromeLang: desktopEnv.effectiveChromeLang,
+    effectiveChromeLang: desktopEnv.effectiveChromeLang,
+    language: desktopEnv.effectiveLanguage,
+    tz: desktopEnv.effectiveTimezone,
+    effectiveTimezone: desktopEnv.effectiveTimezone,
+    tzMode: desktopEnv.tzMode || "auto",
+    viewerLang: viewerLangDefault,
+    derivedViewerLang: desktopEnv.derivedViewerLang || "",
+    defaultLiveLang: desktopEnv.defaultLiveLang || "en-US",
+    searchEngine: desktopEnv.searchEngine,
+    searchEngineMode: desktopEnv.searchEngineMode || "auto",
+    chromeTranslate: Boolean(desktopEnv.chromeTranslate),
+    region: desktopEnv.region || "auto",
+    effectiveRegion: desktopEnv.effectiveRegion || "global",
+    supportedLocales: [...desktopEnv.supportedLocales],
+    desktopRestarted: Boolean(desktopRestarted),
+    ...(persisted !== undefined ? { persisted: Boolean(persisted) } : {}),
+  };
+}
+
+function buildChildEnvExtra(envResolved) {
+  const extra = {
+    LC_ALL: envResolved.systemLocaleSupported ? undefined : "C.UTF-8",
+    LANG: envResolved.effectiveSystemLang || envResolved.effectiveDesktopLang,
+    LANGUAGE: envResolved.effectiveLanguage || undefined,
+    DESK_CHROME_TRANSLATE: envResolved.chromeTranslate ? "1" : "0",
+    DESK_PROFILE: envResolved.profile || "standard",
+    DESK_LOW_MEM: envResolved.lowMem ? "1" : "0",
+    DESK_MACHINE_TIER: MACHINE_TIER,
+    DESK_CHROME_RENDERER_LIMIT: String(CHROME_RENDERER_LIMIT),
+    DESK_FPS: String(DEFAULT_FPS_MODE),
+    DESK_QUALITY: DEFAULT_QUALITY,
+    DESK_AGENT_POLICY: AGENT_POLICY,
+    DESK_HUMAN_PACING: HUMAN_PACING ? "1" : "0",
+    DESK_REGION: envResolved.region || "auto",
+    DESK_EFFECTIVE_REGION: envResolved.effectiveRegion || "global",
+    DESK_VIEWER_LANG: viewerLangDefault,
+    DESK_MAX_BITRATE_KBPS: String(MAX_BITRATE_KBPS),
+    DESK_BASE_PATH: BASE_PATH,
+  };
+  if (AUDIO_ENABLED) {
+    extra.PULSE_SERVER = PULSE_SERVER_ADDR;
+    extra.PULSE_SINK = PULSE_SINK_NAME;
+  }
+  if (envResolved.effectiveTimezone || envResolved.timezone) {
+    extra.TZ = envResolved.effectiveTimezone || envResolved.timezone;
+  }
+  if (envResolved.proxy) {
+    extra.HTTP_PROXY = envResolved.proxy;
+    extra.HTTPS_PROXY = envResolved.proxy;
+    extra.ALL_PROXY = envResolved.proxy;
+    extra.http_proxy = envResolved.proxy;
+    extra.https_proxy = envResolved.proxy;
+    extra.all_proxy = envResolved.proxy;
+    const mergedNoProxy = mergeNoProxy(envResolved.noProxy || process.env.NO_PROXY || process.env.no_proxy || "");
+    extra.NO_PROXY = mergedNoProxy;
+    extra.no_proxy = mergedNoProxy;
+  } else if (envResolved.noProxy) {
+    const mergedNoProxy = mergeNoProxy(envResolved.noProxy);
+    extra.NO_PROXY = mergedNoProxy;
+    extra.no_proxy = mergedNoProxy;
+  }
+  return extra;
+}
+
 // Unified secret-stripped environment shared by /exec, X11 tools, Chrome, desktop apps, and packages.py.
-const childEnvExtra = {
-  LC_ALL: desktopEnv.systemLocaleSupported ? undefined : "C.UTF-8",
-  LANG: desktopEnv.effectiveSystemLang || desktopEnv.effectiveDesktopLang,
-  LANGUAGE: desktopEnv.effectiveLanguage || undefined,
-  DESK_CHROME_TRANSLATE: desktopEnv.chromeTranslate ? "1" : "0",
-  DESK_PROFILE: desktopEnv.profile || "standard",
-  DESK_LOW_MEM: desktopEnv.lowMem ? "1" : "0",
-  DESK_MACHINE_TIER: MACHINE_TIER,
-  DESK_CHROME_RENDERER_LIMIT: String(CHROME_RENDERER_LIMIT),
-  DESK_FPS: String(DEFAULT_FPS_MODE),
-  DESK_QUALITY: DEFAULT_QUALITY,
-  DESK_AGENT_POLICY: AGENT_POLICY,
-  DESK_HUMAN_PACING: HUMAN_PACING ? "1" : "0",
-  DESK_REGION: desktopEnv.region || "auto",
-  DESK_EFFECTIVE_REGION: desktopEnv.effectiveRegion || "global",
-  DESK_VIEWER_LANG: VIEWER_LANG_DEFAULT,
-  DESK_MAX_BITRATE_KBPS: String(MAX_BITRATE_KBPS),
-  DESK_BASE_PATH: BASE_PATH,
-};
-if (AUDIO_ENABLED) {
-  childEnvExtra.PULSE_SERVER = PULSE_SERVER_ADDR;
-  childEnvExtra.PULSE_SINK = PULSE_SINK_NAME;
+let childEnvExtra = buildChildEnvExtra(desktopEnv);
+let childEnv = buildSanitizedEnv(process.env, { workspaceDir: CWD, display: DISPLAY_ID, extra: childEnvExtra });
+
+function syncRuntimeLocaleState() {
+  const effectiveEnv = {
+    ...process.env,
+    ...runtimeLocaleOverrides,
+    ...(runtimeLocaleOverrideKeys.size > 0
+      ? { CLOUDDIVE_RUNTIME_OVERRIDE_KEYS: [...runtimeLocaleOverrideKeys].join(",") }
+      : {}),
+  };
+  desktopEnv = resolveDesktopEnv(effectiveEnv);
+  viewerLangDefault = desktopEnv.viewerLang || "auto";
+  if (desktopEnv.effectiveTimezone) {
+    process.env.TZ = desktopEnv.effectiveTimezone;
+  }
+  process.env.LANG = desktopEnv.effectiveSystemLang || desktopEnv.effectiveDesktopLang;
+  if (desktopEnv.systemLocaleSupported) {
+    delete process.env.LC_ALL;
+  } else {
+    process.env.LC_ALL = "C.UTF-8";
+  }
+  if (desktopEnv.effectiveLanguage) {
+    process.env.LANGUAGE = desktopEnv.effectiveLanguage;
+  } else {
+    delete process.env.LANGUAGE;
+  }
+  childEnvExtra = buildChildEnvExtra(desktopEnv);
+  childEnv = buildSanitizedEnv(effectiveEnv, { workspaceDir: CWD, display: DISPLAY_ID, extra: childEnvExtra });
 }
-if (desktopEnv.effectiveTimezone || desktopEnv.timezone) {
-  childEnvExtra.TZ = desktopEnv.effectiveTimezone || desktopEnv.timezone;
+
+function buildCurrentEffectiveConfig() {
+  const stStats = streamHub?.stats?.();
+  return buildEffectiveConfig(desktopEnv, {
+    env: process.env,
+    runtimeOverrides: runtimeLocaleOverrideKeys,
+    resolution: `${desktopWidth}x${desktopHeight}`,
+    resolutionSource: resolutionSourceOverride,
+    fpsMode: stStats?.fpsMode ?? DEFAULT_FPS_MODE,
+    fpsSource: fpsSourceOverride,
+    autoReturnMs: controlHub.getAutoReturnMs(),
+    autoReturnSource: autoReturnSourceOverride,
+    autoOverlay: autoOverlayEnabled,
+    autoOverlaySource: autoOverlaySourceOverride,
+    host: HOST,
+    port: PORT,
+  });
 }
-if (desktopEnv.proxy) {
-  childEnvExtra.HTTP_PROXY = desktopEnv.proxy;
-  childEnvExtra.HTTPS_PROXY = desktopEnv.proxy;
-  childEnvExtra.ALL_PROXY = desktopEnv.proxy;
-  childEnvExtra.http_proxy = desktopEnv.proxy;
-  childEnvExtra.https_proxy = desktopEnv.proxy;
-  childEnvExtra.all_proxy = desktopEnv.proxy;
-  const mergedNoProxy = mergeNoProxy(process.env.NO_PROXY || process.env.no_proxy || "");
-  childEnvExtra.NO_PROXY = mergedNoProxy;
-  childEnvExtra.no_proxy = mergedNoProxy;
-}
-const childEnv = buildSanitizedEnv(process.env, { workspaceDir: CWD, display: DISPLAY_ID, extra: childEnvExtra });
 
 let inflight = 0;
 let browserInflightCount = 0;
@@ -965,7 +1080,10 @@ function detectRequestUiLang(req, url = null, fallback = "zh") {
   if (q) return q;
   const hdr = normalizeUiLang(req?.headers?.["x-clouddive-lang"]);
   if (hdr) return hdr;
-  if (VIEWER_LANG_DEFAULT === "zh" || VIEWER_LANG_DEFAULT === "en") return VIEWER_LANG_DEFAULT;
+  if (viewerLangDefault === "zh" || viewerLangDefault === "en") return viewerLangDefault;
+  if (desktopEnv.derivedViewerLang === "zh" || desktopEnv.derivedViewerLang === "en") {
+    return desktopEnv.derivedViewerLang;
+  }
   const acc = String(req?.headers?.["accept-language"] || "").trim().toLowerCase();
   if (acc) {
     const primary = acc.split(",")[0]?.split(";")[0]?.trim() || "";
@@ -1170,7 +1288,11 @@ ${noscriptFallback}
       netErr: "Network error. Check your connection and try again."
     }
   };
-  var SERVER_VIEWER_LANG = ${JSON.stringify(VIEWER_LANG_DEFAULT === "zh" || VIEWER_LANG_DEFAULT === "en" ? VIEWER_LANG_DEFAULT : "")};
+  var SERVER_VIEWER_LANG = ${JSON.stringify(
+    viewerLangDefault === "zh" || viewerLangDefault === "en"
+      ? viewerLangDefault
+      : (desktopEnv.derivedViewerLang === "zh" || desktopEnv.derivedViewerLang === "en" ? desktopEnv.derivedViewerLang : ""),
+  )};
   function detectLang() {
     try {
       var sp = new URLSearchParams(window.location.search || "");
@@ -2118,6 +2240,8 @@ function isReadOnlyProbe(req) {
     pathname === "/viewer/state" ||
     pathname === "/viewer/events" ||
     pathname === "/viewer/preferences" ||
+    pathname === "/viewer/locale" ||
+    pathname === "/desktop/locale" ||
     pathname === "/runtime/mode" ||
     pathname === "/viewer/browser/state" ||
     pathname === "/viewer/live/providers" ||
@@ -2164,7 +2288,7 @@ function buildSessionScriptEnv() {
     CLOUDDIVE_PROFILE: desktopEnv.profile || "standard",
     CLOUDDIVE_LOW_MEM: desktopEnv.lowMem ? "1" : "0",
     CLOUDDIVE_REGION: desktopEnv.region || "auto",
-    CLOUDDIVE_VIEWER_LANG: VIEWER_LANG_DEFAULT,
+    CLOUDDIVE_VIEWER_LANG: viewerLangDefault,
     CLOUDDIVE_DESKTOP_SLEEP_MS: String(DESKTOP_SLEEP_MS),
     CLOUDDIVE_DISPLAY_BACKEND: desktopEnv.displayBackend || "auto",
     CLOUDDIVE_AUDIO: AUDIO_ENABLED ? "1" : "0",
@@ -2178,8 +2302,42 @@ function buildSessionScriptEnv() {
     CLOUDDIVE_CHROME_TRANSLATE: childEnvExtra.DESK_CHROME_TRANSLATE,
     CLOUDDIVE_CHROME_POLICY_FILE: process.env.CLOUDDIVE_CHROME_POLICY_FILE,
     ...(desktopEnv.proxy ? { CLOUDDIVE_PROXY: desktopEnv.proxy } : {}),
+    ...(desktopEnv.noProxy ? { CLOUDDIVE_NO_PROXY: desktopEnv.noProxy } : {}),
     ...(desktopEnv.startUrl ? { CLOUDDIVE_START_URL: desktopEnv.startUrl } : {}),
+    ...(desktopEnv.chromeExtraArgs?.length ? { CLOUDDIVE_CHROME_EXTRA_ARGS: desktopEnv.chromeExtraArgs.join(" ") } : {}),
   };
+}
+
+let desktopRestartPromise = null;
+async function restartDesktopSession({ reason = "locale-sync" } = {}) {
+  if (shuttingDown) {
+    throw new Error("Server is shutting down.");
+  }
+  if (desktopSleeping || !existsSync(SESSION_SCRIPT)) {
+    return { restarted: false, reason: desktopSleeping ? "sleeping" : "no-session-script" };
+  }
+  if (desktopRestartPromise) {
+    return desktopRestartPromise;
+  }
+  desktopRestartPromise = (async () => {
+    browserCdpActive = false;
+    const envNow = buildSessionScriptEnv();
+    await execFileAsync("bash", [SESSION_SCRIPT, "stop"], {
+      timeout: 30_000,
+      env: envNow,
+    });
+    await execFileAsync("bash", [SESSION_SCRIPT, "start"], {
+      timeout: 60_000,
+      env: envNow,
+    });
+    desktopSleeping = false;
+    controlHub.touchActivity();
+    broadcastViewerEvent("desktop_state", { desktopSleeping: false, reason });
+    return { restarted: true, reason };
+  })().finally(() => {
+    desktopRestartPromise = null;
+  });
+  return desktopRestartPromise;
 }
 
 function getActiveViewerConnections() {
@@ -3424,7 +3582,7 @@ function evaluateAgentPolicyBrowser(normalizedAction, cleanArgs = {}) {
         if (stAct === "fetch") {
           return buildAgentPolicyBlocked(
             "batch:fetch",
-            `Blocked by CLOUDDIVE_AGENT_POLICY=visual-browser: batch step #${i + 1} uses browser(action='fetch'), which is disabled to prevent hidden bypass scraping. Use visible Chrome interactions or POST /desktop instead.`,
+            `Blocked by CLOUDDIVE_AGENT_POLICY=visual-browser: batch step #${i + 1} uses browser(action='fetch'), which is disabled to keep actions on the visible foreground page. Use visible Chrome interactions or POST /desktop instead.`,
           );
         }
       }
@@ -4577,6 +4735,11 @@ const chatAgent = createChatAgent({
   controlHub,
   captureFrameBase64: captureLiveFrameBase64,
   getDesktopSize: () => ({ width: desktopWidth, height: desktopHeight }),
+  getLocaleInfo: () => ({
+    effectiveLang: desktopEnv.effectiveDesktopLang,
+    effectiveTimezone: desktopEnv.effectiveTimezone,
+    viewerLang: viewerLangDefault,
+  }),
   onActivity: () => {
     controlHub.touchActivity();
   },
@@ -5251,6 +5414,7 @@ async function handleResolutionSwitchRequest(req, res) {
       } catch {}
 
       const changed = setDesktopResolution(targetW, targetH);
+      resolutionSourceOverride = "runtime";
 
       markDirty();
       controlHub.touchActivity();
@@ -5298,6 +5462,7 @@ async function handleFpsSwitchRequest(req, res) {
   }
   const nextMode = normalizeFpsMode(raw);
   const result = streamHub.setFpsMode(nextMode);
+  fpsSourceOverride = "runtime";
   controlHub.touchActivity();
   const curAutoReturnMs = controlHub.getAutoReturnMs();
   broadcastViewerEvent("preferences", {
@@ -5311,6 +5476,171 @@ async function handleFpsSwitchRequest(req, res) {
     cpuCount: result.cpuCount,
   });
   return json(res, 200, { ok: true, ...result });
+}
+
+async function handleLocaleRequest(req, res) {
+  if (req.method === "GET") {
+    return json(res, 200, {
+      ok: true,
+      ...buildLocalePublicSnapshot({ desktopRestarted: false }),
+    });
+  }
+  if (req.method !== "POST") {
+    return json(res, 405, { ok: false, error: "Method not allowed" });
+  }
+  let body;
+  try {
+    body = await readJson(req, 16 * 1024);
+  } catch (err) {
+    return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return json(res, 400, { ok: false, error: "Request body must be a JSON object." });
+  }
+
+  const hasLang = Object.prototype.hasOwnProperty.call(body, "lang") && body.lang !== undefined;
+  const hasTz = Object.prototype.hasOwnProperty.call(body, "tz") && body.tz !== undefined;
+  const hasViewerLang = Object.prototype.hasOwnProperty.call(body, "viewerLang") && body.viewerLang !== undefined;
+  const hasSearchEngine = Object.prototype.hasOwnProperty.call(body, "searchEngine") && body.searchEngine !== undefined;
+  const hasChromeTranslate = Object.prototype.hasOwnProperty.call(body, "chromeTranslate") && body.chromeTranslate !== undefined;
+  if (!hasLang && !hasTz && !hasViewerLang && !hasSearchEngine && !hasChromeTranslate) {
+    return json(res, 400, {
+      ok: false,
+      error: "Pass at least one of lang, tz, viewerLang, searchEngine, or chromeTranslate.",
+    });
+  }
+
+  const applyToDesktop =
+    body.applyToDesktop === undefined ? true : parseStrictBoolFlag(body.applyToDesktop);
+  if (applyToDesktop === null) {
+    return json(res, 400, { ok: false, error: "applyToDesktop must be a boolean." });
+  }
+
+  const nextUpdates = {};
+  if (hasLang) {
+    if (typeof body.lang !== "string") {
+      return json(res, 400, { ok: false, error: "lang must be a string." });
+    }
+    const rawLang = body.lang.trim();
+    if (!rawLang || /[\x00-\x1f\x7f'"`;$|&<>\\]/.test(rawLang)) {
+      return json(res, 400, { ok: false, error: "Invalid lang value." });
+    }
+    if (rawLang.toLowerCase() === "auto") {
+      nextUpdates.CLOUDDIVE_LANG = "auto";
+    } else {
+      const parsed = parseLangConfig(rawLang);
+      if (!parsed.valid || !parsed.desktopLang) {
+        return json(res, 400, { ok: false, error: parsed.warning || "Invalid lang format." });
+      }
+      nextUpdates.CLOUDDIVE_LANG = parsed.desktopLang;
+    }
+  }
+
+  if (hasTz) {
+    if (typeof body.tz !== "string") {
+      return json(res, 400, { ok: false, error: "tz must be a string." });
+    }
+    const rawTz = body.tz.trim();
+    if (!rawTz || /[\x00-\x1f\x7f'"`;$|&<>\\]/.test(rawTz)) {
+      return json(res, 400, { ok: false, error: "Invalid tz value." });
+    }
+    if (rawTz.toLowerCase() === "auto") {
+      nextUpdates.CLOUDDIVE_TZ = "auto";
+    } else {
+      const parsed = validateTimezone(rawTz);
+      if (!parsed.valid || !parsed.timezone) {
+        return json(res, 400, { ok: false, error: parsed.warning || "Invalid IANA timezone." });
+      }
+      nextUpdates.CLOUDDIVE_TZ = parsed.timezone;
+    }
+  }
+
+  if (hasViewerLang) {
+    if (typeof body.viewerLang !== "string") {
+      return json(res, 400, { ok: false, error: "viewerLang must be a string." });
+    }
+    const rawVl = body.viewerLang.trim();
+    if (!rawVl || /[\x00-\x1f\x7f'"`;$|&<>\\]/.test(rawVl)) {
+      return json(res, 400, { ok: false, error: "Invalid viewerLang value." });
+    }
+    const parsed = parseViewerLangSetting(rawVl);
+    if (!parsed.valid) {
+      return json(res, 400, { ok: false, error: parsed.warning || "Invalid viewerLang (use auto, zh, or en)." });
+    }
+    nextUpdates.CLOUDDIVE_VIEWER_LANG = parsed.viewerLang;
+  }
+
+  if (hasSearchEngine) {
+    if (typeof body.searchEngine !== "string") {
+      return json(res, 400, { ok: false, error: "searchEngine must be a string." });
+    }
+    const normSe = body.searchEngine.trim().toLowerCase();
+    if (!["auto", "google", "baidu", "bing", "duckduckgo"].includes(normSe)) {
+      return json(res, 400, {
+        ok: false,
+        error: "Invalid searchEngine (use auto, google, baidu, bing, or duckduckgo).",
+      });
+    }
+    nextUpdates.CLOUDDIVE_SEARCH_ENGINE = normSe;
+  }
+
+  if (hasChromeTranslate) {
+    const parsed = parseStrictBoolFlag(body.chromeTranslate);
+    if (parsed === null) {
+      return json(res, 400, { ok: false, error: "chromeTranslate must be a boolean." });
+    }
+    nextUpdates.CLOUDDIVE_CHROME_TRANSLATE = parsed ? "1" : "0";
+  }
+
+  for (const [k, v] of Object.entries(nextUpdates)) {
+    runtimeLocaleOverrides[k] = v;
+    runtimeLocaleOverrideKeys.add(k);
+    process.env[k] = v;
+  }
+
+  syncRuntimeLocaleState();
+
+  let persisted = false;
+  try {
+    writeRuntimeLocaleFile(runtimeLocaleFilePath, runtimeLocaleOverrides);
+    persisted = true;
+  } catch (err) {
+    console.warn(`[clouddive] warning: failed to persist runtime-locale.env: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const chromePolicyPath = process.env.CLOUDDIVE_CHROME_POLICY_FILE || "/etc/opt/chrome/policies/managed/clouddive.json";
+  try {
+    writeChromeManagedPolicyFile(chromePolicyPath, buildChromeManagedPolicy(desktopEnv, { workspaceDir: CWD }));
+  } catch {}
+
+  let desktopRestarted = false;
+  if (applyToDesktop && (hasLang || hasTz || hasSearchEngine || hasChromeTranslate)) {
+    try {
+      const r = await restartDesktopSession({ reason: "locale-sync" });
+      desktopRestarted = Boolean(r?.restarted);
+    } catch (err) {
+      return json(res, 502, {
+        ok: false,
+        error: `Locale saved, but desktop restart failed: ${err instanceof Error ? err.message : String(err)}`,
+        ...buildLocalePublicSnapshot({ desktopRestarted: false, persisted }),
+      });
+    }
+  }
+
+  controlHub.touchActivity();
+  const snapshot = buildLocalePublicSnapshot({ desktopRestarted, persisted });
+  broadcastViewerEvent("locale", snapshot);
+  try {
+    broadcastViewerEvent("live_config", {
+      ...liveConfigManager.getPublicConfig(),
+      providersInfo: liveEngine.getProvidersInfo(),
+    });
+  } catch {}
+
+  return json(res, 200, {
+    ok: true,
+    ...snapshot,
+  });
 }
 
 async function handle(req, res) {
@@ -5359,7 +5689,9 @@ async function handle(req, res) {
       effectiveChromeLang: desktopEnv.effectiveChromeLang,
       effectiveTimezone: desktopEnv.effectiveTimezone,
       searchEngine: desktopEnv.searchEngine,
-      viewerLang: VIEWER_LANG_DEFAULT,
+      viewerLang: viewerLangDefault,
+      derivedViewerLang: desktopEnv.derivedViewerLang || "",
+      defaultLiveLang: desktopEnv.defaultLiveLang || "en-US",
       supportedLocales: [...desktopEnv.supportedLocales],
       maxBitrateKbps: MAX_BITRATE_KBPS,
       defaultQuality: stStats.defaultQuality,
@@ -6172,6 +6504,11 @@ async function handle(req, res) {
     }
   }
 
+  if (url.pathname === "/viewer/locale") {
+    if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
+    return handleLocaleRequest(req, res);
+  }
+
   // Viewer preferences (read/toggle server-side display preferences only; runtimeMode mutations are Bearer-only on POST /runtime/mode)
   if (url.pathname === "/viewer/preferences") {
     if (!viewerAuthorized(req)) return json(res, 401, { error: "unauthorized" });
@@ -6247,6 +6584,7 @@ async function handle(req, res) {
       let clearedAutoOverlays = 0;
       if (hasAutoOverlay) {
         autoOverlayEnabled = nextAutoOverlay;
+        autoOverlaySourceOverride = "runtime";
         if (!autoOverlayEnabled) {
           clearedAutoOverlays = clearAllAutoOverlays();
         }
@@ -6254,6 +6592,7 @@ async function handle(req, res) {
       if (nextAutoReturnInput !== undefined) {
         try {
           controlHub.setAutoReturnMs(nextAutoReturnInput);
+          autoReturnSourceOverride = "runtime";
         } catch (err) {
           return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
         }
@@ -6597,9 +6936,14 @@ async function handle(req, res) {
       tokenEpoch,
       ...(tokenRotatedAt ? { tokenRotatedAt } : {}),
       resolutionSpec,
+      effectiveConfig: buildCurrentEffectiveConfig(),
       ...desktopEnvPublicMeta(),
       ...desktopResolutionMeta(),
     });
+  }
+
+  if (url.pathname === "/desktop/locale") {
+    return handleLocaleRequest(req, res);
   }
 
   if (req.method === "POST" && url.pathname === "/viewer-ticket") {

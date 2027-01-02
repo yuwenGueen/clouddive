@@ -45,8 +45,10 @@ DESK_LANGUAGE="en_US:en"
 DESK_SEARCH_ENGINE="google"
 DESK_CHROME_TRANSLATE=0
 DESK_PROXY=""
+DESK_NO_PROXY=""
 DESK_CHROME_HOST_RESOLVER_RULES=""
 DESK_START_URL=""
+DESK_CHROME_EXTRA_ARGS=()
 if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; then
   while IFS= read -r -d '' _k && IFS= read -r -d '' _v; do
     case "$_k" in
@@ -70,10 +72,14 @@ if command -v node >/dev/null 2>&1 && [ -f "${RUNTIME_DIR}/desktop-env.mjs" ]; t
       DESK_SEARCH_ENGINE) DESK_SEARCH_ENGINE="$_v" ;;
       DESK_CHROME_TRANSLATE) DESK_CHROME_TRANSLATE="$_v" ;;
       DESK_PROXY) DESK_PROXY="$_v" ;;
+      DESK_NO_PROXY) DESK_NO_PROXY="$_v" ;;
       DESK_CHROME_HOST_RESOLVER_RULES) DESK_CHROME_HOST_RESOLVER_RULES="$_v" ;;
       DESK_START_URL) DESK_START_URL="$_v" ;;
     esac
   done < <(node "${RUNTIME_DIR}/desktop-env.mjs" --session-env)
+  while IFS= read -r -d '' _carg; do
+    [ -n "$_carg" ] && DESK_CHROME_EXTRA_ARGS+=("$_carg")
+  done < <(node "${RUNTIME_DIR}/desktop-env.mjs" --chrome-extra-args)
   if [ "$MODE" != "ensure-audio" ] && [ "$MODE" != "stop" ]; then
     CLOUDDIVE_SEARCH_ENGINE="$DESK_SEARCH_ENGINE" CLOUDDIVE_CHROME_TRANSLATE="$DESK_CHROME_TRANSLATE" \
       node "${RUNTIME_DIR}/desktop-env.mjs" --write-chrome-policy \
@@ -194,7 +200,17 @@ if [ -n "$DESK_PROXY" ]; then
   export http_proxy="$DESK_PROXY"
   export https_proxy="$DESK_PROXY"
   export all_proxy="$DESK_PROXY"
-  _no_proxy="${NO_PROXY:-${no_proxy:-}}"
+  _no_proxy="${DESK_NO_PROXY:-${NO_PROXY:-${no_proxy:-}}}"
+  for _h in 127.0.0.1 localhost ::1; do
+    case ",${_no_proxy}," in
+      *",${_h},"*) ;;
+      *) _no_proxy="${_no_proxy:+${_no_proxy},}${_h}" ;;
+    esac
+  done
+  export NO_PROXY="$_no_proxy"
+  export no_proxy="$_no_proxy"
+elif [ -n "$DESK_NO_PROXY" ]; then
+  _no_proxy="$DESK_NO_PROXY"
   for _h in 127.0.0.1 localhost ::1; do
     case ",${_no_proxy}," in
       *",${_h},"*) ;;
@@ -487,11 +503,16 @@ ensure_chrome() {
       chrome_args+=("--lang=${DESK_CHROME_LANG}")
     fi
     if [ -n "$DESK_PROXY" ]; then
-      chrome_args+=("--proxy-server=${DESK_PROXY}" "--proxy-bypass-list=127.0.0.1;localhost;::1")
+      local bypass_list="${NO_PROXY:-127.0.0.1,localhost,::1}"
+      bypass_list="${bypass_list//,/;}"
+      chrome_args+=("--proxy-server=${DESK_PROXY}" "--proxy-bypass-list=${bypass_list}")
     fi
     if [ -n "$DESK_CHROME_HOST_RESOLVER_RULES" ]; then
       export DESK_CHROME_HOST_RESOLVER_RULES
       chrome_args+=("--host-resolver-rules=${DESK_CHROME_HOST_RESOLVER_RULES}")
+    fi
+    if [ "${#DESK_CHROME_EXTRA_ARGS[@]}" -gt 0 ]; then
+      chrome_args+=("${DESK_CHROME_EXTRA_ARGS[@]}")
     fi
     if [ -n "$DESK_START_URL" ]; then
       case "$DESK_START_URL" in

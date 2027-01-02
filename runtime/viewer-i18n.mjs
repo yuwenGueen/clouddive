@@ -61,15 +61,44 @@ function writeStoredLang(storage, lang) {
   } catch {}
 }
 
+export function deriveViewerLangFromDesktopLang(raw) {
+  const s = String(raw || "").trim().toLowerCase().replace(/_/g, "-");
+  if (!s || s === "auto" || s === "c" || s === "c.utf-8" || s === "posix" || s === "posix.utf-8") {
+    return "";
+  }
+  if (s === "zh" || s.startsWith("zh-") || s.startsWith("cmn")) return "zh";
+  if (/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?(?:\.[a-z0-9-]+)?$/i.test(s)) return "en";
+  return "";
+}
+
 /**
- * Priority: ?lang=zh|en -> localStorage("clouddive_viewer_lang") -> navigator.language (zh* => zh, else en) -> fallback.
+ * Priority:
+ *   ?lang=zh|en
+ *   -> localStorage("clouddive_viewer_lang")
+ *   -> explicit serverViewerLang (CLOUDDIVE_VIEWER_LANG)
+ *   -> derived from desktopLang (CLOUDDIVE_LANG: zh* => zh, other valid locale => en)
+ *   -> navigator.language (zh* => zh, else en)
+ *   -> fallback ("en").
  */
-export function resolveViewerLang({ search, storage, navigatorObj, fallback = "en" } = {}) {
+export function resolveViewerLang({
+  search,
+  storage,
+  serverViewerLang,
+  desktopLang,
+  navigatorObj,
+  fallback = "en",
+} = {}) {
   const queryLang = parseLangFromSearch(search);
   if (queryLang) return queryLang;
 
   const storedLang = readStoredLang(storage);
   if (storedLang) return storedLang;
+
+  const serverLang = normalizeViewerLang(serverViewerLang);
+  if (serverLang) return serverLang;
+
+  const derivedDesktop = deriveViewerLangFromDesktopLang(desktopLang);
+  if (derivedDesktop) return derivedDesktop;
 
   const nav = navigatorObj !== undefined
     ? navigatorObj
@@ -80,7 +109,29 @@ export function resolveViewerLang({ search, storage, navigatorObj, fallback = "e
   return normalizeViewerLang(fallback) || "en";
 }
 
-export function getDefaultLiveVoiceLang(viewerLang = getViewerLang()) {
+function mapLocaleToLiveVoiceLang(raw) {
+  const s = String(raw || "").trim().toLowerCase().replace(/_/g, "-");
+  if (!s || s === "auto" || s === "c" || s === "c.utf-8" || s === "posix") return "";
+  if (s === "zh-tw" || s.startsWith("zh-tw.") || s.startsWith("zh-hant") || s === "zh-hk" || s.startsWith("zh-hk.")) {
+    return "zh-TW";
+  }
+  if (s === "zh" || s.startsWith("zh-") || s.startsWith("cmn")) return "cmn-CN";
+  if (s === "en" || s.startsWith("en-")) return "en-US";
+  if (s === "ja" || s.startsWith("ja-")) return "ja-JP";
+  if (s === "ko" || s.startsWith("ko-")) return "ko-KR";
+  if (s === "fr" || s.startsWith("fr-")) return "fr-FR";
+  if (s === "de" || s.startsWith("de-")) return "de-DE";
+  if (s === "es" || s.startsWith("es-")) return "es-ES";
+  const bcp = /^([a-z]{2,3})-([a-z]{2})(?:\.|$)/i.exec(s);
+  if (bcp) return `${bcp[1].toLowerCase()}-${bcp[2].toUpperCase()}`;
+  return "";
+}
+
+export function getDefaultLiveVoiceLang(viewerLang = getViewerLang(), desktopLang = "") {
+  const fromDesktop = mapLocaleToLiveVoiceLang(desktopLang);
+  if (fromDesktop) return fromDesktop;
+  const fromArg = mapLocaleToLiveVoiceLang(viewerLang);
+  if (fromArg) return fromArg;
   return normalizeViewerLang(viewerLang) === "zh" ? "cmn-CN" : "en-US";
 }
 
@@ -102,9 +153,21 @@ const ZH_MESSAGES = {
   "lang.cardTitle": "界面语言",
   "lang.zh": "简体中文",
   "lang.en": "English",
-  "lang.hint": "仅切换网页控制台语言，不会改动云电脑内部系统语言或 Chrome 时区（防风控）。",
+  "lang.hint": "可仅切网页控制台界面，或开启下方开关同步更新云端系统、Chrome 与时区。",
   "lang.switchedZh": "界面语言已切换为简体中文",
   "lang.switchedEn": "UI language switched to English",
+  "lang.syncRemoteTitle": "同步更新远程系统与浏览器语言（平滑重启桌面）",
+  "lang.syncRemoteHint": "开启后，切换界面语言会同步更新云端 OS、Chrome 语言与语音默认语言（不丢工作区和登录态）。",
+  "lang.remoteLangLabel": "远程系统与浏览器语言",
+  "lang.remoteTzLabel": "远程系统时区 (TZ)",
+  "lang.remoteAuto": "自动（跟随区域/后端）",
+  "lang.remoteTzPlaceholder": "如 auto / UTC / Asia/Shanghai / Asia/Tokyo",
+  "lang.remoteApplyBtn": "应用到远程桌面",
+  "lang.remoteApplying": "正在同步远程语言并平滑重启桌面…",
+  "lang.remoteStatus": "当前远程系统：{lang} · 时区：{tz}",
+  "lang.remoteApplied": "远程语言已更新为 {lang} · {tz}",
+  "lang.remoteAppliedRestarted": "远程语言已同步为 {lang} · {tz}（桌面已平滑重启）",
+  "lang.remoteFailed": "同步远程语言失败：{error}",
 
   "browserBar.region": "远程浏览器地址栏",
   "browserBar.back": "后退",
@@ -123,6 +186,7 @@ const ZH_MESSAGES = {
   "browserBar.backendTitle": "当前云桌面运行后端",
   "browserBar.backendCnbTitle": "当前运行在 CNB 后端",
   "browserBar.backendGithubTitle": "当前运行在 GitHub Codespaces 后端",
+  "browserBar.backendDockerTitle": "当前运行在单机 Docker 后端",
   "browserBar.resTitle": "无重启热切分辨率",
   "browserBar.resAria": "分辨率",
   "browserBar.chatBtn": "对话",
@@ -340,6 +404,7 @@ const ZH_MESSAGES = {
   "live.unmuteBtn": "取消静音",
   "live.langTitle": "交互语言",
   "live.langZh": "中文 (普通话)",
+  "live.langZhTw": "中文 (繁體)",
   "live.voiceTitle": "音色",
   "live.fpsTitle": "视觉抽帧率",
   "live.fps05": "视觉: 0.5 fps (快)",
@@ -1111,9 +1176,21 @@ const EN_MESSAGES = {
   "lang.cardTitle": "Interface Language",
   "lang.zh": "简体中文",
   "lang.en": "English",
-  "lang.hint": "Only switches the web console UI. Desktop OS locale and Chrome timezone stay fixed after boot.",
+  "lang.hint": "Switch only the web console UI, or enable sync below to update remote OS, Chrome, and timezone.",
   "lang.switchedZh": "UI language switched to Simplified Chinese",
   "lang.switchedEn": "UI language switched to English",
+  "lang.syncRemoteTitle": "Sync remote OS & browser language (graceful desktop restart)",
+  "lang.syncRemoteHint": "When enabled, switching UI language also updates the remote OS, Chrome locale, and default voice language without losing your workspace or browser profile.",
+  "lang.remoteLangLabel": "Remote OS & Browser Language",
+  "lang.remoteTzLabel": "Remote Timezone (TZ)",
+  "lang.remoteAuto": "Auto (follow region / backend)",
+  "lang.remoteTzPlaceholder": "e.g. auto / UTC / Asia/Tokyo / America/New_York",
+  "lang.remoteApplyBtn": "Apply to Remote Desktop",
+  "lang.remoteApplying": "Syncing remote locale and restarting desktop…",
+  "lang.remoteStatus": "Remote OS: {lang} · Timezone: {tz}",
+  "lang.remoteApplied": "Remote locale updated to {lang} · {tz}",
+  "lang.remoteAppliedRestarted": "Remote locale synced to {lang} · {tz} (desktop restarted)",
+  "lang.remoteFailed": "Failed to sync remote locale: {error}",
 
   "browserBar.region": "Remote browser bar",
   "browserBar.back": "Back",
@@ -1132,6 +1209,7 @@ const EN_MESSAGES = {
   "browserBar.backendTitle": "Current cloud desktop backend",
   "browserBar.backendCnbTitle": "Running on CNB backend",
   "browserBar.backendGithubTitle": "Running on GitHub Codespaces backend",
+  "browserBar.backendDockerTitle": "Running on Standalone Docker backend",
   "browserBar.resTitle": "Hot-switch display resolution",
   "browserBar.resAria": "Resolution",
   "browserBar.chatBtn": "Chat",
@@ -1349,6 +1427,7 @@ const EN_MESSAGES = {
   "live.unmuteBtn": "Unmute",
   "live.langTitle": "Spoken language",
   "live.langZh": "Chinese (Mandarin)",
+  "live.langZhTw": "Chinese (Traditional)",
   "live.voiceTitle": "Voice",
   "live.fpsTitle": "Vision frame rate",
   "live.fps05": "Vision: 0.5 fps (fast)",
@@ -2134,10 +2213,12 @@ export function getViewerLang() {
   return activeLang;
 }
 
-export function initViewerI18n({ search, storage, navigatorObj, fallback = "en", doc } = {}) {
+export function initViewerI18n({ search, storage, serverViewerLang, desktopLang, navigatorObj, fallback = "en", doc } = {}) {
   const resolved = resolveViewerLang({
     search: search !== undefined ? search : (typeof location !== "undefined" ? location.search : ""),
     storage: storage !== undefined ? storage : (typeof localStorage !== "undefined" ? localStorage : null),
+    serverViewerLang,
+    desktopLang,
     navigatorObj: navigatorObj !== undefined ? navigatorObj : (!isNodeRuntime() && typeof navigator !== "undefined" ? navigator : null),
     fallback,
   });
@@ -2168,8 +2249,8 @@ export function setViewerLang(nextLang, { persist = true, storage, doc } = {}) {
   return activeLang;
 }
 
-export function applyServerDefaultViewerLang(serverLang, { search, storage, doc } = {}) {
-  const normalized = normalizeViewerLang(serverLang);
+export function applyServerDefaultViewerLang(serverLang, { search, storage, doc, desktopLang } = {}) {
+  const normalized = normalizeViewerLang(serverLang) || deriveViewerLangFromDesktopLang(desktopLang);
   if (!normalized) return false;
   const effectiveSearch = search !== undefined ? search : (typeof location !== "undefined" ? location.search : "");
   if (parseLangFromSearch(effectiveSearch)) return false;

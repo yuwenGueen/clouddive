@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { availableParallelism, cpus as osCpus, totalmem as osTotalmem, userInfo } from "node:os";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const TRUTHY_VALUES = new Set(["1", "true", "yes", "on"]);
@@ -46,6 +46,16 @@ const MAX_START_URL_LENGTH = 2048;
 
 export const DEFAULT_IDLE_TIMEOUT_MS = 1_800_000;
 export const DEFAULT_DESKTOP_SLEEP_MS = 0;
+export const DEFAULT_SESSION_TTL_MS = 12 * 60 * 60_000;
+export const MAX_SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
+export const DEFAULT_TICKET_TTL_MS = 30 * 60_000;
+export const MIN_TICKET_TTL_MS = 60_000;
+export const MAX_TICKET_TTL_MS = 24 * 60 * 60_000;
+export const DEFAULT_AUTO_RETURN_MS = 60_000;
+export const MIN_AUTO_RETURN_MS = 5_000;
+export const MAX_AUTO_RETURN_MS = 3_600_000;
+export const DEFAULT_HOST = "0.0.0.0";
+export const DEFAULT_PORT = 18866;
 export const VALID_PROFILES = Object.freeze(["standard", "lite"]);
 export const VALID_MACHINE_TIERS = Object.freeze(["micro", "lite", "standard", "performance"]);
 export const VALID_AGENT_POLICIES = Object.freeze(["standard", "visual-browser", "strict-gui"]);
@@ -56,6 +66,75 @@ export const MIN_CHROME_RENDERER_LIMIT = 0;
 export const MAX_CHROME_RENDERER_LIMIT = 16;
 export const DEFAULT_HUMAN_PACING_MIN_MS = 80;
 export const DEFAULT_HUMAN_PACING_MAX_MS = 260;
+export const CONFIG_SOURCE_LEVELS = Object.freeze(["runtime", "env", "config_file", "region", "tier", "default"]);
+export const RUNTIME_LOCALE_ALLOWED_KEYS = Object.freeze([
+  "CLOUDDIVE_LANG",
+  "CLOUDDIVE_TZ",
+  "CLOUDDIVE_VIEWER_LANG",
+  "CLOUDDIVE_SEARCH_ENGINE",
+  "CLOUDDIVE_CHROME_TRANSLATE",
+]);
+const RUNTIME_LOCALE_ALLOWED_SET = new Set(RUNTIME_LOCALE_ALLOWED_KEYS);
+const CHROME_EXTRA_ARGS_MAX_LEN = 512;
+const CHROME_EXTRA_ARGS_MAX_COUNT = 16;
+const CHROME_EXTRA_ARG_TOKEN_RE = /^--([a-z0-9][a-z0-9-]{0,63})(?:=([A-Za-z0-9_.,:/@+-]{1,256}))?$/;
+const FORBIDDEN_SHELL_META_RE = /[\x00-\x1f\x7f'"`;$|&<>\\()\[\]{}*?~!#]/;
+export const ALLOWED_CHROME_EXTRA_FLAG_NAMES = Object.freeze([
+  "force-device-scale-factor",
+  "force-dark-mode",
+  "enable-features",
+  "disable-features",
+  "disable-blink-features",
+  "mute-audio",
+  "autoplay-policy",
+  "disable-gpu",
+  "use-gl",
+  "use-angle",
+  "enable-webgl",
+  "ignore-gpu-blocklist",
+  "disable-smooth-scrolling",
+  "disable-dev-shm-usage",
+  "disable-accelerated-2d-canvas",
+  "blink-settings",
+  "font-render-hinting",
+  "disable-translate",
+  "disable-notifications",
+  "hide-scrollbars",
+  "start-maximized",
+]);
+const ALLOWED_CHROME_EXTRA_FLAG_SET = new Set(ALLOWED_CHROME_EXTRA_FLAG_NAMES);
+const FORBIDDEN_CHROME_EXTRA_PREFIXES = Object.freeze([
+  "remote-debugging",
+  "remote-allow-origins",
+  "user-data-dir",
+  "disk-cache-dir",
+  "profile-directory",
+  "load-extension",
+  "disable-extensions-except",
+  "extensions-on-chrome-urls",
+  "proxy-server",
+  "proxy-pac-url",
+  "proxy-bypass-list",
+  "host-resolver-rules",
+  "utility-cmd-prefix",
+  "renderer-cmd-prefix",
+  "gpu-launcher",
+  "browser-subprocess-path",
+  "plugin-launcher",
+  "ppapi-plugin-launcher",
+  "nacl-loader-cmd-prefix",
+  "disable-web-security",
+  "allow-running-insecure-content",
+  "ignore-certificate-errors",
+  "unsafely-treat-insecure-origin-as-secure",
+  "js-flags",
+  "log-file",
+  "log-net-log",
+  "lang",
+  "renderer-process-limit",
+]);
+const NO_PROXY_ITEM_RE = /^[A-Za-z0-9.*_:\[\]/-]{1,128}$/;
+const HOST_FORMAT_RE = /^[A-Za-z0-9._:\[\]-]{1,128}$/;
 
 export const MACHINE_TIER_SPECS = Object.freeze({
   micro: Object.freeze({
@@ -1267,6 +1346,332 @@ export function mergeNoProxy(existing = "") {
   return parts.join(",");
 }
 
+export function parseNoProxySetting(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) {
+    return { noProxy: "", entries: [], valid: true, warning: null };
+  }
+  if (text.length > 1024 || FORBIDDEN_SHELL_META_RE.test(text)) {
+    return {
+      noProxy: "",
+      entries: [],
+      valid: false,
+      warning: "Invalid CLOUDDIVE_NO_PROXY value (contains forbidden characters or exceeds 1024 chars); ignoring.",
+    };
+  }
+  const entries = [];
+  const seen = new Set();
+  const invalid = [];
+  for (const rawPart of text.split(",")) {
+    const item = rawPart.trim();
+    if (!item) continue;
+    if (!NO_PROXY_ITEM_RE.test(item) || item.startsWith("-")) {
+      invalid.push(item.slice(0, 32));
+      continue;
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      entries.push(item);
+    }
+  }
+  return {
+    noProxy: entries.join(","),
+    entries,
+    valid: invalid.length === 0,
+    warning:
+      invalid.length > 0
+        ? "Ignored invalid host/CIDR entry in CLOUDDIVE_NO_PROXY."
+        : null,
+  };
+}
+
+export function parseChromeExtraArgs(raw) {
+  if (raw === undefined || raw === null) {
+    return { args: [], rejected: [], valid: true, warning: null };
+  }
+  const text = Array.isArray(raw) ? raw.map((x) => String(x ?? "").trim()).filter(Boolean).join(" ") : String(raw).trim();
+  if (!text) {
+    return { args: [], rejected: [], valid: true, warning: null };
+  }
+  if (text.length > CHROME_EXTRA_ARGS_MAX_LEN) {
+    return {
+      args: [],
+      rejected: ["<too-long>"],
+      valid: false,
+      warning: `Invalid CLOUDDIVE_CHROME_EXTRA_ARGS (exceeds ${CHROME_EXTRA_ARGS_MAX_LEN} chars); ignoring.`,
+    };
+  }
+  if (FORBIDDEN_SHELL_META_RE.test(text)) {
+    return {
+      args: [],
+      rejected: ["<forbidden-metachar>"],
+      valid: false,
+      warning: "Rejected CLOUDDIVE_CHROME_EXTRA_ARGS containing shell metacharacters or quotes.",
+    };
+  }
+  const tokens = text.split(/\s+/).filter(Boolean);
+  const args = [];
+  const rejected = [];
+  const seenNames = new Set();
+  for (const token of tokens) {
+    if (args.length >= CHROME_EXTRA_ARGS_MAX_COUNT) {
+      rejected.push(token.slice(0, 48));
+      continue;
+    }
+    const m = CHROME_EXTRA_ARG_TOKEN_RE.exec(token);
+    if (!m) {
+      rejected.push(token.slice(0, 48));
+      continue;
+    }
+    const name = m[1].toLowerCase();
+    const val = m[2];
+    if (FORBIDDEN_CHROME_EXTRA_PREFIXES.some((p) => name === p || name.startsWith(`${p}-`))) {
+      rejected.push(`--${name}`);
+      continue;
+    }
+    if (!ALLOWED_CHROME_EXTRA_FLAG_SET.has(name)) {
+      rejected.push(`--${name}`);
+      continue;
+    }
+    if (name === "force-device-scale-factor") {
+      const n = Number(val);
+      if (!val || !Number.isFinite(n) || n < 0.5 || n > 3.0) {
+        rejected.push(`--${name}`);
+        continue;
+      }
+    }
+    if (seenNames.has(name)) continue;
+    seenNames.add(name);
+    args.push(val !== undefined ? `--${name}=${val}` : `--${name}`);
+  }
+  return {
+    args,
+    rejected,
+    valid: rejected.length === 0,
+    warning:
+      rejected.length > 0
+        ? `Ignored disallowed or unsafe flag(s) in CLOUDDIVE_CHROME_EXTRA_ARGS: ${rejected.slice(0, 5).join(", ")}.`
+        : null,
+  };
+}
+
+export function parseSessionTtlMs(raw, fallbackMs = DEFAULT_SESSION_TTL_MS) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return { sessionTtlMs: fallbackMs, valid: true, warning: null };
+  }
+  const parsed = parseDurationMs(raw);
+  if (parsed === null || parsed < 1) {
+    return {
+      sessionTtlMs: fallbackMs,
+      valid: false,
+      warning: "Invalid CLOUDDIVE_SESSION_TTL_MS value (use e.g. 12h or positive ms); defaulting to 12h.",
+    };
+  }
+  return { sessionTtlMs: Math.min(MAX_SESSION_TTL_MS, Math.max(1, parsed)), valid: true, warning: null };
+}
+
+export function parseTicketTtlMs(raw, fallbackMs = DEFAULT_TICKET_TTL_MS) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return { ticketTtlMs: fallbackMs, valid: true, warning: null };
+  }
+  const parsed = parseDurationMs(raw);
+  if (parsed === null || parsed < 1) {
+    return {
+      ticketTtlMs: fallbackMs,
+      valid: false,
+      warning: "Invalid CLOUDDIVE_TICKET_TTL_MS value (use e.g. 30m or ms between 1m and 24h); defaulting to 30m.",
+    };
+  }
+  return {
+    ticketTtlMs: Math.min(MAX_TICKET_TTL_MS, Math.max(MIN_TICKET_TTL_MS, parsed)),
+    valid: true,
+    warning: null,
+  };
+}
+
+export function parseAutoReturnSetting(raw, fallbackMs = DEFAULT_AUTO_RETURN_MS) {
+  if (raw === undefined || raw === null) {
+    return { autoReturnMs: fallbackMs, valid: true, warning: null };
+  }
+  if (typeof raw === "boolean") {
+    return { autoReturnMs: raw ? fallbackMs : 0, valid: true, warning: null };
+  }
+  const norm = String(raw).trim().toLowerCase();
+  if (!norm || norm === "default" || norm === "auto") {
+    return { autoReturnMs: fallbackMs, valid: true, warning: null };
+  }
+  if (FALSY_VALUES.has(norm) || norm === "disabled") {
+    return { autoReturnMs: 0, valid: true, warning: null };
+  }
+  if (TRUTHY_VALUES.has(norm)) {
+    return { autoReturnMs: fallbackMs, valid: true, warning: null };
+  }
+  const parsed = parseDurationMs(norm);
+  if (parsed === null) {
+    return {
+      autoReturnMs: fallbackMs,
+      valid: false,
+      warning: "Invalid CLOUDDIVE_AUTO_RETURN_MS value (use 0/off or duration like 60s / 60000); defaulting to 60s.",
+    };
+  }
+  if (parsed <= 0) {
+    return { autoReturnMs: 0, valid: true, warning: null };
+  }
+  return {
+    autoReturnMs: Math.min(MAX_AUTO_RETURN_MS, Math.max(MIN_AUTO_RETURN_MS, parsed)),
+    valid: true,
+    warning: null,
+  };
+}
+
+export function parseHostSetting(raw, fallback = DEFAULT_HOST) {
+  const val = String(raw ?? "").trim();
+  if (!val) return { host: fallback, valid: true, warning: null };
+  if (!HOST_FORMAT_RE.test(val) || val.startsWith("-")) {
+    return {
+      host: fallback,
+      valid: false,
+      warning: `Invalid CLOUDDIVE_HOST value; defaulting to ${fallback}.`,
+    };
+  }
+  return { host: val, valid: true, warning: null };
+}
+
+export function parsePortSetting(raw, fallback = DEFAULT_PORT) {
+  const val = String(raw ?? "").trim();
+  if (!val) return { port: fallback, valid: true, warning: null };
+  if (/^\d{1,5}$/.test(val)) {
+    const n = Number(val);
+    if (Number.isInteger(n) && n >= 1 && n <= 65535) {
+      return { port: n, valid: true, warning: null };
+    }
+  }
+  return {
+    port: fallback,
+    valid: false,
+    warning: `Invalid CLOUDDIVE_PORT value (expected 1..65535); defaulting to ${fallback}.`,
+  };
+}
+
+export function deriveViewerLangFromDesktopLang(raw) {
+  const s = String(raw ?? "").trim().toLowerCase().replace(/_/g, "-");
+  if (!s || s === "auto" || s === "c" || s === "c.utf-8" || s === "posix" || s === "posix.utf-8") {
+    return "";
+  }
+  if (s === "zh" || s.startsWith("zh-") || s.startsWith("cmn")) return "zh";
+  if (/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?(?:\.[a-z0-9-]+)?$/i.test(s)) return "en";
+  return "";
+}
+
+function isPathInsideDir(targetPath, baseDir) {
+  const absTarget = resolve(targetPath);
+  const absBase = resolve(baseDir);
+  return absTarget === absBase || absTarget.startsWith(`${absBase}${sep}`);
+}
+
+export function resolveRuntimeLocaleFilePath({
+  env = process.env,
+  workspaceDir = "/workspace",
+  stateDir = "/tmp/clouddive",
+} = {}) {
+  const src = env || {};
+  const ws = resolve(String(workspaceDir || src.CLOUDDIVE_WORKSPACE || src.CLOUDDIVE_CWD || "/workspace"));
+  const explicitFile = String(src.CLOUDDIVE_LOCALE_FILE ?? "").trim();
+  if (explicitFile) {
+    const abs = resolve(explicitFile);
+    if (isPathInsideDir(abs, ws)) {
+      throw new Error(`Unsafe CLOUDDIVE_LOCALE_FILE (${abs}) must not be inside workspace (${ws}).`);
+    }
+    return abs;
+  }
+  const explicitTokenDir = String(src.CLOUDDIVE_TOKEN_DIR ?? "").trim();
+  if (explicitTokenDir) {
+    const abs = resolve(explicitTokenDir, "runtime-locale.env");
+    if (isPathInsideDir(abs, ws)) {
+      throw new Error(`Unsafe CLOUDDIVE_TOKEN_DIR (${explicitTokenDir}) must not be inside workspace (${ws}).`);
+    }
+    return abs;
+  }
+  const defaultPath = "/var/lib/clouddive/runtime-locale.env";
+  if (!isPathInsideDir(defaultPath, ws)) {
+    try {
+      mkdirSync(dirname(defaultPath), { recursive: true, mode: 0o700 });
+      return defaultPath;
+    } catch {}
+  }
+  const fallbackBase = resolve(String(stateDir || src.CLOUDDIVE_STATE_DIR || "/tmp/clouddive"));
+  if (isPathInsideDir(fallbackBase, ws)) {
+    throw new Error(`Fallback stateDir (${fallbackBase}) must not be inside workspace (${ws}).`);
+  }
+  return join(fallbackBase, "runtime-locale.env");
+}
+
+export function parseRuntimeLocaleFile(filePath) {
+  const result = {};
+  if (!filePath || !existsSync(filePath)) return result;
+  let content = "";
+  try {
+    content = readFileSync(filePath, "utf8");
+  } catch {
+    return result;
+  }
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!RUNTIME_LOCALE_ALLOWED_SET.has(key)) continue;
+    let val = line.slice(eq + 1).trim();
+    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
+      val = val.slice(1, -1);
+    }
+    if (!val || /[\x00-\x1f\x7f'"`;$|&<>\\]/.test(val)) continue;
+    result[key] = val;
+  }
+  return result;
+}
+
+export function writeRuntimeLocaleFile(filePath, entries = {}) {
+  if (!filePath) throw new Error("Missing runtime locale file path.");
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {}
+  const lines = ["# CloudDive runtime locale overrides (auto-managed, 0600)"];
+  for (const key of RUNTIME_LOCALE_ALLOWED_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(entries, key)) continue;
+    const raw = entries[key];
+    if (raw === undefined || raw === null) continue;
+    const val = String(raw).trim();
+    if (!val) continue;
+    if (/[\x00-\x1f\x7f'"`;$|&<>\\]/.test(val)) {
+      throw new Error(`Refusing to persist unsafe value for ${key}.`);
+    }
+    lines.push(`${key}=${val}`);
+  }
+  const body = `${lines.join("\n")}\n`;
+  const temp = `${filePath}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, body, { flag: "wx", mode: 0o600 });
+    chmodSync(temp, 0o600);
+    renameSync(temp, filePath);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+  return filePath;
+}
+
+function parseKeyListEnv(raw) {
+  const set = new Set();
+  for (const part of String(raw ?? "").split(",")) {
+    const k = part.trim();
+    if (k && /^[A-Z0-9_]+$/.test(k)) set.add(k);
+  }
+  return set;
+}
+
 const CHINA_TIMEZONES = new Set(["Asia/Shanghai", "Asia/Chongqing", "Asia/Harbin", "Asia/Urumqi", "PRC"]);
 const SEARCH_PROVIDERS = {
   baidu: {
@@ -1304,20 +1709,25 @@ function resolveEffectiveLang(configured, useChinese) {
   };
 }
 
-function deriveDefaultLiveVoiceLang(effectiveDesktopLang, preferChinese) {
-  const norm = String(effectiveDesktopLang || "").trim().toLowerCase();
-  if (norm.startsWith("zh")) return "cmn-CN";
+export function deriveDefaultLiveVoiceLang(effectiveDesktopLang, preferChinese) {
+  const norm = String(effectiveDesktopLang || "").trim().toLowerCase().replace(/_/g, "-");
+  if (norm.startsWith("zh-tw") || norm.startsWith("zh-hant") || norm.startsWith("zh-hk")) return "zh-TW";
+  if (norm.startsWith("zh") || norm.startsWith("cmn")) return "cmn-CN";
   if (norm.startsWith("en")) return "en-US";
   if (norm.startsWith("ja")) return "ja-JP";
   if (norm.startsWith("ko")) return "ko-KR";
   if (norm.startsWith("fr")) return "fr-FR";
   if (norm.startsWith("de")) return "de-DE";
   if (norm.startsWith("es")) return "es-ES";
+  const bcp = /^([a-z]{2,3})-([a-z]{2})(?:\.|$)/i.exec(norm);
+  if (bcp) return `${bcp[1].toLowerCase()}-${bcp[2].toUpperCase()}`;
   return preferChinese ? "cmn-CN" : "en-US";
 }
 
 export function resolveDesktopEnv(env = process.env) {
   const src = env || {};
+  const configFileKeys = parseKeyListEnv(src.CLOUDDIVE_CONFIG_FILE_KEYS);
+  const runtimeOverrideKeys = parseKeyListEnv(src.CLOUDDIVE_RUNTIME_OVERRIDE_KEYS);
   const effectiveCpus = detectEffectiveCpuCount({ env: src });
   const effectiveMemMb = detectEffectiveMemMb({ env: src });
   const rawTier = String(src.CLOUDDIVE_MACHINE_TIER ?? src.DESK_MACHINE_TIER ?? "").trim().toLowerCase();
@@ -1328,14 +1738,22 @@ export function resolveDesktopEnv(env = process.env) {
 
   const ephemeral = parseEphemeralFlag(src.CLOUDDIVE_EPHEMERAL);
   const rawProfileVal = String(src.CLOUDDIVE_PROFILE ?? "").trim().toLowerCase();
+  const profileExplicit = rawProfileVal === "standard" || rawProfileVal === "lite";
   const profileInfo =
-    rawProfileVal === "auto"
-      ? { profile: tierSpec.profile, lowMem: tierSpec.lowMem || parseTruthyFlag(src.CLOUDDIVE_LOW_MEM, false), warning: null }
+    !rawProfileVal || rawProfileVal === "auto"
+      ? {
+          profile: rawProfileVal === "auto" ? tierSpec.profile : "standard",
+          lowMem:
+            (rawProfileVal === "auto" ? tierSpec.lowMem : false) ||
+            parseTruthyFlag(src.CLOUDDIVE_LOW_MEM, false),
+          warning: null,
+        }
       : parseProfileSetting(src.CLOUDDIVE_PROFILE, src.CLOUDDIVE_LOW_MEM);
   const fpsInfo = parseFpsSetting(src.CLOUDDIVE_FPS ?? src.CLOUDDIVE_FPS_MODE);
   const qualityInfo = parseQualitySetting(src.CLOUDDIVE_QUALITY);
   const agentPolicyInfo = parseAgentPolicySetting(src.CLOUDDIVE_AGENT_POLICY);
   const humanPacingInfo = parseHumanPacingSetting(src.CLOUDDIVE_HUMAN_PACING, agentPolicyInfo.agentPolicy);
+  const humanPacingRange = parseHumanPacingDelayRange(src);
   const chromeRendererLimitInfo = parseChromeRendererLimit(
     src.CLOUDDIVE_CHROME_RENDERER_LIMIT ?? src.DESK_CHROME_RENDERER_LIMIT,
     { lowMem: profileInfo.lowMem, machineTier },
@@ -1365,8 +1783,18 @@ export function resolveDesktopEnv(env = process.env) {
       ? "explicit"
       : "auto";
   const proxyInfo = parseProxyConfig(src.CLOUDDIVE_PROXY);
+  const noProxyInfo = parseNoProxySetting(src.CLOUDDIVE_NO_PROXY ?? src.NO_PROXY ?? src.no_proxy);
   const startUrlInfo = validateStartUrl(src.CLOUDDIVE_START_URL);
+  const chromeExtraArgsInfo = parseChromeExtraArgs(src.CLOUDDIVE_CHROME_EXTRA_ARGS);
   const idleTimeoutMs = resolveIdleTimeoutMs(src);
+  const sessionTtlInfo = parseSessionTtlMs(
+    src.CLOUDDIVE_SESSION_TTL_MS ?? src.CLOUDDIVE_VIEWER_SESSION_TTL_MS,
+    DEFAULT_SESSION_TTL_MS,
+  );
+  const ticketTtlInfo = parseTicketTtlMs(src.CLOUDDIVE_TICKET_TTL_MS, DEFAULT_TICKET_TTL_MS);
+  const autoReturnInfo = parseAutoReturnSetting(src.CLOUDDIVE_AUTO_RETURN_MS, DEFAULT_AUTO_RETURN_MS);
+  const hostInfo = parseHostSetting(src.CLOUDDIVE_HOST, DEFAULT_HOST);
+  const portInfo = parsePortSetting(src.CLOUDDIVE_PORT, DEFAULT_PORT);
 
   const warnings = [...privilegeSpec.warnings];
   for (const item of [
@@ -1388,7 +1816,14 @@ export function resolveDesktopEnv(env = process.env) {
     tzInfo,
     langInfo,
     proxyInfo,
+    noProxyInfo,
     startUrlInfo,
+    chromeExtraArgsInfo,
+    sessionTtlInfo,
+    ticketTtlInfo,
+    autoReturnInfo,
+    hostInfo,
+    portInfo,
   ]) {
     if (item.warning) warnings.push(item.warning);
   }
@@ -1429,6 +1864,12 @@ export function resolveDesktopEnv(env = process.env) {
   const systemLocaleSupported = isSupportedSystemLocale(effectiveLangs.effectiveDesktopLang);
   const effectiveSystemLang = systemLocaleSupported ? effectiveLangs.effectiveDesktopLang : "C.UTF-8";
   const defaultLiveLang = deriveDefaultLiveVoiceLang(effectiveLangs.effectiveDesktopLang, preferChinese);
+  const derivedViewerLang =
+    viewerLangInfo.viewerLang !== "auto"
+      ? viewerLangInfo.viewerLang
+      : (langMode === "explicit" || regionInfo.region !== "auto"
+          ? deriveViewerLangFromDesktopLang(effectiveLangs.effectiveDesktopLang)
+          : "");
   let searchEngineMode = String(src.CLOUDDIVE_SEARCH_ENGINE ?? "").trim().toLowerCase() || "auto";
   if (searchEngineMode !== "auto" && !Object.hasOwn(SEARCH_PROVIDERS, searchEngineMode)) {
     warnings.push("Invalid CLOUDDIVE_SEARCH_ENGINE value, defaulting to auto.");
@@ -1443,6 +1884,7 @@ export function resolveDesktopEnv(env = process.env) {
   return {
     ephemeral,
     profile: profileInfo.profile,
+    profileExplicit,
     lowMem: profileInfo.lowMem,
     machineTier,
     effectiveCpus,
@@ -1452,6 +1894,8 @@ export function resolveDesktopEnv(env = process.env) {
     agentPolicy: agentPolicyInfo.agentPolicy,
     humanPacing: humanPacingInfo.enabled,
     humanPacingMode: humanPacingInfo.mode,
+    humanPacingMinMs: humanPacingRange.minMs,
+    humanPacingMaxMs: humanPacingRange.maxMs,
     chromeRendererLimit: chromeRendererLimitInfo.chromeRendererLimit,
     chromeRendererLimitSource: chromeRendererLimitInfo.source,
     region: regionInfo.region,
@@ -1466,6 +1910,11 @@ export function resolveDesktopEnv(env = process.env) {
     displayBackend: displayBackendInfo.backend,
     audioEnabled,
     idleTimeoutMs,
+    sessionTtlMs: sessionTtlInfo.sessionTtlMs,
+    ticketTtlMs: ticketTtlInfo.ticketTtlMs,
+    autoReturnMs: autoReturnInfo.autoReturnMs,
+    host: hostInfo.host,
+    port: portInfo.port,
     dropPrivilegesRequested: privilegeSpec.requested,
     dropPrivileges: privilegeSpec.active,
     desktopUserTarget: privilegeSpec.targetUser,
@@ -1483,6 +1932,7 @@ export function resolveDesktopEnv(env = process.env) {
     effectiveSystemLang,
     systemLocaleSupported,
     viewerLang: viewerLangInfo.viewerLang,
+    derivedViewerLang,
     supportedLocales: SUPPORTED_SYSTEM_LOCALES,
     defaultLiveLang,
     searchEngineMode,
@@ -1491,11 +1941,239 @@ export function resolveDesktopEnv(env = process.env) {
     proxy: proxyInfo.proxy,
     proxyConfigured: proxyInfo.proxyConfigured,
     proxyRedacted: proxyInfo.proxyRedacted,
+    noProxy: noProxyInfo.noProxy,
     chromeHostResolverRules: buildChromeHostResolverRules(proxyInfo.proxy),
     startUrl: startUrlInfo.startUrl,
     startUrlConfigured: startUrlInfo.startUrlConfigured,
     startUrlRedacted: startUrlInfo.startUrlRedacted,
+    chromeExtraArgs: chromeExtraArgsInfo.args,
+    configFileKeys: [...configFileKeys],
+    runtimeOverrideKeys: [...runtimeOverrideKeys],
     warnings,
+  };
+}
+
+export function buildEffectiveConfig(
+  resolved,
+  {
+    env = process.env,
+    runtimeOverrides = null,
+    configFileKeys = null,
+    resolution = null,
+    resolutionSource = null,
+    fpsMode = undefined,
+    fpsSource = null,
+    autoReturnMs = undefined,
+    autoReturnSource = null,
+    autoOverlay = undefined,
+    autoOverlaySource = null,
+    host = undefined,
+    port = undefined,
+  } = {},
+) {
+  const src = env || {};
+  const rtSet = new Set(resolved?.runtimeOverrideKeys || []);
+  if (runtimeOverrides instanceof Set) {
+    for (const k of runtimeOverrides) rtSet.add(String(k));
+  } else if (runtimeOverrides && typeof runtimeOverrides === "object") {
+    for (const [k, v] of Object.entries(runtimeOverrides)) {
+      if (v !== undefined && v !== null && String(v).trim() !== "") rtSet.add(k);
+    }
+  }
+  const cfgSet = new Set(resolved?.configFileKeys || []);
+  if (configFileKeys instanceof Set || Array.isArray(configFileKeys)) {
+    for (const k of configFileKeys) cfgSet.add(String(k));
+  }
+
+  const hasNonEmpty = (key) => {
+    const v = src[key];
+    return v !== undefined && v !== null && String(v).trim() !== "";
+  };
+  const hasNonAuto = (key) => {
+    if (!hasNonEmpty(key)) return false;
+    return String(src[key]).trim().toLowerCase() !== "auto";
+  };
+
+  const sourceFor = (keys, { allowAuto = false, regionFallback = false, tierFallback = false } = {}) => {
+    const list = Array.isArray(keys) ? keys : [keys];
+    for (const k of list) {
+      if (rtSet.has(k)) return "runtime";
+    }
+    for (const k of list) {
+      if (allowAuto ? hasNonEmpty(k) : hasNonAuto(k)) {
+        return cfgSet.has(k) ? "config_file" : "env";
+      }
+    }
+    if (regionFallback && resolved.region && resolved.region !== "auto") return "region";
+    if (tierFallback) return "tier";
+    return "default";
+  };
+
+  const tierSpec = MACHINE_TIER_SPECS[resolved.machineTier] || MACHINE_TIER_SPECS.standard;
+  const effResolution = resolution || tierSpec.resolution;
+  const effResSource = resolutionSource || sourceFor(["CLOUDDIVE_RESOLUTION"], { tierFallback: true });
+  const effFps = fpsMode !== undefined ? fpsMode : (resolved.fpsMode ?? "auto");
+  const effFpsSource =
+    fpsSource ||
+    sourceFor(["CLOUDDIVE_FPS", "CLOUDDIVE_FPS_MODE"], { tierFallback: effFps === "auto" });
+  const effAutoReturn = autoReturnMs !== undefined ? autoReturnMs : resolved.autoReturnMs;
+  const effAutoReturnSource = autoReturnSource || sourceFor(["CLOUDDIVE_AUTO_RETURN_MS"]);
+  const effAutoOverlay = autoOverlay !== undefined ? Boolean(autoOverlay) : Boolean(resolved.autoOverlay);
+  const effAutoOverlaySource = autoOverlaySource || sourceFor(["CLOUDDIVE_AUTO_OVERLAY"], { allowAuto: true });
+
+  return {
+    lang: {
+      value: resolved.effectiveDesktopLang,
+      source: sourceFor(["CLOUDDIVE_LANG"], { regionFallback: true }),
+    },
+    systemLang: {
+      value: resolved.effectiveSystemLang,
+      source: sourceFor(["CLOUDDIVE_LANG"], { regionFallback: true }),
+    },
+    chromeLang: {
+      value: resolved.effectiveChromeLang,
+      source: sourceFor(["CLOUDDIVE_LANG"], { regionFallback: true }),
+    },
+    tz: {
+      value: resolved.effectiveTimezone,
+      source: sourceFor(["CLOUDDIVE_TZ", "TZ"], { regionFallback: true }),
+    },
+    viewerLang: {
+      value: resolved.viewerLang || "auto",
+      source: sourceFor(["CLOUDDIVE_VIEWER_LANG"]),
+    },
+    liveVoiceLang: {
+      value: resolved.defaultLiveLang,
+      source: sourceFor(["CLOUDDIVE_LIVE_LANG", "CLOUDDIVE_LANG"], { regionFallback: true }),
+    },
+    region: {
+      value: resolved.effectiveRegion,
+      source: sourceFor(["CLOUDDIVE_REGION"]),
+    },
+    searchEngine: {
+      value: resolved.searchEngine,
+      source: sourceFor(["CLOUDDIVE_SEARCH_ENGINE"], { regionFallback: true }),
+    },
+    chromeTranslate: {
+      value: Boolean(resolved.chromeTranslate),
+      source: sourceFor(["CLOUDDIVE_CHROME_TRANSLATE"], { allowAuto: true }),
+    },
+    proxy: {
+      value: resolved.proxyRedacted || null,
+      source: sourceFor(["CLOUDDIVE_PROXY"], { allowAuto: true }),
+    },
+    noProxy: {
+      value: resolved.noProxy || "",
+      source: sourceFor(["CLOUDDIVE_NO_PROXY", "NO_PROXY"], { allowAuto: true }),
+    },
+    startUrl: {
+      value: resolved.startUrlRedacted || null,
+      source: sourceFor(["CLOUDDIVE_START_URL"], { allowAuto: true }),
+    },
+    chromeExtraArgs: {
+      value: [...(resolved.chromeExtraArgs || [])],
+      source: sourceFor(["CLOUDDIVE_CHROME_EXTRA_ARGS"], { allowAuto: true }),
+    },
+    profile: {
+      value: resolved.profile || "standard",
+      source: sourceFor(["CLOUDDIVE_PROFILE", "CLOUDDIVE_LOW_MEM"], { tierFallback: true }),
+    },
+    machineTier: {
+      value: resolved.machineTier || "standard",
+      source: sourceFor(["CLOUDDIVE_MACHINE_TIER"], { tierFallback: true }),
+    },
+    resolution: {
+      value: effResolution,
+      source: effResSource,
+    },
+    fps: {
+      value: effFps,
+      source: effFpsSource,
+    },
+    quality: {
+      value: resolved.quality || "hd",
+      source: sourceFor(["CLOUDDIVE_QUALITY"]),
+    },
+    maxBitrateKbps: {
+      value: Number(resolved.maxBitrateKbps) || 0,
+      source: sourceFor(["CLOUDDIVE_MAX_BITRATE_KBPS"]),
+    },
+    audio: {
+      value: Boolean(resolved.audioEnabled),
+      source: sourceFor(["CLOUDDIVE_AUDIO"], { allowAuto: true }),
+    },
+    chromeRendererLimit: {
+      value: Number(resolved.chromeRendererLimit) || 0,
+      source: sourceFor(["CLOUDDIVE_CHROME_RENDERER_LIMIT"], { tierFallback: true }),
+    },
+    displayBackend: {
+      value: resolved.displayBackend || "auto",
+      source: sourceFor(["CLOUDDIVE_DISPLAY_BACKEND"]),
+    },
+    autoReturnMs: {
+      value: Number(effAutoReturn) || 0,
+      source: effAutoReturnSource,
+    },
+    sessionTtlMs: {
+      value: Number(resolved.sessionTtlMs) || DEFAULT_SESSION_TTL_MS,
+      source: sourceFor(["CLOUDDIVE_SESSION_TTL_MS", "CLOUDDIVE_VIEWER_SESSION_TTL_MS"], { allowAuto: true }),
+    },
+    ticketTtlMs: {
+      value: Number(resolved.ticketTtlMs) || DEFAULT_TICKET_TTL_MS,
+      source: sourceFor(["CLOUDDIVE_TICKET_TTL_MS"], { allowAuto: true }),
+    },
+    idleTimeoutMs: {
+      value: Number(resolved.idleTimeoutMs) || 0,
+      source: sourceFor(["CLOUDDIVE_IDLE_TIMEOUT_MS", "CLOUDDIVE_IDLE_SHUTDOWN", "CLOUDDIVE_KEEP_ALIVE"]),
+    },
+    desktopSleepMs: {
+      value: Number(resolved.desktopSleepMs) || 0,
+      source: sourceFor(["CLOUDDIVE_DESKTOP_SLEEP_MS"], { allowAuto: true }),
+    },
+    host: {
+      value: host || resolved.host || DEFAULT_HOST,
+      source: sourceFor(["CLOUDDIVE_HOST"], { allowAuto: true }),
+    },
+    port: {
+      value: Number(port ?? resolved.port ?? DEFAULT_PORT),
+      source: sourceFor(["CLOUDDIVE_PORT"], { allowAuto: true }),
+    },
+    trustProxy: {
+      value: resolved.trustProxy?.mode || "off",
+      source: sourceFor(["CLOUDDIVE_TRUST_PROXY"], { allowAuto: true }),
+    },
+    basePath: {
+      value: resolved.basePath || "",
+      source: sourceFor(["CLOUDDIVE_BASE_PATH"], { allowAuto: true }),
+    },
+    embedAllowedOrigins: {
+      value: [...(resolved.embedAllowedOrigins || [])],
+      source: sourceFor(["CLOUDDIVE_EMBED_ALLOWED_ORIGINS"], { allowAuto: true }),
+    },
+    agentPolicy: {
+      value: resolved.agentPolicy || "standard",
+      source: sourceFor(["CLOUDDIVE_AGENT_POLICY"]),
+    },
+    humanPacing: {
+      value: Boolean(resolved.humanPacing),
+      source: sourceFor(["CLOUDDIVE_HUMAN_PACING"]),
+    },
+    humanPacingMinMs: {
+      value: Number(resolved.humanPacingMinMs) ?? DEFAULT_HUMAN_PACING_MIN_MS,
+      source: sourceFor(["CLOUDDIVE_HUMAN_PACING_MIN_MS"], { allowAuto: true }),
+    },
+    humanPacingMaxMs: {
+      value: Number(resolved.humanPacingMaxMs) ?? DEFAULT_HUMAN_PACING_MAX_MS,
+      source: sourceFor(["CLOUDDIVE_HUMAN_PACING_MAX_MS"], { allowAuto: true }),
+    },
+    autoOverlay: {
+      value: effAutoOverlay,
+      source: effAutoOverlaySource,
+    },
+    hideDock: {
+      value: Boolean(resolved.hideDock),
+      source: sourceFor(["CLOUDDIVE_HIDE_DOCK"], { allowAuto: true }),
+    },
   };
 }
 
@@ -1532,13 +2210,22 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     chromeLang: resolved.effectiveChromeLang || resolved.chromeLang || "",
     effectiveChromeLang: resolved.effectiveChromeLang || resolved.chromeLang || "",
     viewerLang: resolved.viewerLang || "auto",
+    derivedViewerLang: resolved.derivedViewerLang || "",
+    defaultLiveLang: resolved.defaultLiveLang || "en-US",
     supportedLocales: [...SUPPORTED_SYSTEM_LOCALES],
     searchEngine: resolved.searchEngine,
+    searchEngineMode: resolved.searchEngineMode || "auto",
     chromeTranslate: Boolean(resolved.chromeTranslate),
     proxyConfigured: Boolean(resolved.proxyConfigured),
     proxyRedacted: resolved.proxyRedacted || null,
+    noProxy: resolved.noProxy || "",
     startUrlConfigured: Boolean(resolved.startUrlConfigured),
     startUrlRedacted: resolved.startUrlRedacted || null,
+    chromeExtraArgs: [...(resolved.chromeExtraArgs || [])],
+    sessionTtlMs: Number(resolved.sessionTtlMs) || DEFAULT_SESSION_TTL_MS,
+    ticketTtlMs: Number(resolved.ticketTtlMs) || DEFAULT_TICKET_TTL_MS,
+    humanPacingMinMs: Number(resolved.humanPacingMinMs) ?? DEFAULT_HUMAN_PACING_MIN_MS,
+    humanPacingMaxMs: Number(resolved.humanPacingMaxMs) ?? DEFAULT_HUMAN_PACING_MAX_MS,
   };
 }
 
@@ -1683,12 +2370,19 @@ function runCli(argv) {
       ["DESK_CHROME_TRANSLATE", resolved.chromeTranslate ? "1" : "0"],
       ["DESK_PROXY", resolved.proxy],
       ["DESK_PROXY_REDACTED", resolved.proxyRedacted || ""],
+      ["DESK_NO_PROXY", resolved.noProxy || ""],
       ["DESK_CHROME_HOST_RESOLVER_RULES", resolved.chromeHostResolverRules || ""],
       ["DESK_START_URL", resolved.startUrl],
       ["DESK_START_URL_REDACTED", resolved.startUrlRedacted || ""],
     ];
     for (const [k, v] of pairs) {
       process.stdout.write(`${k}\0${v}\0`);
+    }
+    return;
+  }
+  if (cmd === "--chrome-extra-args") {
+    for (const arg of resolved.chromeExtraArgs || []) {
+      process.stdout.write(`${arg}\0`);
     }
     return;
   }

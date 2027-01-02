@@ -33,11 +33,22 @@ export function deriveDefaultLiveLanguage(env = process.env) {
   const deskLang = get("CLOUDDIVE_LANG");
   if (deskLang && deskLang.toLowerCase() !== "auto") {
     const low = deskLang.toLowerCase().replace(/_/g, "-");
+    if (low === "zh-tw" || low.startsWith("zh-tw.") || low.startsWith("zh-hant") || low === "zh-hk" || low.startsWith("zh-hk.")) {
+      return "zh-TW";
+    }
     if (low === "zh" || low.startsWith("zh-") || low.startsWith("cmn")) return "cmn-CN";
     if (low === "en" || low.startsWith("en-")) return "en-US";
     if (low === "ja" || low.startsWith("ja-")) return "ja-JP";
     if (low === "ko" || low.startsWith("ko-")) return "ko-KR";
+    if (low === "fr" || low.startsWith("fr-")) return "fr-FR";
+    if (low === "de" || low.startsWith("de-")) return "de-DE";
+    if (low === "es" || low.startsWith("es-")) return "es-ES";
+    const bcp = /^([a-z]{2,3})-([a-z]{2})(?:\.|$)/i.exec(low);
+    if (bcp) return `${bcp[1].toLowerCase()}-${bcp[2].toUpperCase()}`;
   }
+  const region = get("CLOUDDIVE_REGION").toLowerCase();
+  if (region === "cn") return "cmn-CN";
+  if (region === "global") return "en-US";
   const backend = get("CLOUDDIVE_BACKEND").toLowerCase();
   const isGithub = get("CODESPACES") === "true" || Boolean(get("GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN")) || backend === "github";
   if (isGithub) return "en-US";
@@ -45,9 +56,10 @@ export function deriveDefaultLiveLanguage(env = process.env) {
   if (isCnb) return "cmn-CN";
   const tz = get("CLOUDDIVE_TZ") || get("TZ");
   if (tz && tz.toLowerCase() !== "auto") {
-    if (tz === "Asia/Shanghai" || tz === "Asia/Chongqing" || tz === "Asia/Hong_Kong" || tz === "Asia/Taipei") {
-      return "cmn-CN";
-    }
+    if (tz === "Asia/Taipei" || tz === "Asia/Hong_Kong") return "zh-TW";
+    if (tz === "Asia/Shanghai" || tz === "Asia/Chongqing") return "cmn-CN";
+    if (tz === "Asia/Tokyo") return "ja-JP";
+    if (tz === "Asia/Seoul") return "ko-KR";
     if (/^(?:America|Europe|Australia|Pacific|UTC)/i.test(tz)) {
       return "en-US";
     }

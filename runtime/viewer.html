@@ -2328,7 +2328,49 @@
           <button type="button" class="drawer-chip" data-lang-mode="zh" data-i18n="lang.zh">简体中文</button>
           <button type="button" class="drawer-chip" data-lang-mode="en" data-i18n="lang.en">English</button>
         </div>
-        <div class="drawer-hint" data-i18n="lang.hint">仅切换网页控制台语言，不会改动云电脑内部系统语言或 Chrome 时区（防风控）。</div>
+        <div class="drawer-hint" data-i18n="lang.hint">可仅切网页控制台界面，或开启下方开关同步更新云端系统、Chrome 与时区。</div>
+        <label class="drawer-toggle-row" style="margin-top:8px">
+          <span>
+            <strong data-i18n="lang.syncRemoteTitle">同步更新远程系统与浏览器语言（平滑重启桌面）</strong><br>
+            <span class="drawer-hint" data-i18n="lang.syncRemoteHint">开启后，切换界面语言会同步更新云端 OS、Chrome 语言与语音默认语言（不丢工作区和登录态）。</span>
+          </span>
+          <input id="drawerSyncRemoteLangToggle" type="checkbox">
+        </label>
+        <div class="chat-cfg-field" style="margin-top:8px">
+          <label for="drawerRemoteLangSelect" data-i18n="lang.remoteLangLabel">远程系统与浏览器语言</label>
+          <select id="drawerRemoteLangSelect">
+            <option value="auto" data-i18n="lang.remoteAuto">自动（跟随区域/后端）</option>
+            <option value="en_US.UTF-8">en_US.UTF-8 (English)</option>
+            <option value="zh_CN.UTF-8">zh_CN.UTF-8 (Chinese Simplified)</option>
+            <option value="zh_TW.UTF-8">zh_TW.UTF-8 (Chinese Traditional)</option>
+            <option value="ja_JP.UTF-8">ja_JP.UTF-8 (Japanese)</option>
+            <option value="ko_KR.UTF-8">ko_KR.UTF-8 (Korean)</option>
+            <option value="fr_FR.UTF-8">fr_FR.UTF-8 (French)</option>
+            <option value="de_DE.UTF-8">de_DE.UTF-8 (German)</option>
+            <option value="es_ES.UTF-8">es_ES.UTF-8 (Spanish)</option>
+          </select>
+        </div>
+        <div class="chat-cfg-field">
+          <label for="drawerRemoteTzInput" data-i18n="lang.remoteTzLabel">远程系统时区 (TZ)</label>
+          <input id="drawerRemoteTzInput" type="text" list="drawerRemoteTzList" autocomplete="off" spellcheck="false" data-i18n-placeholder="lang.remoteTzPlaceholder" placeholder="如 auto / UTC / Asia/Shanghai / Asia/Tokyo">
+          <datalist id="drawerRemoteTzList">
+            <option value="auto"></option>
+            <option value="UTC"></option>
+            <option value="Asia/Shanghai"></option>
+            <option value="Asia/Tokyo"></option>
+            <option value="Asia/Seoul"></option>
+            <option value="Asia/Taipei"></option>
+            <option value="America/New_York"></option>
+            <option value="America/Los_Angeles"></option>
+            <option value="Europe/London"></option>
+            <option value="Europe/Berlin"></option>
+            <option value="Europe/Paris"></option>
+          </datalist>
+        </div>
+        <div class="drawer-row" style="margin-top:6px;gap:6px;align-items:center">
+          <button id="drawerRemoteLocaleApplyBtn" type="button" class="drawer-btn mini primary" data-i18n="lang.remoteApplyBtn">应用到远程桌面</button>
+          <span id="drawerRemoteLocaleStatus" class="drawer-hint" style="margin:0"></span>
+        </div>
       </div>
       <div class="drawer-card" id="drawerLiveCard">
         <div class="drawer-card-title">
@@ -4886,6 +4928,20 @@ function connectEvents() {
       }
     } catch {}
   });
+  es.addEventListener("locale", (e) => {
+    try {
+      const d = JSON.parse(e.data);
+      if (d && typeof d === "object") {
+        if (d.effectiveLang || d.lang) remoteDesktopLang = String(d.effectiveLang || d.lang);
+        if (d.viewerLang && d.viewerLang !== "auto") {
+          applyServerDefaultViewerLang(d.viewerLang, { desktopLang: remoteDesktopLang });
+        } else if (d.langMode === "explicit" && remoteDesktopLang) {
+          applyServerDefaultViewerLang("auto", { desktopLang: remoteDesktopLang });
+        }
+        toolDrawerCtrl?.applyLocaleMeta?.(d);
+      }
+    } catch {}
+  });
 }
 connectEvents();
 
@@ -6733,6 +6789,8 @@ async function handleUnexpectedVoiceDisconnect({ code = "", reason = "" } = {}) 
   updateHud();
 }
 
+let remoteDesktopLang = "";
+
 async function openVoiceSocket({ isReconnect = false, attempt = 0, maxAttempts = voiceReconnect.maxAttempts } = {}) {
   const seq = ++voiceConnectSeq;
   if (voiceWs) {
@@ -6745,7 +6803,7 @@ async function openVoiceSocket({ isReconnect = false, attempt = 0, maxAttempts =
   if (seq !== voiceConnectSeq || voiceUserStopped || lifecyclePhase !== "running") return;
   if (auth.expired) return;
 
-  const qs = new URLSearchParams({ lang: getDefaultLiveVoiceLang() });
+  const qs = new URLSearchParams({ lang: getDefaultLiveVoiceLang(getViewerLang(), remoteDesktopLang) });
   if (selectedVoiceProvider) qs.set("provider", selectedVoiceProvider);
   const ws = new WebSocket(wsUrl(`./live?${qs.toString()}`));
   voiceWs = ws;
@@ -7419,12 +7477,18 @@ function detectInitialBrowserBarOpen() {
 
 function updateBrowserBackendBadge(backend) {
   if (!backend) return;
-  runtimeBackend = String(backend).toLowerCase() === "github" ? "github" : "cnb";
+  const norm = String(backend).toLowerCase();
+  runtimeBackend = norm === "github" ? "github" : norm === "docker" ? "docker" : "cnb";
   if (!browserBackendBadge) return;
   const isGh = runtimeBackend === "github";
-  browserBackendBadge.textContent = isGh ? "GitHub" : "CNB";
+  const isDocker = runtimeBackend === "docker";
+  browserBackendBadge.textContent = isGh ? "GitHub" : isDocker ? "Docker" : "CNB";
   browserBackendBadge.classList.toggle("github", isGh);
-  browserBackendBadge.title = isGh ? t("browserBar.backendGithubTitle") : t("browserBar.backendCnbTitle");
+  browserBackendBadge.title = isGh
+    ? t("browserBar.backendGithubTitle")
+    : isDocker
+      ? t("browserBar.backendDockerTitle")
+      : t("browserBar.backendCnbTitle");
 }
 
 function applyBrowserBarState(data) {
@@ -7765,8 +7829,15 @@ hudDragCtrl.reflow();
 voiceStripDragCtrl.reflow();
 void probeGatewayState().then((probe) => {
   if (probe?.reachable && probe.data) {
-    if (probe.data.viewerLang && probe.data.viewerLang !== "auto") {
-      applyServerDefaultViewerLang(probe.data.viewerLang);
+    if (probe.data.effectiveLang || probe.data.lang) {
+      remoteDesktopLang = String(probe.data.effectiveLang || probe.data.lang);
+    }
+    const derivedDesktopForViewer =
+      probe.data.langMode === "explicit" || (probe.data.region && probe.data.region !== "auto")
+        ? remoteDesktopLang
+        : "";
+    if ((probe.data.viewerLang && probe.data.viewerLang !== "auto") || derivedDesktopForViewer) {
+      applyServerDefaultViewerLang(probe.data.viewerLang || "auto", { desktopLang: derivedDesktopForViewer });
     }
     if (probe.data.backend) updateBrowserBackendBadge(probe.data.backend);
     if (typeof probe.data.userControl === "boolean") control = probe.data.userControl;

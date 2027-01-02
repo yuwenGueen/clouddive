@@ -17,7 +17,7 @@ is_allowed_config_key() {
     TZ|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY)
       return 0
       ;;
-    CLOUDDIVE_CONFIG_FILE|CLOUDDIVE_RUNTIME_DIR|CLOUDDIVE_DEFAULTS_DIR|CLOUDDIVE_*_BIN|CLOUDDIVE_*_SCRIPT)
+    CLOUDDIVE_CONFIG_FILE|CLOUDDIVE_CONFIG_FILE_KEYS|CLOUDDIVE_RUNTIME_OVERRIDE_KEYS|CLOUDDIVE_LOCALE_FILE|CLOUDDIVE_TOKEN_DIR|CLOUDDIVE_RUNTIME_DIR|CLOUDDIVE_DEFAULTS_DIR|CLOUDDIVE_*_BIN|CLOUDDIVE_*_SCRIPT|CLOUDDIVE_API_TOKEN|CLOUDDIVE_ARCHIVE_KEY|CLOUDDIVE_CNB_TOKEN|CLOUDDIVE_GH_TOKEN|CLOUDDIVE_LIVE_API_KEY|CLOUDDIVE_CHAT_API_KEY|CLOUDDIVE_ENV_TOKEN_HASH)
       return 1
       ;;
     CLOUDDIVE_*)
@@ -29,6 +29,39 @@ is_allowed_config_key() {
       ;;
   esac
 }
+
+is_allowed_runtime_locale_key() {
+  local key="$1"
+  case "$key" in
+    CLOUDDIVE_LANG|CLOUDDIVE_TZ|CLOUDDIVE_VIEWER_LANG|CLOUDDIVE_SEARCH_ENGINE|CLOUDDIVE_CHROME_TRANSLATE)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+append_csv_key() {
+  local cur="$1"
+  local key="$2"
+  case ",${cur}," in
+    *",${key},"*) printf '%s' "$cur" ;;
+    *) printf '%s' "${cur:+${cur},}${key}" ;;
+  esac
+}
+
+# Capture explicit non-auto -e values for runtime-locale keys BEFORE loading config.env
+# so explicit container `-e` keeps a clear contract against persisted runtime-locale.env.
+EXPLICIT_ENV_LOCALE_KEYS=""
+for _lk in CLOUDDIVE_LANG CLOUDDIVE_TZ CLOUDDIVE_VIEWER_LANG CLOUDDIVE_SEARCH_ENGINE CLOUDDIVE_CHROME_TRANSLATE; do
+  _lv="$(trim_ws "${!_lk:-}")"
+  _lv_low="$(printf '%s' "$_lv" | tr '[:upper:]' '[:lower:]')"
+  if [ -n "$_lv" ] && [ "$_lv_low" != "auto" ]; then
+    EXPLICIT_ENV_LOCALE_KEYS="$(append_csv_key "$EXPLICIT_ENV_LOCALE_KEYS" "$_lk")"
+  fi
+done
+unset _lk _lv _lv_low
 
 load_declarative_config_file() {
   local cfg_explicit="${CLOUDDIVE_CONFIG_FILE:-}"
@@ -46,6 +79,7 @@ load_declarative_config_file() {
   fi
 
   local applied=0
+  local cfg_keys="${CLOUDDIVE_CONFIG_FILE_KEYS:-}"
   local line=""
   # Safe pure-bash KEY=VALUE parser: NEVER runs `source` or `eval`.
   while IFS= read -r line || [ -n "$line" ]; do
@@ -74,6 +108,7 @@ load_declarative_config_file() {
       # Precedence: explicit `docker run -e` ALWAYS wins over mounted config file.
       if [ -z "${!key:-}" ]; then
         export "${key}=${val}"
+        cfg_keys="$(append_csv_key "$cfg_keys" "$key")"
         applied=$((applied + 1))
       fi
     else
@@ -81,11 +116,64 @@ load_declarative_config_file() {
     fi
   done < "$cfg_path"
 
+  if [ -n "$cfg_keys" ]; then
+    export CLOUDDIVE_CONFIG_FILE_KEYS="$cfg_keys"
+  fi
   echo "[clouddive] loaded config file ${cfg_path} (applied=${applied})"
 }
 
-# 0. Load optional read-only mounted config file before applying defaults or auto-adaptation.
+load_runtime_locale_file() {
+  local tok_dir="${CLOUDDIVE_TOKEN_DIR:-/var/lib/clouddive}"
+  local loc_path="${CLOUDDIVE_LOCALE_FILE:-${tok_dir}/runtime-locale.env}"
+  [ -f "$loc_path" ] && [ -r "$loc_path" ] || return 0
+
+  local applied=0
+  local rt_keys="${CLOUDDIVE_RUNTIME_OVERRIDE_KEYS:-}"
+  local line=""
+  # Safe pure-bash KEY=VALUE parser: NEVER runs `source` or `eval`; strict 5-key allowlist.
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    local trimmed
+    trimmed="$(trim_ws "$line")"
+    [ -z "$trimmed" ] && continue
+    case "$trimmed" in
+      \#*) continue ;;
+    esac
+    if [[ "$trimmed" =~ ^([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
+      local key="${BASH_REMATCH[1]}"
+      local val="${BASH_REMATCH[2]}"
+      if ! is_allowed_runtime_locale_key "$key"; then
+        continue
+      fi
+      val="$(trim_ws "$val")"
+      if [ "${#val}" -ge 2 ]; then
+        if [[ "$val" == \"*\" ]] || [[ "$val" == \'*\' ]]; then
+          val="${val:1:${#val}-2}"
+        fi
+      fi
+      [ -z "$val" ] && continue
+      # Explicit non-auto container `-e` overrides stale persisted runtime-locale.env on boot;
+      # unset, `auto`, or config_file values yield to persisted runtime-locale.env.
+      case ",${EXPLICIT_ENV_LOCALE_KEYS}," in
+        *",${key},"*) continue ;;
+      esac
+      export "${key}=${val}"
+      rt_keys="$(append_csv_key "$rt_keys" "$key")"
+      applied=$((applied + 1))
+    fi
+  done < "$loc_path"
+
+  if [ -n "$rt_keys" ]; then
+    export CLOUDDIVE_RUNTIME_OVERRIDE_KEYS="$rt_keys"
+  fi
+  if [ "$applied" -gt 0 ]; then
+    echo "[clouddive] loaded persisted runtime locale ${loc_path} (applied=${applied})"
+  fi
+}
+
+# 0. Load optional read-only mounted config file and persisted runtime locale before applying defaults.
 load_declarative_config_file
+load_runtime_locale_file
 
 RUNTIME_DIR="${CLOUDDIVE_RUNTIME_DIR:-/opt/clouddive/runtime}"
 STATE_DIR="${CLOUDDIVE_STATE_DIR:-/tmp/clouddive}"
