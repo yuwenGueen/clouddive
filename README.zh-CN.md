@@ -48,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/yuwenGueen/clouddive/main/install.s
 
 ## 单机 Docker 一键启动（自有 VPS / 本地 Linux / macOS）
 
-不用 `git clone`，不用先配 Token，一行 `docker run` 直接拉起单人桌面。CNB 与 GHCR 为完全同一份镜像，默认海外预设（Google + `en_US.UTF-8` + `UTC`），国内加 `-e CLOUDDIVE_REGION=cn` 一键切百度 + 中文 + 上海时区。容器自动在 `/workspace` 外生成持久化口令，低配机（`<=4C` 或 `<6 GiB`）自动选 `lite` 档，闲置 `30m` 自动休眠、访问秒唤醒。
+不用 `git clone`，不用先配 Token，一行 `docker run` 直接拉起单人桌面。CNB 与 GHCR 为完全同一份镜像，默认海外预设（Google + `en_US.UTF-8` + `UTC`），国内加 `-e CLOUDDIVE_REGION=cn` 一键切百度 + 中文 + 上海时区。容器自动在 `/workspace` 外生成持久化口令，按 4 档机型自动适配（`<=4C` 或 `<8 GiB` 自动选 `micro`/`lite` 档：`1280x800`、20fps 上限），闲置 `30m` 自动休眠、访问秒唤醒。
 
 ```sh
 # 国内 CNB 镜像源（海外换 ghcr.io/yuwengueen/clouddive:latest；国内一键切百度+中文加 -e CLOUDDIVE_REGION=cn）

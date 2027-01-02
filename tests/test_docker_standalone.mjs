@@ -2502,3 +2502,46 @@ test("Zero-downtime API token hot rotation: POST /auth/rotate-token, SIGHUP, act
   assert.equal(readFileSync(rbCap, "utf8"), brandNewEnvKey, "Brand new CLOUDDIVE_API_TOKEN env must override rotated key");
   assert.match(rb3.stdout, /token=env/);
 });
+
+test("docker-viewer.sh prefers rotated active-token over stale container CLOUDDIVE_API_TOKEN env", async (t) => {
+  const tmp = makeTempDir(t, "cd-viewer-rotated-");
+  const tokenDir = join(tmp, "var-lib-clouddive");
+  mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
+  const staleEnvToken = "stale-env-token-before-rotate-0001";
+  const rotatedToken = "rotated-active-token-after-rotate-9999";
+  writeFileSync(join(tokenDir, "active-token"), `${rotatedToken}\n`, { mode: 0o600 });
+  writeFileSync(join(tokenDir, "api-token"), `${rotatedToken}\n`, { mode: 0o600 });
+
+  let seenAuth = "";
+  const srv = createServer((req, res) => {
+    if (req.method === "POST" && req.url === "/viewer-ticket") {
+      seenAuth = String(req.headers.authorization || "");
+      if (seenAuth !== `Bearer ${rotatedToken}`) {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, viewerPath: "/viewer/index.html?ticket=v1.9999999999999.fresh" }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => srv.close());
+  const port = srv.address().port;
+
+  // Simulate `docker exec clouddive clouddive-viewer` when container still carries stale CLOUDDIVE_API_TOKEN env
+  const out = await execFileAsync("bash", [VIEWER_SCRIPT, "--url", "https://desk.example.com"], {
+    env: {
+      PATH: process.env.PATH,
+      CLOUDDIVE_PORT: String(port),
+      CLOUDDIVE_TOKEN_DIR: tokenDir,
+      CLOUDDIVE_API_TOKEN: staleEnvToken,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(seenAuth, `Bearer ${rotatedToken}`, "docker-viewer.sh must use rotated active-token instead of stale env token");
+  assert.equal(out.stdout.trim(), "https://desk.example.com/viewer/index.html?ticket=v1.9999999999999.fresh");
+});

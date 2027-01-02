@@ -8063,6 +8063,37 @@ def _scrub_url_userinfo_in_text(text):
     )
 
 
+def _scrub_sensitive_text(text, cfg=None):
+    """Scrub URL userinfo, Bearer tokens, viewer tickets, and configured secrets from error text."""
+    s = _scrub_url_userinfo_in_text(text)
+    if not s:
+        return s
+    s = re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", r"\1[redacted]", s)
+    s = re.sub(r"([?&]ticket=)v1\.\d+\.[A-Za-z0-9_-]{8,}", r"\1[redacted]", s)
+    s = re.sub(r"\bv1\.\d{10,16}\.[A-Za-z0-9_-]{16,}\b", "[redacted-ticket]", s)
+    secret_keys = (
+        "CLOUDDIVE_API_TOKEN",
+        "CNB_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "CLOUDDIVE_ARCHIVE_KEY",
+    )
+    secrets = []
+    if isinstance(cfg, dict):
+        for k in secret_keys:
+            v = str(cfg.get(k) or "").strip()
+            if len(v) >= 8:
+                secrets.append(v)
+    for k in secret_keys:
+        v = str(os.environ.get(k) or "").strip()
+        if len(v) >= 8:
+            secrets.append(v)
+    for sec in sorted(set(secrets), key=len, reverse=True):
+        if sec in s:
+            s = s.replace(sec, "[redacted]")
+    return s
+
+
 def _cnb_git_remote_url(api_endpoint, repo_slug, repo_info=None, env=None):
     env = os.environ if env is None else env
     eff_api = str(api_endpoint or DEFAULT_API_ENDPOINT).strip().rstrip("/")
@@ -12958,6 +12989,7 @@ def handle_mcp_request(cfg, req):
         tool_args = params.get("arguments") or {}
         if not isinstance(tool_name, str) or not tool_name:
             return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Missing tool name."}}
+        live_cfg = None
         try:
             # Reload config dynamically so `clouddive init` and `clouddive profile mode` changes
             # take effect immediately without restarting MCP.
@@ -12979,7 +13011,13 @@ def handle_mcp_request(cfg, req):
                 },
             }
         except CloudDiveError as err:
-            err_payload = {"ok": False, "error": str(err)}
+            preserve_paste = isinstance(err.details, dict) and bool(err.details.get("needsSecretsPaste"))
+            safe_msg = (
+                _scrub_url_userinfo_in_text(str(err))
+                if preserve_paste
+                else _scrub_sensitive_text(str(err), live_cfg or cfg)
+            )
+            err_payload = {"ok": False, "error": safe_msg}
             if isinstance(err.details, dict):
                 err_payload.update(err.details)
             return {
@@ -12991,11 +13029,12 @@ def handle_mcp_request(cfg, req):
                 },
             }
         except Exception as err:
+            safe_msg = _scrub_sensitive_text(f"{type(err).__name__}: {err}", live_cfg or cfg)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": f"{type(err).__name__}: {err}"}, ensure_ascii=False)}],
+                    "content": [{"type": "text", "text": json.dumps({"ok": False, "error": safe_msg}, ensure_ascii=False)}],
                     "isError": True,
                 },
             }
@@ -15811,6 +15850,7 @@ def main():
     project_override = getattr(args, "project", None)
     profile_override = getattr(args, "profile", None)
     mode_override = getattr(args, "bot_mode", None)
+    cfg = None
     try:
         cfg = load_config(
             env=({**os.environ, "CLOUDDIVE_DISABLE_GIT_CREDENTIAL": "1", "CLOUDDIVE_DISABLE_GH_CLI": "1"}
@@ -15823,8 +15863,9 @@ def main():
         )
         args.func(cfg, args)
     except CloudDiveError as err:
-        safe_err = _scrub_url_userinfo_in_text(str(err))
-        if getattr(args, "json", False) and isinstance(err.details, dict) and err.details.get("needsSecretsPaste"):
+        preserve_paste = isinstance(err.details, dict) and bool(err.details.get("needsSecretsPaste"))
+        safe_err = _scrub_url_userinfo_in_text(str(err)) if preserve_paste else _scrub_sensitive_text(str(err), cfg)
+        if getattr(args, "json", False) and preserve_paste:
             payload = {"ok": False, "error": safe_err, **err.details}
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         print(f"ERROR: {safe_err}", file=sys.stderr)

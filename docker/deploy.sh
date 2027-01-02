@@ -662,7 +662,9 @@ run_compose() {
   cfg_host="$(get_config_file_host)"
   if [ -n "$cfg_host" ] && [ -f "$cfg_host" ]; then
     override_file="$(mktemp "${TMPDIR:-/tmp}/clouddive-compose-cfg.XXXXXX")"
-    local escaped_host="${cfg_host//\"/\\\"}"
+    local escaped_host="${cfg_host//\\/\\\\}"
+    escaped_host="${escaped_host//\"/\\\"}"
+    escaped_host="${escaped_host//\$/\$\$}"
     cat > "$override_file" <<EOF
 services:
   clouddive:
@@ -753,9 +755,12 @@ mint_viewer_url() {
     echo "Error: CLOUDDIVE_API_TOKEN not found in ${ENV_FILE}." >&2
     return 1
   fi
+  local token_esc="${token//\\/\\\\}"
+  token_esc="${token_esc//\"/\\\"}"
   local resp
-  resp="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | \
+  resp="$(printf 'header = "Authorization: Bearer %s"\n' "$token_esc" | \
     curl --noproxy '*' -fsS -X POST -K - "http://127.0.0.1:${port}/viewer-ticket")"
+  unset token token_esc
   local vpath=""
   if command -v python3 >/dev/null 2>&1; then
     vpath="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d.get("viewerPath",""), end="")' <<< "$resp")"

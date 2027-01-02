@@ -6214,6 +6214,53 @@ class TestCloudDiveCliAndMcp(unittest.TestCase):
                 self.cli.cmd_status({}, parser.parse_args(["status"]))
             self.assertIn(expect_token, buf.getvalue())
 
+    def test_error_scrubber_redacts_tokens_tickets_and_userinfo_in_cli_and_mcp(self):
+        secret_tok = "tok_super_secret_api_value_12345"
+        ticket_val = "v1.1893456000000.abcdef1234567890abcdef"
+        raw = (
+            f"POST https://alice:pass123@gw.example.com/viewer-ticket failed: "
+            f"Authorization: Bearer {secret_tok} "
+            f"redirect=https://gw.example.com/viewer/index.html?ticket={ticket_val} "
+            f"raw={secret_tok}"
+        )
+        scrubbed = self.cli._scrub_sensitive_text(raw, {"CLOUDDIVE_API_TOKEN": secret_tok})
+        self.assertNotIn("alice:pass123", scrubbed)
+        self.assertNotIn(secret_tok, scrubbed)
+        self.assertNotIn(ticket_val, scrubbed)
+        self.assertIn("[redacted]", scrubbed)
+
+        # MCP tools/call scrubs secrets from both CloudDiveError and unexpected Exception
+        fake_cfg = {"CLOUDDIVE_API_TOKEN": secret_tok, "_env": {}}
+        with mock.patch.object(self.cli, "load_config", return_value=fake_cfg), mock.patch.object(
+            self.cli,
+            "dispatch_mcp_tool",
+            side_effect=self.cli.CloudDiveError(f"gateway failed: Bearer {secret_tok} ?ticket={ticket_val}"),
+        ):
+            resp = self.cli.handle_mcp_request(
+                fake_cfg,
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "clouddive_status", "arguments": {}}},
+            )
+        self.assertTrue(resp["result"]["isError"])
+        err_text = resp["result"]["content"][0]["text"]
+        self.assertNotIn(secret_tok, err_text)
+        self.assertNotIn(ticket_val, err_text)
+        self.assertIn("[redacted]", err_text)
+
+        # Unexpected Exception is also scrubbed in MCP
+        with mock.patch.object(self.cli, "load_config", return_value=fake_cfg), mock.patch.object(
+            self.cli,
+            "dispatch_mcp_tool",
+            side_effect=RuntimeError(f"boom with {secret_tok} and https://u:p@host/x"),
+        ):
+            resp2 = self.cli.handle_mcp_request(
+                fake_cfg,
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "clouddive_status", "arguments": {}}},
+            )
+        self.assertTrue(resp2["result"]["isError"])
+        err_text2 = resp2["result"]["content"][0]["text"]
+        self.assertNotIn(secret_tok, err_text2)
+        self.assertNotIn("u:p@", err_text2)
+
 
 if __name__ == "__main__":
     unittest.main()

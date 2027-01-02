@@ -54,9 +54,15 @@ if [ -z "$BASE_URL" ]; then
 fi
 BASE_URL="${BASE_URL%/}"
 
-TOKEN="$(trim_ws "${CLOUDDIVE_API_TOKEN:-}")"
-if [ -z "$TOKEN" ] && [ -r "$ACTIVE_TOKEN_FILE" ]; then
+# Prefer active-token (atomically updated on boot and hot rotation) over container env
+# so `docker exec clouddive clouddive-viewer` still works after token rotation even when
+# the container was originally started with `-e CLOUDDIVE_API_TOKEN=<old>`.
+TOKEN=""
+if [ -r "$ACTIVE_TOKEN_FILE" ]; then
   TOKEN="$(trim_ws "$(cat "$ACTIVE_TOKEN_FILE" 2>/dev/null || true)")"
+fi
+if [ -z "$TOKEN" ]; then
+  TOKEN="$(trim_ws "${CLOUDDIVE_API_TOKEN:-}")"
 fi
 if [ -z "$TOKEN" ] && [ -r "$PERSIST_TOKEN_FILE" ]; then
   TOKEN="$(trim_ws "$(cat "$PERSIST_TOKEN_FILE" 2>/dev/null || true)")"

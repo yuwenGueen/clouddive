@@ -16,6 +16,8 @@
         "CLOUDDIVE_PROFILE",
         "CLOUDDIVE_BACKEND",
         "CLOUDDIVE_REPO",
+        "CLOUDDIVE_DOCKER_URL",
+        "CLOUDDIVE_DOCKER_ALLOW_INSECURE_HTTP",
         "CNB_TOKEN",
         "GITHUB_TOKEN",
         "GH_TOKEN",
