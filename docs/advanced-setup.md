@@ -268,9 +268,9 @@ Run a single-node, single-user CloudDive desktop on your own Docker host with lo
   | `performance` | `>= 16C` and `>= 16384 MiB` | `standard` | `1920x1080` | `60` / `12` | Standard high-FPS curve | Unlimited (`0`) | `30m` |
 
 - **Declarative read-only config mount**: Mount a `KEY=VALUE` file to `/etc/clouddive/config.env:ro` (or pass `-e CLOUDDIVE_CONFIG_FILE=/path/to/config.env`). Parsed safely line-by-line (never `source`d) with a strict allowlist (`CLOUDDIVE_*` plus `TZ`/`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`). Strict precedence: **explicit `-e` env > mounted config file > 4-tier hardware auto-adaptation**.
-- **Agent execution boundary & anti-risk policy (`CLOUDDIVE_AGENT_POLICY` / `CLOUDDIVE_HUMAN_PACING`)**:
-  - `standard` (default): full API with prompt/tool anti-risk boundaries;
-  - `visual-browser` (recommended anti-risk): blocks hidden bypass calls (`POST /web-search` and `browser(action="fetch")` return `403 AGENT_POLICY_BLOCKED`) and auto-enables `CLOUDDIVE_HUMAN_PACING` (gentle 80–260ms randomized human pauses + smooth visible cursor);
+- **Agent execution boundary policy (`CLOUDDIVE_AGENT_POLICY` / `CLOUDDIVE_HUMAN_PACING`)**:
+  - `standard` (default): full API with visible-desktop execution policy guidance;
+  - `visual-browser` (recommended deterministic foreground policy): blocks background fetches (`POST /web-search` and `browser(action="fetch")` return `403 AGENT_POLICY_BLOCKED`) and auto-enables `CLOUDDIVE_HUMAN_PACING` (gentle 80–260ms randomized human pauses + smooth visible cursor);
   - `strict-gui` (strictest pure GUI): allows read-only browser observation (`snapshot`/`read`/`url`/`title`/`tabs`/`screenshot`) and real X11 `/desktop` mouse/keyboard only, blocking CDP DOM writes (`click`/`fill`/`type`/`evaluate`/`batch`).
 - **Zero-downtime API token hot rotation**: Rotate `CLOUDDIVE_API_TOKEN` anytime without restarting the container or losing Chrome tabs — all previous tokens, `?ticket=` URLs, `clouddive_viewer` cookies, and active viewer WebSocket/SSE streams are invalidated immediately, and restarting the container preserves the rotated token even if `-e CLOUDDIVE_API_TOKEN=<old>` is still configured (anti-rollback via SHA-256 `rotatedFromEnvHash`; supply a brand-new `-e` value to override).
   - Inside container: `docker exec clouddive clouddive-rotate-token [--set <new>] [--show] [--url https://desk.example.com]`
@@ -321,7 +321,7 @@ docker run -d --name clouddive --init --shm-size=1g \
   -v clouddive-state:/var/lib/clouddive \
   ghcr.io/yuwengueen/clouddive:latest
 
-# Optional: mount a read-only config file + enable anti-risk visual-browser policy
+# Optional: mount a read-only config file + enable foreground visual-browser policy
 docker run -d --name clouddive-safe --init --shm-size=1g \
   -p 127.0.0.1:18867:18866 \
   -v clouddive-safe-ws:/workspace \

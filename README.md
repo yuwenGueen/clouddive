@@ -38,7 +38,7 @@ docker exec clouddive clouddive-rotate-token
 | `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`, `google`, `bing`, `duckduckgo` |
 | `CLOUDDIVE_VIEWER_LANG` | `auto` (browser) | `en` / `zh` (initial Viewer UI language; never overrides manual toggle) |
 
-For Docker Compose management (`./docker/deploy.sh up`), remote HTTPS via [`docker/Caddyfile.example`](docker/Caddyfile.example), or full environment parameters, see [advanced setup](docs/advanced-setup.md).
+For Docker Compose management (`./docker/deploy.sh up`), remote HTTPS via [`docker/Caddyfile.example`](docker/Caddyfile.example), or full customizable parameters & end-to-end locale sync, see the [Configuration Reference](docs/CONFIGURATION.md) and [advanced setup](docs/advanced-setup.md).
 
 ## Connect CLI & MCP (Standalone Docker or GitHub Codespaces)
 
@@ -96,4 +96,4 @@ Use CloudDive to add profile <name> under project <project>.
 Keep my backend and configuration, check isolation, start the matching desktop, and open Viewer.
 ```
 
-[Installation, clients, bots and commands](docs/reference.md) · [Full prompts and forks](docs/agent-recipes.md) · [Backends, architecture and security](docs/advanced-setup.md) · [Voice, runtime and troubleshooting](docs/runtime.md) · [Plugins](plugins/README.md) · [MIT](LICENSE)
+[Configuration Reference](docs/CONFIGURATION.md) · [Installation, clients, bots and commands](docs/reference.md) · [Full prompts and forks](docs/agent-recipes.md) · [Backends, architecture and security](docs/advanced-setup.md) · [Voice, runtime and troubleshooting](docs/runtime.md) · [Plugins](plugins/README.md) · [MIT](LICENSE)

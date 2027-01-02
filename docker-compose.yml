@@ -41,12 +41,25 @@ services:
       # Agent execution boundary policy (standard | visual-browser | strict-gui) & human pacing (auto | 0 | 1):
       CLOUDDIVE_AGENT_POLICY: "${CLOUDDIVE_AGENT_POLICY:-standard}"
       CLOUDDIVE_HUMAN_PACING: "${CLOUDDIVE_HUMAN_PACING:-auto}"
+      CLOUDDIVE_HUMAN_PACING_MIN_MS: "${CLOUDDIVE_HUMAN_PACING_MIN_MS:-80}"
+      CLOUDDIVE_HUMAN_PACING_MAX_MS: "${CLOUDDIVE_HUMAN_PACING_MAX_MS:-260}"
+      # Session, control, and idle lifecycle timers (ms or duration strings like 30m, 12h, 60s):
+      CLOUDDIVE_AUTO_RETURN_MS: "${CLOUDDIVE_AUTO_RETURN_MS:-60s}"
+      CLOUDDIVE_SESSION_TTL_MS: "${CLOUDDIVE_SESSION_TTL_MS:-12h}"
+      CLOUDDIVE_TICKET_TTL_MS: "${CLOUDDIVE_TICKET_TTL_MS:-30m}"
       CLOUDDIVE_DESKTOP_SLEEP_MS: "${CLOUDDIVE_DESKTOP_SLEEP_MS:-30m}"
       CLOUDDIVE_IDLE_TIMEOUT_MS: "${CLOUDDIVE_IDLE_TIMEOUT_MS:-0}"
-      # Reverse proxy / subpath security (enable CLOUDDIVE_TRUST_PROXY=1 behind Caddy/Nginx):
+      # Reverse proxy & public security (enable CLOUDDIVE_TRUST_PROXY=1 behind Caddy/Nginx):
+      CLOUDDIVE_HOST: "${CLOUDDIVE_HOST:-0.0.0.0}"
       CLOUDDIVE_TRUST_PROXY: "${CLOUDDIVE_TRUST_PROXY:-0}"
       CLOUDDIVE_BASE_PATH: "${CLOUDDIVE_BASE_PATH:-}"
       CLOUDDIVE_EMBED_ALLOWED_ORIGINS: "${CLOUDDIVE_EMBED_ALLOWED_ORIGINS:-}"
+      # Network & browser customization (proxy credentials are always redacted in /status):
+      CLOUDDIVE_PROXY: "${CLOUDDIVE_PROXY:-}"
+      CLOUDDIVE_NO_PROXY: "${CLOUDDIVE_NO_PROXY:-}"
+      CLOUDDIVE_START_URL: "${CLOUDDIVE_START_URL:-}"
+      CLOUDDIVE_CHROME_EXTRA_ARGS: "${CLOUDDIVE_CHROME_EXTRA_ARGS:-}"
+      CLOUDDIVE_CHROME_TRANSLATE: "${CLOUDDIVE_CHROME_TRANSLATE:-0}"
       # Region preset: global (default: Google + en_US.UTF-8 + UTC) | cn (Baidu + zh_CN.UTF-8 + Asia/Shanghai) | auto
       CLOUDDIVE_REGION: "${CLOUDDIVE_REGION:-global}"
       # Search engine: auto (follows CLOUDDIVE_REGION) | google | baidu | bing | duckduckgo
@@ -56,13 +69,13 @@ services:
       # System & Chrome locale/timezone (8 built-in UTF-8 locales: en, zh, zh-TW, ja, ko, fr, de, es)
       CLOUDDIVE_TZ: "${CLOUDDIVE_TZ:-auto}"
       CLOUDDIVE_LANG: "${CLOUDDIVE_LANG:-auto}"
-      # Viewer shell UI default language (auto = follows browser | zh | en; never overrides manual toggle)
+      # Viewer shell UI default language (auto = follows CLOUDDIVE_LANG/browser | zh | en; never overrides manual toggle)
       CLOUDDIVE_VIEWER_LANG: "${CLOUDDIVE_VIEWER_LANG:-auto}"
       CLOUDDIVE_HIDE_DOCK: "${CLOUDDIVE_HIDE_DOCK:-0}"
       CLOUDDIVE_AUTO_OVERLAY: "${CLOUDDIVE_AUTO_OVERLAY:-1}"
-      # Optional display/audio/privilege-drop knobs:
-      # CLOUDDIVE_DISPLAY_BACKEND: "auto" # auto | xtigervnc | xvfb
-      # CLOUDDIVE_AUDIO: "1"              # 1 (on-demand zero-viewer zero-CPU) | 0
+      CLOUDDIVE_DISPLAY_BACKEND: "${CLOUDDIVE_DISPLAY_BACKEND:-auto}"
+      CLOUDDIVE_AUDIO: "${CLOUDDIVE_AUDIO:-1}"
+      # Optional privilege-drop knobs:
       # CLOUDDIVE_DROP_PRIVILEGES: "1"
       # CLOUDDIVE_DESKTOP_USER: "clouddive"
       # CLOUDDIVE_ALLOW_SUDO: "0"

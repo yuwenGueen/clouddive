@@ -69,7 +69,7 @@ docker exec clouddive clouddive-viewer
 | `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`、`google`、`baidu`、`bing`、`duckduckgo` |
 | `CLOUDDIVE_VIEWER_LANG` | `auto`（跟浏览器） | `zh` / `en`（网页控制台默认语言，不覆盖用户手动切换） |
 
-需要 Compose 托管（`./docker/deploy.sh up`）、[`docker/Caddyfile.example`](docker/Caddyfile.example) 自动 HTTPS 反代，或接入本机 CLI / MCP（`clouddive init --backend docker`），见[进阶配置](docs/advanced-setup.zh-CN.md)。
+需要 Compose 托管（`./docker/deploy.sh up`）、[`docker/Caddyfile.example`](docker/Caddyfile.example) 自动 HTTPS 反代、完整参数与多语端到端同步说明，或接入本机 CLI / MCP（`clouddive init --backend docker`），见 [全量配置参考](docs/CONFIGURATION.md) 与 [进阶配置](docs/advanced-setup.zh-CN.md)。
 
 ## Level 2 · 一句话交给 AI Agent
 
@@ -97,4 +97,4 @@ docker exec clouddive clouddive-viewer
 启动对应桌面并打开 Viewer。
 ```
 
-[安装与客户端、多 Bot、命令速查](docs/reference.zh-CN.md) · [完整提示词与 Fork](docs/agent-recipes.zh-CN.md) · [后端、架构与安全](docs/advanced-setup.zh-CN.md) · [语音、运行参数与排障](docs/runtime.zh-CN.md) · [Agent Skill](skills/clouddive/SKILL.md) · [MIT](LICENSE)
+[全量配置参考](docs/CONFIGURATION.md) · [安装与客户端、多 Bot、命令速查](docs/reference.zh-CN.md) · [完整提示词与 Fork](docs/agent-recipes.zh-CN.md) · [后端、架构与安全](docs/advanced-setup.zh-CN.md) · [语音、运行参数与排障](docs/runtime.zh-CN.md) · [Agent Skill](skills/clouddive/SKILL.md) · [MIT](LICENSE)

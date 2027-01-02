@@ -265,9 +265,9 @@ clouddive down
   | `performance` | `>= 16C` 且 `>= 16384 MiB` | `standard` | `1920x1080` | `60` / `12` | 标准高帧率码率 | 不限（`0`） | `30m` |
 
 - **只读声明式配置文件挂载**：支持将 `KEY=VALUE` 配置文件只读挂到 `/etc/clouddive/config.env:ro`（或通过 `-e CLOUDDIVE_CONFIG_FILE=/path/to/config.env` 指定路径）。入口脚本按白名单逐行安全解析（仅允许 `CLOUDDIVE_*` 与 `TZ` / `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY`，严禁 `source`/`eval` 执行任意 shell 代码）。严格优先级：**显式 `-e` 环境变量 > 挂载配置文件 > 4 档机型自动适配默认值**。
-- **Agent 执行边界与防风控硬策略（`CLOUDDIVE_AGENT_POLICY` / `CLOUDDIVE_HUMAN_PACING`）**：
-  - `standard`（默认）：全功能开放，由工具描述与内置提示词立下防风控执行边界；
-  - `visual-browser`（推荐防风控可视模式）：服务端硬拦截隐蔽旁路抓取（`POST /web-search` 与 `browser(action="fetch")` 返回 `403 AGENT_POLICY_BLOCKED`），并自动开启 `CLOUDDIVE_HUMAN_PACING`（操作前加入 80–260ms 温和拟人停顿与平滑光标反馈）；
+- **Agent 执行边界与可视化硬策略（`CLOUDDIVE_AGENT_POLICY` / `CLOUDDIVE_HUMAN_PACING`）**：
+  - `standard`（默认）：全功能开放，由工具描述与内置提示词立下可视化执行边界；
+  - `visual-browser`（推荐可视浏览模式）：服务端硬拦截后台旁路请求（`POST /web-search` 与 `browser(action="fetch")` 返回 `403 AGENT_POLICY_BLOCKED`），并自动开启 `CLOUDDIVE_HUMAN_PACING`（操作前加入 80–260ms 温和拟人停顿与平滑光标反馈）；
   - `strict-gui`（最严纯键鼠模式）：进一步拦截 CDP DOM 写入类操作（如 `click`/`fill`/`type`/`evaluate`/`batch`），仅允许只读观察（`snapshot`/`read`/`url`/`title`/`tabs`/`screenshot`）与 `/desktop` 真实 X11 键鼠操作。
 - **零停机 API Key 热轮换与重启防回滚**：随时更新 `CLOUDDIVE_API_TOKEN` 而不重启容器、不断开 Chrome 已打开网页；轮换瞬间递增 `tokenEpoch` 并主动断开所有旧 Viewer WebSocket / SSE 流，旧 Token、旧 `?ticket=` 与旧 `clouddive_viewer` Cookie 毫秒作废。若当初用 `-e CLOUDDIVE_API_TOKEN=<old>` 启动容器，后续 `docker restart` 时入口脚本比对 `token-meta.json` 中的 `rotatedFromEnvHash` 自动保留已轮换的新 Key 绝不回滚（仅当重建容器传入全新的 `-e CLOUDDIVE_API_TOKEN=<brand_new>` 时才采纳新值）。
   - 容器内一键轮换：`docker exec clouddive clouddive-rotate-token [--set <new>] [--show] [--url https://desk.example.com]`
@@ -286,7 +286,7 @@ clouddive down
   | `CLOUDDIVE_QUALITY` | `hd` | `sd` \| `hd` \| `ultra`（启动即生效为默认画质档位） |
   | `CLOUDDIVE_MAX_BITRATE_KBPS` | `0`（按机型/档位自动） | `0` 或 `400..50000` 整数（3–6 Mbps 轻量服务器推荐 `2000`） |
   | `CLOUDDIVE_CHROME_RENDERER_LIMIT` | 按档位自动（`micro`=3，`lite`=4，`standard`/`performance`=0） | `0`（不限）或 `1..16` 整数，传入 `clouddive-chrome` |
-  | `CLOUDDIVE_AGENT_POLICY` | `standard` | `standard` \| `visual-browser`（防风控可视模式） \| `strict-gui`（纯键鼠模式） |
+  | `CLOUDDIVE_AGENT_POLICY` | `standard` | `standard` \| `visual-browser`（可视浏览模式） \| `strict-gui`（纯键鼠模式） |
   | `CLOUDDIVE_HUMAN_PACING` | `auto`（`visual-browser`/`strict-gui` 自动开 `1`，`standard` 默认 `0`） | `auto` \| `0` \| `1` |
   | `CLOUDDIVE_PORT` | `18866` | 网关监听端口（`1..65535`）。**同机多实例务必配合 `--name <名称> --port <端口>` 与 `-p 127.0.0.1:<端口>:18866`，避免使用 `--network host` 导致端口冲突** |
   | `CLOUDDIVE_REGION` | `auto`（海外默认） | `auto` \| `global`（Google + EN + UTC） \| `cn`（百度 + ZH + Asia/Shanghai） |
@@ -318,7 +318,7 @@ docker run -d --name clouddive --init --shm-size=1g \
   -v clouddive-state:/var/lib/clouddive \
   docker.cnb.cool/yuwen-gueen/clouddive:latest
 
-# 进阶示例：挂载只读配置文件 + 开启防风控可视模式 + 多实例隔离端口
+# 进阶示例：挂载只读配置文件 + 开启可视浏览模式 + 多实例隔离端口
 docker run -d --name clouddive-safe --init --shm-size=1g \
   -p 127.0.0.1:18867:18866 \
   -v clouddive-safe-ws:/workspace \
