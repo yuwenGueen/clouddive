@@ -14747,6 +14747,55 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
     throw new PluginError('INVALID_ARGS', t('fileAction 仅支持 upload 或 download。', 'fileAction must be upload or download.'));
   }
 
+  if (op === 'locale') {
+    const rawAct = String(args.localeAction || '').trim().toLowerCase();
+    const hasMut =
+      args.lang !== undefined ||
+      args.tz !== undefined ||
+      args.viewerLang !== undefined ||
+      args.searchEngine !== undefined ||
+      args.chromeTranslate !== undefined;
+    const action = rawAct || (hasMut ? 'set' : 'get');
+    if (action !== 'get' && action !== 'set') {
+      throw new PluginError('INVALID_ARGS', t('localeAction 仅支持 get 或 set。', 'localeAction must be get or set.'));
+    }
+    if (action === 'get') {
+      const { res } = await invokeGatewayWithActiveCache(
+        target,
+        callId,
+        (cur) => gatewayApi(cur.baseUrl, 'GET', '/desktop/locale', { callId, vaultScope }),
+        { sn: reqSn },
+      );
+      if (res.status !== 200 || !res.data?.ok) {
+        throw new PluginError('LOCALE_QUERY_FAILED', res.data?.error || t(`查询远程语言失败（HTTP ${res.status}）。`, `Failed to query remote locale (HTTP ${res.status}).`));
+      }
+      return res.data;
+    }
+    const payload = {
+      applyToDesktop: args.applyToDesktop === undefined ? true : parseStrictBoolean(args.applyToDesktop, 'applyToDesktop', true),
+    };
+    if (typeof args.lang === 'string' && args.lang.trim()) payload.lang = args.lang.trim();
+    if (typeof args.tz === 'string' && args.tz.trim()) payload.tz = args.tz.trim();
+    if (typeof args.viewerLang === 'string' && args.viewerLang.trim()) payload.viewerLang = args.viewerLang.trim();
+    if (typeof args.searchEngine === 'string' && args.searchEngine.trim()) payload.searchEngine = args.searchEngine.trim();
+    if (args.chromeTranslate !== undefined) {
+      payload.chromeTranslate = parseStrictBoolean(args.chromeTranslate, 'chromeTranslate', false);
+    }
+    if (Object.keys(payload).length <= 1) {
+      throw new PluginError('INVALID_ARGS', t('locale set 至少需要提供 lang、tz、viewerLang、searchEngine 或 chromeTranslate 之一。', 'locale set requires at least one of lang, tz, viewerLang, searchEngine, or chromeTranslate.'));
+    }
+    const { res } = await invokeGatewayWithActiveCache(
+      target,
+      callId,
+      (cur) => gatewayApi(cur.baseUrl, 'POST', '/desktop/locale', { body: payload, timeoutMs: 90000, callId, vaultScope }),
+      { sn: reqSn },
+    );
+    if (res.status !== 200 || !res.data?.ok) {
+      throw new PluginError('LOCALE_UPDATE_FAILED', res.data?.error || t(`同步远程语言失败（HTTP ${res.status}）。`, `Failed to sync remote locale (HTTP ${res.status}).`));
+    }
+    return res.data;
+  }
+
   throw new PluginError('INVALID_ARGS', t(`不支持的管理操作：${op}`, `Unsupported operation: ${op}`));
 }
 
@@ -16146,6 +16195,20 @@ async function handleUiRpc(msg) {
         if (typeof input.hybrid_compact_bar === 'boolean') {
           if ((draft.hybrid_compact_bar !== false) !== input.hybrid_compact_bar) changedKeys.push('hybrid_compact_bar');
           draft.hybrid_compact_bar = input.hybrid_compact_bar;
+        }
+        if (typeof input.default_remote_lang === 'string') {
+          const cleanLang = input.default_remote_lang.trim();
+          if (cleanLang === 'auto' || /^[A-Za-z]{2,3}(?:[_-][A-Za-z]{2,4})?(?:\.[A-Za-z0-9-]+)?$/.test(cleanLang)) {
+            if ((draft.default_remote_lang || 'auto') !== cleanLang) changedKeys.push('default_remote_lang');
+            draft.default_remote_lang = cleanLang;
+          }
+        }
+        if (typeof input.default_remote_tz === 'string') {
+          const cleanTz = input.default_remote_tz.trim();
+          if (cleanTz === 'auto' || /^(?:UTC|GMT|PRC|Etc\/UTC|[A-Za-z][A-Za-z0-9_+-]{0,23}(?:\/[A-Za-z0-9_+-]{1,32}){1,2})$/.test(cleanTz)) {
+            if ((draft.default_remote_tz || 'auto') !== cleanTz) changedKeys.push('default_remote_tz');
+            draft.default_remote_tz = cleanTz;
+          }
         }
         if (input.global_ai && typeof input.global_ai === 'object' && !Array.isArray(input.global_ai)) {
           const rawMergedAi = { ...(draft.global_ai || DEFAULT_GLOBAL_AI), ...input.global_ai };
@@ -17638,9 +17701,29 @@ async function handleUiRpc(msg) {
         profileStrategy: cfg.profile_strategy || 'default',
         defaultResolution: cfg.default_resolution || DEFAULT_RESOLUTION,
         defaultCpus: cfg.default_cpus || 4,
+        defaultRemoteLang: cfg.default_remote_lang || 'auto',
+        defaultRemoteTz: cfg.default_remote_tz || 'auto',
         ...(uiBackends ? { backends: uiBackends } : {}),
         ...(homeSummary ? { pluginHome: homeSummary } : {}),
       });
+      return;
+    }
+
+    if (method === 'ui/set_locale') {
+      const result = await opManage(
+        cfg,
+        {
+          operation: 'locale',
+          localeAction: 'set',
+          profile: params?.profile,
+          lang: params?.lang,
+          tz: params?.tz,
+          viewerLang: params?.viewerLang,
+          applyToDesktop: params?.applyToDesktop !== false,
+        },
+        rpcCtx,
+      );
+      reply(true, result);
       return;
     }
 

@@ -42,6 +42,8 @@
     selectedRepo: '',
     repoActionMode: 'attach', // attach | create
     pendingEmptyAttach: null,
+    remoteLang: 'auto',
+    remoteTz: 'auto',
     feedback: null, // { text, kind: 'ok'|'info'|'warn'|'err' }
   };
 
@@ -622,6 +624,7 @@
         renderCredentialsSection(extra);
         bodyEl.appendChild(el('div', { className: 'st-fold' }, [extra]));
       }
+      renderAdvancedLocaleSection(bodyEl);
       renderFeedback();
       return;
     }
@@ -654,6 +657,94 @@
     );
     bodyEl.appendChild(setupWrap);
     renderFeedback();
+  }
+
+  function renderAdvancedLocaleSection(container) {
+    const langOpts = [
+      { value: 'auto', label: t('自动（跟随区域/后端）', 'Auto (follow region / backend)') },
+      { value: 'zh_CN.UTF-8', label: 'zh_CN.UTF-8 (简体中文)' },
+      { value: 'zh_TW.UTF-8', label: 'zh_TW.UTF-8 (繁體中文)' },
+      { value: 'en_US.UTF-8', label: 'en_US.UTF-8 (English)' },
+      { value: 'ja_JP.UTF-8', label: 'ja_JP.UTF-8 (日本語)' },
+      { value: 'ko_KR.UTF-8', label: 'ko_KR.UTF-8 (한국어)' },
+      { value: 'fr_FR.UTF-8', label: 'fr_FR.UTF-8 (Français)' },
+      { value: 'de_DE.UTF-8', label: 'de_DE.UTF-8 (Deutsch)' },
+      { value: 'es_ES.UTF-8', label: 'es_ES.UTF-8 (Español)' },
+    ];
+    const langSelect = el(
+      'select',
+      {
+        className: 'st-select',
+        value: state.remoteLang,
+        disabled: state.busy,
+        onChange: (e) => { state.remoteLang = e.target.value; },
+      },
+      langOpts.map((o) =>
+        el('option', { value: o.value, selected: state.remoteLang === o.value, text: o.label }),
+      ),
+    );
+    const tzInput = el('input', {
+      type: 'text',
+      className: 'st-input',
+      value: state.remoteTz,
+      disabled: state.busy,
+      placeholder: t('时区，如 auto / Asia/Shanghai / Asia/Tokyo / UTC', 'Timezone, e.g. auto / UTC / Asia/Tokyo'),
+      onInput: (e) => { state.remoteTz = e.target.value; },
+    });
+    const fold = el('details', { className: 'st-fold' }, [
+      el('summary', { text: t('▸ 高级设置：远程系统语言与时区（可选）', '▸ Advanced: Remote OS language & timezone (optional)') }),
+      el('div', { className: 'st-fold-body' }, [
+        el('div', { className: 'st-sub', text: t('自定义云端 Linux 与 Chrome 语言/时区；已开机时可一键平滑同步。', 'Customize remote Linux & Chrome locale/timezone, or hot-sync to a running host.') }),
+        el('div', { className: 'st-row' }, [langSelect, tzInput]),
+        el('div', { className: 'st-row' }, [
+          el('button', {
+            type: 'button',
+            className: 'st-btn mini',
+            disabled: state.busy,
+            text: t('保存偏好', 'Save Preference'),
+            onClick: () => void handleSaveRemoteLocale(false),
+          }),
+          el('button', {
+            type: 'button',
+            className: 'st-btn primary mini',
+            disabled: state.busy,
+            text: t('保存并同步到运行中云桌面', 'Save & Sync Running Desktop'),
+            onClick: () => void handleSaveRemoteLocale(true),
+          }),
+        ]),
+      ]),
+    ]);
+    container.appendChild(fold);
+  }
+
+  async function handleSaveRemoteLocale(syncRunning) {
+    const lang = String(state.remoteLang || 'auto').trim() || 'auto';
+    const tz = String(state.remoteTz || 'auto').trim() || 'auto';
+    state.busy = true;
+    setFeedback('');
+    render();
+    try {
+      await rpc.rpcCall('ui/update_preferences', {
+        default_remote_lang: lang,
+        default_remote_tz: tz,
+      }, 10000);
+      if (syncRunning) {
+        await rpc.rpcCall('ui/set_locale', {
+          lang,
+          tz,
+          applyToDesktop: true,
+        }, 90000);
+        setFeedback(t(`已同步远程语言 (${lang}) 与时区 (${tz})，桌面已平滑刷新。`, `Synced remote locale (${lang}) and timezone (${tz}).`), 'ok');
+      } else {
+        setFeedback(t(`已保存默认远程语言 (${lang}) 与时区 (${tz})。`, `Saved default remote locale (${lang}) and timezone (${tz}).`), 'ok');
+      }
+      rpc.postMessage({ type: 'settings-changed' });
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : String(err), 'err');
+    } finally {
+      state.busy = false;
+      render();
+    }
   }
 
   async function discoverBackendRepos({ force = false } = {}) {
@@ -926,6 +1017,8 @@
       state.profiles = profiles;
       state.defaultProfileId = statusRes?.defaultProfileId || kvRes?.defaultProfileId || profiles[0]?.id || '';
       state.defaultBackend = statusRes?.defaultBackend || kvRes?.default_backend || 'cnb';
+      state.remoteLang = statusRes?.defaultRemoteLang || kvRes?.default_remote_lang || 'auto';
+      state.remoteTz = statusRes?.defaultRemoteTz || kvRes?.default_remote_tz || 'auto';
       if (statusRes?.backends?.github?.login) {
         state.ghLogin = String(statusRes.backends.github.login).trim();
       }

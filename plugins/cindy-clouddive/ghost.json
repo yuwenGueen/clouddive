@@ -807,19 +807,26 @@
     },
     {
       "name": "clouddive_manage",
-      "description": "管理 CloudDive 生命周期与环境：save（加密存档）、down（存档并销毁实例）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、control（查看或切换人机控制权；若用户在聊天中已明确说明「已交还 / 我已登录你继续」但仍遇到 HUMAN_CONTROL_ACTIVE，应直接调用 control + owner='agent' 接回控制权并继续，避免反复让用户点击）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读体检，空档案下也始终返回脱敏的双后端/凭证就绪态、独立插件目录与 Vault 状态及零 CLI 下一步引导；配置 CNB 严禁调用 connect_account）。",
+      "description": "管理 CloudDive 生命周期与环境：save（加密存档）、down（存档并销毁实例）、archives（查看远端加密快照）、set_resolution（无重启热切分辨率）、update_spec（动态调整核数/分辨率并无损同步 .cnb.yml 或 devcontainer.json，运行中不强杀）、locale（查看或热同步远程系统语言、Chrome 语言与时区，支持平滑重启桌面即时生效）、control（查看或切换人机控制权；若用户在聊天中已明确说明「已交还 / 我已登录你继续」但仍遇到 HUMAN_CONTROL_ACTIVE，应直接调用 control + owner='agent' 接回控制权并继续，避免反复让用户点击）、overlay（绘制或清除屏幕标注）、packages（声明式软件包增删查）、files（本机当前工作目录与云端 /workspace 互传文本文件）、doctor（只读体检，空档案下也始终返回脱敏的双后端/凭证就绪态、独立插件目录与 Vault 状态及零 CLI 下一步引导；配置 CNB 严禁调用 connect_account）。",
       "parameters": {
         "type": "object",
         "properties": {
           "operation": {
             "type": "string",
             "enum": [
-              "save", "down", "archives", "set_resolution", "update_spec", "control",
+              "save", "down", "archives", "set_resolution", "update_spec", "locale", "control",
               "overlay", "packages", "files", "doctor"
             ],
             "title": "管理操作",
             "description": "必填：要执行的管理操作。"
           },
+          "localeAction": { "type": "string", "enum": ["get", "set"], "title": "语言同步动作", "description": "locale 使用：get 查看当前远程语言/时区，set 热更新并同步到远程系统与浏览器。" },
+          "lang": { "type": "string", "title": "远程系统与浏览器语言", "description": "locale set 使用：auto 或内置/合法 locale（如 zh_CN.UTF-8、en_US.UTF-8、ja、ko、fr、de、es、zh-TW）。" },
+          "tz": { "type": "string", "title": "远程系统时区", "description": "locale set 使用：auto 或 IANA 时区（如 Asia/Shanghai、Asia/Tokyo、UTC、America/New_York）。" },
+          "viewerLang": { "type": "string", "enum": ["auto", "zh", "en"], "title": "控制台默认语言", "description": "locale set 可选：网页控制台默认语言（auto / zh / en）。" },
+          "searchEngine": { "type": "string", "enum": ["auto", "google", "baidu", "bing", "duckduckgo"], "title": "默认搜索引擎", "description": "locale set 可选：Chrome 默认搜索引擎。" },
+          "chromeTranslate": { "type": "boolean", "title": "Chrome 自动翻译提示", "description": "locale set 可选：是否开启 Chrome 翻译提示。" },
+          "applyToDesktop": { "type": "boolean", "default": true, "title": "平滑重启桌面即时生效", "description": "locale set 可选（默认 true）：true 时平滑重启远程桌面与 Chrome（不丢工作区和登录态）。" },
           "cpus": { "type": "integer", "minimum": 1, "maximum": 128, "title": "目标核数", "description": "update_spec 使用，如 2、4、8、16。" },
           "resolution": { "type": "string", "title": "目标分辨率", "description": "set_resolution / update_spec 使用，如 1920x1080、1280x800、2560x1440、auto。" },
           "fpsMode": { "type": "string", "enum": ["auto", "20", "30", "60"], "title": "目标帧率档位", "description": "update_spec 可选：帧率档位（auto/20/30/60），运行中立即热生效。" },

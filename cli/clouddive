@@ -3623,6 +3623,45 @@ def _normalize_base_path_value(raw_path):
     return "/" + val.strip("/")
 
 
+def _redact_proxy_url(raw):
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    try:
+        u = urllib.parse.urlparse(val)
+        if u.scheme not in ("http", "https", "socks5", "socks5h") or not u.hostname:
+            return "[redacted-invalid-proxy]"
+        auth = "***@" if (u.username or u.password) else ""
+        host = u.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{u.port}" if u.port else ""
+        return f"{u.scheme}://{auth}{host}{port}"
+    except Exception:
+        return "[redacted-invalid-proxy]"
+
+
+def _redact_effective_config(raw_cfg):
+    if not isinstance(raw_cfg, dict):
+        return None
+    out = {}
+    for k, entry in raw_cfg.items():
+        lk = str(k).lower()
+        if any(tok in lk for tok in ("token", "secret", "password", "apikey", "api_key", "archive_key")):
+            continue
+        if isinstance(entry, dict) and "value" in entry:
+            val = entry.get("value")
+            if lk == "proxy" and isinstance(val, str) and val:
+                val = _redact_proxy_url(val)
+            out[k] = {"value": val, "source": str(entry.get("source") or "default")}
+        else:
+            val = entry
+            if lk == "proxy" and isinstance(val, str) and val:
+                val = _redact_proxy_url(val)
+            out[k] = val
+    return out
+
+
 def _extract_docker_runtime_meta(url_base_path, hdata=None, sdata=None):
     hd = hdata if isinstance(hdata, dict) else {}
     sd = sdata if isinstance(sdata, dict) else {}
@@ -3669,6 +3708,12 @@ def _extract_docker_runtime_meta(url_base_path, hdata=None, sdata=None):
         "machineTier": tier,
         "region": str(_pick("region", "") or "").strip(),
         "effectiveRegion": str(_pick("effectiveRegion", "") or "").strip(),
+        "effectiveLang": str(_pick("effectiveLang", "") or _pick("lang", "") or "").strip(),
+        "effectiveChromeLang": str(_pick("effectiveChromeLang", "") or _pick("chromeLang", "") or "").strip(),
+        "effectiveTimezone": str(_pick("effectiveTimezone", "") or _pick("timezone", "") or "").strip(),
+        "viewerLang": str(_pick("viewerLang", "") or "").strip(),
+        "defaultLiveLang": str(_pick("defaultLiveLang", "") or "").strip(),
+        "searchEngine": str(_pick("searchEngine", "") or "").strip(),
         "agentPolicy": str(_pick("agentPolicy", "") or "").strip(),
         "desktopSleeping": bool(hd.get("desktopSleeping") if "desktopSleeping" in hd else sd.get("desktopSleeping", False)),
         "desktopSleepMs": desktop_sleep_ms,
@@ -3677,6 +3722,9 @@ def _extract_docker_runtime_meta(url_base_path, hdata=None, sdata=None):
         "tokenRotated": token_rotated,
         "tokenRotatedAt": token_rotated_at,
     }
+    eff_cfg = _redact_effective_config(sd.get("effectiveConfig"))
+    if eff_cfg is not None:
+        out["effectiveConfig"] = eff_cfg
     if token_source:
         out["tokenSource"] = token_source
     if human_pacing is not None:
@@ -6009,9 +6057,70 @@ def op_doctor(cfg, *, skip_network=False):
         if fix and fix not in recommendations:
             recommendations.append(_clean(fix))
 
+    tv_meta = token_verification if (backend == "docker" and isinstance(token_verification, dict)) else {}
+    remote_effective_cfg = tv_meta.get("effectiveConfig") if isinstance(tv_meta.get("effectiveConfig"), dict) else None
+    local_lang_raw = str(env.get("CLOUDDIVE_LANG") or cfg.get("CLOUDDIVE_LANG") or "").strip()
+    local_tz_raw = str(env.get("CLOUDDIVE_TZ") or cfg.get("CLOUDDIVE_TZ") or "").strip()
+    local_lang_norm = local_lang_raw if local_lang_raw.lower() != "auto" else ""
+    local_tz_norm = local_tz_raw if local_tz_raw.lower() != "auto" else ""
+    remote_lang = str(tv_meta.get("effectiveLang") or "").strip()
+    remote_tz = str(tv_meta.get("effectiveTimezone") or "").strip()
+    remote_chrome_lang = str(tv_meta.get("effectiveChromeLang") or "").strip()
+    remote_viewer_lang = str(tv_meta.get("viewerLang") or "").strip()
+    remote_live_lang = str(tv_meta.get("defaultLiveLang") or "").strip()
+    locale_warnings = []
+    locale_synced = True
+    if remote_lang and local_lang_norm:
+        l_base = local_lang_norm.lower().replace("-", "_").split(".")[0]
+        r_base = remote_lang.lower().replace("-", "_").split(".")[0]
+        if l_base != r_base and not r_base.startswith(l_base + "_"):
+            locale_synced = False
+            locale_warnings.append(f"Local CLOUDDIVE_LANG ({local_lang_norm}) differs from remote effectiveLang ({remote_lang}).")
+    if remote_tz and local_tz_norm and local_tz_norm != remote_tz:
+        locale_synced = False
+        locale_warnings.append(f"Local CLOUDDIVE_TZ ({local_tz_norm}) differs from remote effectiveTimezone ({remote_tz}).")
+    locale_consistency = {
+        "ok": locale_synced,
+        "synced": locale_synced,
+        "localLang": local_lang_raw or "auto",
+        "localTz": local_tz_raw or "auto",
+        "remoteLang": remote_lang or None,
+        "remoteChromeLang": remote_chrome_lang or None,
+        "remoteTz": remote_tz or None,
+        "remoteViewerLang": remote_viewer_lang or None,
+        "remoteLiveVoiceLang": remote_live_lang or None,
+        "warnings": locale_warnings,
+    }
+    if not locale_synced:
+        sync_cmd_parts = ["clouddive locale set"]
+        if local_lang_norm:
+            sync_cmd_parts.append(f"--lang {local_lang_norm}")
+        if local_tz_norm:
+            sync_cmd_parts.append(f"--tz {local_tz_norm}")
+        sync_cmd_parts.append("--apply")
+        sync_fix = " ".join(sync_cmd_parts)
+        checks.append({
+            "id": "locale_consistency",
+            "name": "Locale & Timezone Consistency",
+            "status": "warn",
+            "optional": True,
+            "message": " ".join(locale_warnings),
+            "fix": f"Run `{sync_fix}` to synchronize remote desktop locale & timezone.",
+        })
+        if overall_status == "ok":
+            overall_status = "warn"
+        if sync_fix not in recommendations:
+            recommendations.append(f"Run `{sync_fix}` to synchronize remote desktop locale & timezone.")
+
+    effective_config_out = remote_effective_cfg or {
+        "lang": {"value": local_lang_raw or "auto", "source": "env" if env.get("CLOUDDIVE_LANG") else ("config_file" if cfg.get("CLOUDDIVE_LANG") else "default")},
+        "tz": {"value": local_tz_raw or "auto", "source": "env" if env.get("CLOUDDIVE_TZ") else ("config_file" if cfg.get("CLOUDDIVE_TZ") else "default")},
+        "proxy": {"value": _redact_proxy_url(env.get("CLOUDDIVE_PROXY") or cfg.get("CLOUDDIVE_PROXY") or ""), "source": "env" if env.get("CLOUDDIVE_PROXY") else ("config_file" if cfg.get("CLOUDDIVE_PROXY") else "default")},
+    }
+
     docker_summary = None
     if backend == "docker":
-        tv = token_verification if isinstance(token_verification, dict) else {}
+        tv = tv_meta
         eff_bp = tv.get("basePath") if "basePath" in tv else docker_url_base_path
         docker_summary = {
             "dockerUrl": validated_docker_url or docker_url,
@@ -6030,6 +6139,9 @@ def op_doctor(cfg, *, skip_network=False):
             "machineTier": tv.get("machineTier", ""),
             "region": tv.get("region", ""),
             "effectiveRegion": tv.get("effectiveRegion", ""),
+            "effectiveLang": remote_lang,
+            "effectiveTimezone": remote_tz,
+            "viewerLang": remote_viewer_lang,
             "agentPolicy": tv.get("agentPolicy", ""),
             "desktopSleeping": tv.get("desktopSleeping") if token_verification is not None else None,
             "desktopSleepMs": tv.get("desktopSleepMs") if token_verification is not None else None,
@@ -6059,6 +6171,8 @@ def op_doctor(cfg, *, skip_network=False):
         "configFile": str(paths["config_file"]),
         "secretsFile": str(paths["secrets_file"]),
         "image": image_summary,
+        "effectiveConfig": effective_config_out,
+        "localeConsistency": locale_consistency,
         **spec_out,
         "checks": checks,
         "dependencies": dependencies,
@@ -11440,13 +11554,202 @@ def op_profile_delete(cfg, name):
     }
 
 
-def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None, resolution=None, log_stderr=False):
+def _validate_cli_up_overrides(
+    *,
+    lang=None,
+    tz=None,
+    region=None,
+    viewer_lang=None,
+    desktop_profile=None,
+    fps=None,
+    quality=None,
+    agent_policy=None,
+    desktop_sleep=None,
+    proxy=None,
+    start_url=None,
+):
+    overrides = {}
+    redacted = {}
+    if lang is not None and str(lang).strip() != "":
+        clean_lang = validate_desktop_lang(lang, label="--lang")
+        overrides["CLOUDDIVE_LANG"] = clean_lang
+        redacted["lang"] = clean_lang
+    if tz is not None and str(tz).strip() != "":
+        raw_tz = str(tz).strip()
+        if raw_tz.lower() == "auto":
+            overrides["CLOUDDIVE_TZ"] = "auto"
+            redacted["tz"] = "auto"
+        else:
+            if len(raw_tz) > 64 or ".." in raw_tz or not re.match(
+                r"^(?:UTC|GMT|PRC|Etc/UTC|Etc/GMT(?:[+-](?:1[0-4]|[0-9]))?|[A-Za-z][A-Za-z0-9_+-]{0,23}(?:/[A-Za-z0-9_+-]{1,32}){1,2})$",
+                raw_tz,
+            ):
+                raise CloudDiveError(f"Invalid --tz value '{raw_tz}' (expected auto or IANA timezone like UTC / Asia/Tokyo).")
+            overrides["CLOUDDIVE_TZ"] = raw_tz
+            redacted["tz"] = raw_tz
+    if region is not None and str(region).strip() != "":
+        r = str(region).strip().lower()
+        if r not in ("auto", "global", "cn"):
+            raise CloudDiveError(f"Invalid --region '{region}' (use auto, global, or cn).")
+        overrides["CLOUDDIVE_REGION"] = r
+        redacted["region"] = r
+    if viewer_lang is not None and str(viewer_lang).strip() != "":
+        vl = str(viewer_lang).strip().lower()
+        if vl not in ("auto", "zh", "en"):
+            raise CloudDiveError(f"Invalid --viewer-lang '{viewer_lang}' (use auto, zh, or en).")
+        overrides["CLOUDDIVE_VIEWER_LANG"] = vl
+        redacted["viewerLang"] = vl
+    if desktop_profile is not None and str(desktop_profile).strip() != "":
+        dp = str(desktop_profile).strip().lower()
+        if dp not in ("auto", "standard", "lite"):
+            raise CloudDiveError(f"Invalid --desktop-profile '{desktop_profile}' (use auto, standard, or lite).")
+        overrides["CLOUDDIVE_PROFILE"] = dp
+        redacted["profile"] = dp
+    if fps is not None and str(fps).strip() != "":
+        f = str(fps).strip().lower()
+        if f not in ("auto", "20", "30", "60"):
+            raise CloudDiveError(f"Invalid --fps '{fps}' (use auto, 20, 30, or 60).")
+        overrides["CLOUDDIVE_FPS"] = f
+        redacted["fps"] = f
+    if quality is not None and str(quality).strip() != "":
+        q = str(quality).strip().lower()
+        if q not in ("sd", "hd", "ultra"):
+            raise CloudDiveError(f"Invalid --quality '{quality}' (use sd, hd, or ultra).")
+        overrides["CLOUDDIVE_QUALITY"] = q
+        redacted["quality"] = q
+    if agent_policy is not None and str(agent_policy).strip() != "":
+        ap = str(agent_policy).strip().lower().replace("_", "-")
+        if ap not in ("standard", "visual-browser", "strict-gui"):
+            raise CloudDiveError(f"Invalid --agent-policy '{agent_policy}' (use standard, visual-browser, or strict-gui).")
+        overrides["CLOUDDIVE_AGENT_POLICY"] = ap
+        redacted["agentPolicy"] = ap
+    if desktop_sleep is not None and str(desktop_sleep).strip() != "":
+        ds = str(desktop_sleep).strip()
+        if ds.lower() not in ("0", "off", "false", "no", "none") and not re.match(r"^\d+(?:\.\d+)?\s*(?:ms|s|m|h|d)?$", ds, re.I):
+            raise CloudDiveError(f"Invalid --desktop-sleep '{desktop_sleep}' (use e.g. 30m, 1800000, or 0).")
+        overrides["CLOUDDIVE_DESKTOP_SLEEP_MS"] = ds
+        redacted["desktopSleepMs"] = ds
+    if proxy is not None and str(proxy).strip() != "":
+        px = str(proxy).strip()
+        if len(px) > 512 or px.startswith("-") or re.search(r"[\x00-\x1f\x7f\s'\"`;$`\\]", px):
+            raise CloudDiveError("Invalid --proxy URL.")
+        u = urllib.parse.urlparse(px)
+        if u.scheme not in ("http", "https", "socks5", "socks5h") or not u.hostname:
+            raise CloudDiveError("Invalid --proxy URL (allowed schemes: http://, https://, socks5://, socks5h://).")
+        overrides["CLOUDDIVE_PROXY"] = px
+        redacted["proxy"] = _redact_proxy_url(px)
+    if start_url is not None and str(start_url).strip() != "":
+        su = str(start_url).strip()
+        if len(su) > 2048 or su.startswith("-") or re.search(r"[\x00-\x1f\x7f\s'\"`;$`\\<>]", su):
+            raise CloudDiveError("Invalid --start-url value.")
+        u = urllib.parse.urlparse(su)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            raise CloudDiveError("Invalid --start-url (only http:// and https:// URLs are allowed).")
+        overrides["CLOUDDIVE_START_URL"] = su
+        redacted["startUrl"] = f"{u.scheme}://{u.netloc}{u.path if u.path and u.path != '/' else ''}"
+    return overrides, redacted
+
+
+def op_locale(
+    cfg,
+    *,
+    action="get",
+    lang=None,
+    tz=None,
+    viewer_lang=None,
+    search_engine=None,
+    chrome_translate=None,
+    apply_to_desktop=True,
+):
+    require_config(cfg)
+    active = resolve_active(cfg)
+    act = str(action or "get").strip().lower()
+    if act == "get":
+        st, data = gateway_api(cfg, active, "GET", "/desktop/locale", timeout=20)
+        if st != 200 or not isinstance(data, dict) or not data.get("ok"):
+            raise CloudDiveError(f"GET /desktop/locale failed (HTTP {st}): {data}")
+        return data
+    if act != "set":
+        raise CloudDiveError(f"Unsupported locale action '{action}' (use get or set).")
+
+    payload = {"applyToDesktop": bool(apply_to_desktop)}
+    if lang is not None and str(lang).strip() != "":
+        payload["lang"] = validate_desktop_lang(lang, label="--lang")
+    if tz is not None and str(tz).strip() != "":
+        raw_tz = str(tz).strip()
+        if raw_tz.lower() != "auto" and (
+            len(raw_tz) > 64
+            or ".." in raw_tz
+            or not re.match(
+                r"^(?:UTC|GMT|PRC|Etc/UTC|Etc/GMT(?:[+-](?:1[0-4]|[0-9]))?|[A-Za-z][A-Za-z0-9_+-]{0,23}(?:/[A-Za-z0-9_+-]{1,32}){1,2})$",
+                raw_tz,
+            )
+        ):
+            raise CloudDiveError(f"Invalid --tz value '{raw_tz}'.")
+        payload["tz"] = raw_tz
+    if viewer_lang is not None and str(viewer_lang).strip() != "":
+        vl = str(viewer_lang).strip().lower()
+        if vl not in ("auto", "zh", "en"):
+            raise CloudDiveError(f"Invalid --viewer-lang '{viewer_lang}' (use auto, zh, or en).")
+        payload["viewerLang"] = vl
+    if search_engine is not None and str(search_engine).strip() != "":
+        se = str(search_engine).strip().lower()
+        if se not in ("auto", "google", "baidu", "bing", "duckduckgo"):
+            raise CloudDiveError(f"Invalid --search-engine '{search_engine}' (use auto, google, baidu, bing, or duckduckgo).")
+        payload["searchEngine"] = se
+    if chrome_translate is not None:
+        payload["chromeTranslate"] = bool(chrome_translate)
+
+    if len(payload) <= 1:
+        raise CloudDiveError("Provide at least one of --lang, --tz, --viewer-lang, --search-engine, or --chrome-translate.")
+
+    st, data = gateway_api(cfg, active, "POST", "/desktop/locale", payload, timeout=90)
+    if st != 200 or not isinstance(data, dict) or not data.get("ok"):
+        raise CloudDiveError(f"POST /desktop/locale failed (HTTP {st}): {data}")
+    return data
+
+
+def op_up(
+    cfg,
+    *,
+    branch=None,
+    wait=300,
+    machine=None,
+    location=None,
+    cpus=None,
+    resolution=None,
+    lang=None,
+    tz=None,
+    region=None,
+    viewer_lang=None,
+    desktop_profile=None,
+    fps=None,
+    quality=None,
+    agent_policy=None,
+    desktop_sleep=None,
+    proxy=None,
+    start_url=None,
+    log_stderr=False,
+):
     meta = cfg.get("_profile_meta") or {}
     clean_cpus = validate_cpus(cpus, label="--cpus") if (cpus is not None and str(cpus).strip() != "") else None
     clean_resolution = (
         validate_resolution(resolution, label="--resolution")
         if (resolution is not None and str(resolution).strip() != "")
         else None
+    )
+    env_overrides, redacted_overrides = _validate_cli_up_overrides(
+        lang=lang,
+        tz=tz,
+        region=region,
+        viewer_lang=viewer_lang,
+        desktop_profile=desktop_profile,
+        fps=fps,
+        quality=quality,
+        agent_policy=agent_policy,
+        desktop_sleep=desktop_sleep,
+        proxy=proxy,
+        start_url=start_url,
     )
     auto_provisioned = False
     provision_summary = None
@@ -11572,6 +11875,7 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None,
         location is not None and str(location).strip() != "",
         clean_cpus is not None,
         clean_resolution is not None,
+        bool(env_overrides),
     ])
     if not auto_provisioned and not has_spec_override:
         cached = _get_cached_active(cfg)
@@ -11630,7 +11934,10 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None,
             invalidate_active_cache(cfg)
 
     skip_sync = bool(auto_provisioned and provision_summary and provision_summary.get("bootstrapFileWritten"))
-    res = get_backend(cfg).up(
+    effective_cfg = dict(cfg)
+    if env_overrides:
+        effective_cfg.update(env_overrides)
+    res = get_backend(effective_cfg).up(
         branch=branch,
         wait=wait,
         machine=machine,
@@ -11645,6 +11952,38 @@ def op_up(cfg, *, branch=None, wait=300, machine=None, location=None, cpus=None,
         if auto_provisioned:
             res["autoProvisioned"] = True
             res["provisionResult"] = provision_summary
+        if redacted_overrides:
+            res["appliedOverrides"] = redacted_overrides
+            active_like = {
+                "backend": res.get("backend") or cfg.get("CLOUDDIVE_BACKEND"),
+                "base_url": res.get("baseUrl") or "",
+                "sn": res.get("sn") or "",
+            }
+            if active_like["base_url"]:
+                locale_payload = {}
+                if "CLOUDDIVE_LANG" in env_overrides:
+                    locale_payload["lang"] = env_overrides["CLOUDDIVE_LANG"]
+                if "CLOUDDIVE_TZ" in env_overrides:
+                    locale_payload["tz"] = env_overrides["CLOUDDIVE_TZ"]
+                if "CLOUDDIVE_VIEWER_LANG" in env_overrides:
+                    locale_payload["viewerLang"] = env_overrides["CLOUDDIVE_VIEWER_LANG"]
+                if locale_payload:
+                    locale_payload["applyToDesktop"] = True
+                    lst, ldata = gateway_api(effective_cfg, active_like, "POST", "/desktop/locale", locale_payload, timeout=90)
+                    if lst == 200 and isinstance(ldata, dict) and ldata.get("ok"):
+                        res["localeSynced"] = True
+                        res["locale"] = ldata
+                if "CLOUDDIVE_FPS" in env_overrides:
+                    fst, fdata = gateway_api(
+                        effective_cfg,
+                        active_like,
+                        "POST",
+                        "/fps",
+                        {"fpsMode": env_overrides["CLOUDDIVE_FPS"]},
+                        timeout=20,
+                    )
+                    if fst == 200 and isinstance(fdata, dict) and fdata.get("ok"):
+                        res["fpsSynced"] = True
     return res
 
 
@@ -12613,10 +12952,10 @@ MCP_TOOLS = [
         "name": "clouddive_exec",
         "description": (
             "Execute a shell command inside the running CloudDive cloud Linux container (for local files, builds, git, "
-            "scripts, or diagnostics). EXECUTION BOUNDARY: NEVER use curl, wget, python requests, RSS XML, or headless "
-            "scraping inside clouddive_exec to bypass the visible Chrome browser for logged-in accounts, social/e-commerce/"
-            "content sites, or tasks where the user asked to see/operate on the desktop (risk of anti-bot ban and frozen "
-            "screen). NEVER run background curl/scraping workarounds when human control is active (409/125)."
+            "scripts, or diagnostics). EXECUTION BOUNDARY: NEVER use curl, wget, python requests, RSS XML, or background "
+            "HTTP fetches inside clouddive_exec to bypass the visible Chrome browser for logged-in accounts, social/e-commerce/"
+            "content sites, or tasks where the user asked to see/operate on the desktop (risk of session mismatch and frozen "
+            "screen). NEVER run background curl/HTTP workarounds when human control is active (409/125)."
         ),
         "inputSchema": {
             "type": "object",
@@ -12660,10 +12999,10 @@ MCP_TOOLS = [
             "VISUAL DESKTOP FIRST: whenever the user asks to search, open, browse, operate, or take over a site "
             "(especially logged-in, social, e-commerce, or content sites), perform visible actions in foreground Chrome "
             "(or clouddive_desktop real X11 input) — NEVER bypass the visible page with exec curl/RSS or abuse "
-            "action='fetch' to scrape behind the user's back (action='fetch' is blocked with 403 AGENT_POLICY_BLOCKED "
+            "action='fetch' for background HTTP requests behind the user's back (action='fetch' is blocked with 403 AGENT_POLICY_BLOCKED "
             "under CLOUDDIVE_AGENT_POLICY=visual-browser/strict-gui, and strict-gui allows only read-only observation "
             "plus clouddive_desktop real X11 mouse/keyboard). On 409/125 HUMAN_CONTROL_ACTIVE, stop immediately and "
-            "wait for human return — NEVER switch to background scraping. "
+            "wait for human return — NEVER switch to background HTTP requests. "
             "Supports open, snapshot (scope='full_page'|'full'|'viewport'|'subtree'), read, click, fill, type, press, scroll, "
             "eval, evaluate, screenshot, tabs, switch_tab, focus_tab, close_tab, back, forward, reload, wait (state='visible'|'hidden', "
             "url, condition, target, selector, text, ref, role), dialog (accept/dismiss alert/confirm/prompt without deadlocks), "
@@ -12767,7 +13106,7 @@ MCP_TOOLS = [
             "screenshot (with optional 100px coordinate grid), click, double_click, right_click, move, drag, "
             "scroll, type, key, hotkey, windows, focus, launch. Automatically shows Skydive AI cursor overlay, "
             "respects server human pacing, and yields immediately (409/125 handoff) if the human takes control — "
-            "never fall back to background curl/scraping after human takeover."
+            "never fall back to background HTTP requests after human takeover."
         ),
         "inputSchema": {
             "type": "object",
@@ -13661,6 +14000,13 @@ def cmd_doctor(cfg, args):
             dk_parts.append(f"token={tok_s}")
             if dk_parts:
                 print(f"  Docker: {' | '.join(dk_parts)}")
+        lc = out.get("localeConsistency")
+        if isinstance(lc, dict) and (lc.get("remoteLang") or lc.get("remoteTz")):
+            sync_tag = "synced" if lc.get("synced") else "drift"
+            print(
+                f"  Locale: remote={lc.get('remoteLang') or 'unknown'} / {lc.get('remoteTz') or 'unknown'} "
+                f"(local={lc.get('localLang')}/{lc.get('localTz')}, {sync_tag})"
+            )
         icons = {"pass": "✓ PASS", "warn": "! WARN", "fail": "✗ FAIL", "info": "i INFO", "skip": "- SKIP"}
         for c in out["checks"]:
             tag = icons.get(c["status"], c["status"].upper())
@@ -13688,6 +14034,17 @@ def cmd_up(cfg, args):
         location=getattr(args, "location", None),
         cpus=getattr(args, "cpus", None),
         resolution=getattr(args, "resolution", None),
+        lang=getattr(args, "lang", None),
+        tz=getattr(args, "tz", None),
+        region=getattr(args, "region", None),
+        viewer_lang=getattr(args, "viewer_lang", None),
+        desktop_profile=getattr(args, "desktop_profile", None),
+        fps=getattr(args, "fps", None),
+        quality=getattr(args, "quality", None),
+        agent_policy=getattr(args, "agent_policy", None),
+        desktop_sleep=getattr(args, "desktop_sleep", None),
+        proxy=getattr(args, "proxy", None),
+        start_url=getattr(args, "start_url", None),
         log_stderr=not args.json,
     )
     if args.json:
@@ -13742,6 +14099,32 @@ def cmd_up(cfg, args):
             print(f"  Restored:   {rinfo.get('archive')} ({rinfo.get('encryptedBytes', 0)} bytes encrypted)")
         elif rinfo.get("fresh"):
             print("  Restored:   fresh workspace (no previous archive)")
+
+
+def cmd_locale(cfg, args):
+    act = getattr(args, "locale_cmd", None) or "get"
+    out = op_locale(
+        cfg,
+        action=act,
+        lang=getattr(args, "lang", None),
+        tz=getattr(args, "tz", None),
+        viewer_lang=getattr(args, "viewer_lang", None),
+        search_engine=getattr(args, "search_engine", None),
+        chrome_translate=getattr(args, "chrome_translate", None),
+        apply_to_desktop=getattr(args, "apply_to_desktop", True),
+    )
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        restarted = " (desktop restarted)" if out.get("desktopRestarted") else ""
+        print(
+            f"Locale: LANG={out.get('effectiveLang') or out.get('lang')} | "
+            f"Chrome={out.get('effectiveChromeLang') or out.get('chromeLang')} | "
+            f"TZ={out.get('effectiveTimezone') or out.get('tz')} | "
+            f"Viewer={out.get('viewerLang')} | "
+            f"Voice={out.get('defaultLiveLang')} | "
+            f"Search={out.get('searchEngine')}{restarted}"
+        )
 
 
 def cmd_status(cfg, args):
@@ -15655,8 +16038,45 @@ def build_parser():
     p_up.add_argument("--location", default=None, help="Override GitHub Codespaces location (e.g. SoutheastAsia, WestUs2)")
     p_up.add_argument("--cpus", default=None, help="Override CPU core count (positive integer; CNB patches .cnb.yml runner.cpus, GitHub matches closest SKU >= cpus)")
     p_up.add_argument("--resolution", default=None, help="Override desktop resolution (default/1920x1080, auto, or even WxH; patches bootstrap config, takes effect on restart)")
+    p_up.add_argument("--lang", default=None, help="Override remote OS & Chrome locale (auto or e.g. ja, zh_CN.UTF-8, en_US.UTF-8; synced live after gateway ready)")
+    p_up.add_argument("--tz", default=None, help="Override remote timezone (auto or IANA name e.g. Asia/Tokyo, UTC; synced live after gateway ready)")
+    p_up.add_argument("--region", choices=["auto", "global", "cn"], default=None, help="Override region preset (auto, global, or cn)")
+    p_up.add_argument("--viewer-lang", dest="viewer_lang", choices=["auto", "zh", "en"], default=None, help="Override Viewer UI default language (auto, zh, or en)")
+    p_up.add_argument("--desktop-profile", "--resource-profile", dest="desktop_profile", choices=["auto", "standard", "lite"], default=None, help="Override container resource preset (auto, standard, or lite)")
+    p_up.add_argument("--fps", choices=["auto", "20", "30", "60"], default=None, help="Override stream FPS (auto, 20, 30, or 60; applied live after gateway ready)")
+    p_up.add_argument("--quality", choices=["sd", "hd", "ultra"], default=None, help="Override default stream quality (sd, hd, or ultra)")
+    p_up.add_argument("--agent-policy", dest="agent_policy", choices=["standard", "visual-browser", "strict-gui"], default=None, help="Override agent execution policy (standard, visual-browser, or strict-gui)")
+    p_up.add_argument("--desktop-sleep", dest="desktop_sleep", default=None, help="Override idle desktop sleep duration (e.g. 30m, 1800000, or 0)")
+    p_up.add_argument("--proxy", default=None, help="Override outbound proxy URL (http(s):// or socks5(h)://)")
+    p_up.add_argument("--start-url", dest="start_url", default=None, help="Override initial Chrome start URL (http(s)://...)")
     p_up.add_argument("--json", action="store_true")
     p_up.set_defaults(func=cmd_up)
+
+    p_loc = sub.add_parser("locale", help="Inspect or hot-sync remote desktop language, Chrome locale, and timezone")
+    add_profile_args(p_loc)
+    p_loc.add_argument("--json", action="store_true")
+    p_loc.set_defaults(func=cmd_locale, locale_cmd="get")
+    loc_sub = p_loc.add_subparsers(dest="locale_cmd", required=False)
+
+    p_loc_get = loc_sub.add_parser("get", help="Show active remote desktop language, Chrome locale, timezone, and Viewer/voice defaults")
+    add_profile_args(p_loc_get)
+    p_loc_get.add_argument("--json", action="store_true")
+    p_loc_get.set_defaults(func=cmd_locale, locale_cmd="get")
+
+    p_loc_set = loc_sub.add_parser("set", help="Hot-sync remote desktop OS language, Chrome locale, and timezone")
+    add_profile_args(p_loc_set)
+    p_loc_set.add_argument("--lang", default=None, help="Target OS & Chrome locale (auto or e.g. ja, zh_CN.UTF-8, en_US.UTF-8, fr_FR.UTF-8)")
+    p_loc_set.add_argument("--tz", default=None, help="Target IANA timezone (auto or e.g. UTC, Asia/Tokyo, Asia/Shanghai, America/New_York)")
+    p_loc_set.add_argument("--viewer-lang", dest="viewer_lang", choices=["auto", "zh", "en"], default=None, help="Target Viewer UI default language (auto, zh, or en)")
+    p_loc_set.add_argument("--search-engine", dest="search_engine", choices=["auto", "google", "baidu", "bing", "duckduckgo"], default=None, help="Target Chrome default search engine")
+    tr_group = p_loc_set.add_mutually_exclusive_group()
+    tr_group.add_argument("--chrome-translate", dest="chrome_translate", action="store_true", default=None, help="Enable Chrome translate prompt")
+    tr_group.add_argument("--no-chrome-translate", dest="chrome_translate", action="store_false", help="Disable Chrome translate prompt")
+    apply_group = p_loc_set.add_mutually_exclusive_group()
+    apply_group.add_argument("--apply", dest="apply_to_desktop", action="store_true", default=True, help="Gracefully restart remote desktop & Chrome so new locale takes effect immediately (default)")
+    apply_group.add_argument("--no-apply", dest="apply_to_desktop", action="store_false", help="Persist locale and update gateway env without restarting running desktop")
+    p_loc_set.add_argument("--json", action="store_true")
+    p_loc_set.set_defaults(func=cmd_locale, locale_cmd="set")
 
     p_st = sub.add_parser("status", help="Show running cloud workspace and gateway status")
     add_profile_args(p_st)
