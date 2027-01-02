@@ -1,4 +1,7 @@
-<p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
+<p align="center">
+  <a href="README.md">English</a> · <strong>简体中文</strong><br>
+  <sub>内置 8 种桌面与浏览器语言：EN · 简体中文 · 繁體中文 · 日本語 · 한국어 · Français · Deutsch · Español</sub>
+</p>
 
 <h1 align="center">
   <picture>
@@ -7,15 +10,23 @@
   </picture>
 </h1>
 
-给你和 AI 助手一台按需启动的 Linux 云桌面。浏览器里直接操作，个人桌面可加密保存登录态、文件和软件。
+<p align="center">
+  <a href="https://clouddive.app"><img src="https://img.shields.io/badge/Website-clouddive.app-2563eb?style=flat-square" alt="Website"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" alt="MIT License"></a>
+  <a href="https://clouddive.app/discord"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
+</p>
 
-## Level 0 · 30 秒免安装尝鲜
+给你和 AI 助手一台按需启动的真实 Chrome 与 Linux 云桌面。浏览器里直接操作，登录态和文件持久化保存；遇到登录或人工验证 5 秒一键接管，操作完秒还给 AI 续跑。
+
+**3 种运行方式**：① **自部署 Docker & 快捷应用面板**（推荐 · 任意 VPS / 本地 / NAS，支持 Portainer / Coolify / Dokploy / CasaOS / 1Panel，见 [自部署快捷应用指南](docs/quick-deploy.md)） · ② **免费 GitHub Codespaces**（每月 60 小时免费，免服务器） · ③ **免费 CNB 云端工作区**（下方 Level 0/1，国内直连提速）。
+
+## Level 0 · 30 秒免安装尝鲜（CNB 免费云端工作区）
 
 打开 [CNB 公开仓](https://cnb.cool/yuwen-gueen/clouddive)，点 **执行 → 启动 CloudDive 云桌面（临时体验直开）**。口令留空，首访 0 点击直进桌面。无需本地安装，无需 Token。
 
 临时桌面不存档。看不到按钮？当前仓库仅允许所有者、管理员和开发者执行，可直接用下面的个人桌面。
 
-## Level 1 · 2 分钟搭好个人桌面
+## Level 1 · 2 分钟搭好个人桌面（CNB / GitHub Codespaces）
 
 **1. 安装 CLI 和全局 Skill**（macOS / Linux，需 Git 和 Python 3）。选一个源即可。
 
@@ -26,7 +37,7 @@ curl -fsSL https://cnb.cool/yuwen-gueen/clouddive/-/git/raw/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/yuwenGueen/clouddive/main/install.sh | sh -s -- --mirror github
 ```
 
-**2. 运行 `clouddive init`**。选 CNB，仓库一栏回车，按向导输入 Token。CLI 自动创建运行仓和私有密钥仓，同步成功后 **0 次网页粘贴**。选择 GitHub Codespaces 时可先运行 `gh auth login -s codespace,repo`。
+**2. 运行 `clouddive init`**。选 CNB 时仓库一栏回车，按向导输入 Token，CLI 自动创建运行仓和私有密钥仓，同步成功后 **0 次网页粘贴**；选 GitHub Codespaces 时先运行 `gh auth login -s codespace,repo` 即可一键初始化。
 
 <details>
 <summary>CNB Token 勾选清单 · 资源范围选「全部资源」或「指定目标组织」</summary>
@@ -44,32 +55,23 @@ curl -fsSL https://raw.githubusercontent.com/yuwenGueen/clouddive/main/install.s
 
 </details>
 
-初始化成功后，运行 `clouddive up && clouddive viewer --window` 打开桌面。在 Viewer 齿轮里填入百炼、智谱、OpenAI 或 Gemini 的一把 Key，即可供 AI 对话和 🎙️ 实时语音共用（需开通对应模型）。用完运行 `clouddive down` 保存并关机。
+初始化成功后，运行 `clouddive up && clouddive viewer --window` 打开桌面；可用 `clouddive locale set --lang ja --tz Asia/Tokyo --apply` 运行期热同步 8 语桌面、Chrome 与时区。在 Viewer 设置里填入 OpenAI、Gemini、百炼、智谱或 OpenAI 兼容 Key 即可开启内置对话与 🎙️ 实时语音（需开通对应模型），配置 `CLOUDDIVE_NOTIFY_WEBHOOK` 可将接管与完成事件推送到 Slack / Discord / n8n。用完运行 `clouddive down` 保存并关机。
 
-## 单机 Docker 一键启动（自有 VPS / 本地 Linux / macOS）
+## 自部署 Docker 与快捷应用面板（自有 VPS / 本地 / NAS）
 
-不用 `git clone`，不用先配 Token，一行 `docker run` 直接拉起单人桌面。CNB 与 GHCR 为完全同一份镜像，默认海外预设（Google + `en_US.UTF-8` + `UTC`），国内加 `-e CLOUDDIVE_REGION=cn` 一键切百度 + 中文 + 上海时区。容器自动在 `/workspace` 外生成持久化口令，按 4 档机型自动适配（`<=4C` 或 `<8 GiB` 自动选 `micro`/`lite` 档：`1280x800`、20fps 上限），闲置 `30m` 自动休眠、访问秒唤醒。
+不用 `git clone`，一行 `docker run` 直接拉起单人桌面；CNB 与 GHCR 为同一份镜像，默认海外预设（Google + `en_US.UTF-8` + `UTC`），国内加 `-e CLOUDDIVE_REGION=cn` 一键切百度 + 中文 + 上海时区。闲置 `30m` 自动休眠省 ~90% 内存、访问秒唤醒；要 24/7 常驻设 `-e CLOUDDIVE_DESKTOP_SLEEP_MS=0`。使用 **Portainer / Coolify / Dokploy / CasaOS / 1Panel** 可直接按 [自部署快捷应用指南](docs/quick-deploy.md) 粘贴部署。
 
 ```sh
 # 国内 CNB 镜像源（海外换 ghcr.io/yuwengueen/clouddive:latest；国内一键切百度+中文加 -e CLOUDDIVE_REGION=cn）
-docker run -d --name clouddive --init --shm-size=1g -p 127.0.0.1:18866:18866 -v clouddive-workspace:/workspace -e CLOUDDIVE_REGION=cn docker.cnb.cool/yuwen-gueen/clouddive:latest
+docker run -d --name clouddive --init --shm-size=1g -p 127.0.0.1:18866:18866 \
+  -v clouddive-workspace:/workspace -v clouddive-state:/var/lib/clouddive \
+  -e CLOUDDIVE_REGION=cn docker.cnb.cool/yuwen-gueen/clouddive:latest
 
-# 查看启动打印的 30 分钟 Viewer 链接，或随时续签新链接
-docker logs clouddive
+# 获取 30 分钟 Viewer 直达链接（反代域名加 --url https://your-domain.com）
 docker exec clouddive clouddive-viewer
 ```
 
-**同镜像多语言与区域启动参数**（显式参数永远优先于 `CLOUDDIVE_REGION`）：
-
-| 参数 | Docker 默认 | 常用取值 |
-| --- | --- | --- |
-| `CLOUDDIVE_REGION` | `auto`（海外） | `global`（Google + 英文 + UTC）/ `cn`（百度 + 中文 + 上海） |
-| `CLOUDDIVE_TZ`（兼容 `TZ`） | `UTC` | `Asia/Shanghai`、`Asia/Tokyo`、`America/New_York` |
-| `CLOUDDIVE_LANG` | `en_US.UTF-8` | 内置 8 种 UTF-8：`en`、`zh`、`zh-TW`、`ja`、`ko`、`fr`、`de`、`es` |
-| `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`、`google`、`baidu`、`bing`、`duckduckgo` |
-| `CLOUDDIVE_VIEWER_LANG` | `auto`（跟浏览器） | `zh` / `en`（网页控制台默认语言，不覆盖用户手动切换） |
-
-需要 Compose 托管（`./docker/deploy.sh up`）、[`docker/Caddyfile.example`](docker/Caddyfile.example) 自动 HTTPS 反代、通用事件 Webhook 通知、完整参数与多语端到端同步说明，或接入本机 CLI / MCP（`clouddive init --backend docker`），见 [全量配置参考](docs/CONFIGURATION.md) 与 [进阶配置](docs/advanced-setup.zh-CN.md)。
+支持 `./docker/deploy.sh up` 交互向导、[`docker/Caddyfile.example`](docker/Caddyfile.example) 自动 HTTPS 反代、`CLOUDDIVE_NOTIFY_WEBHOOK` 通用事件通知及 8 语端到端热同步，详见 [全量配置参考](docs/CONFIGURATION.md) 与 [进阶配置](docs/advanced-setup.zh-CN.md)。
 
 ## Level 2 · 一句话交给 AI Agent
 
@@ -97,4 +99,4 @@ docker exec clouddive clouddive-viewer
 启动对应桌面并打开 Viewer。
 ```
 
-[全量配置参考](docs/CONFIGURATION.md) · [安装与客户端、多 Bot、命令速查](docs/reference.zh-CN.md) · [完整提示词与 Fork](docs/agent-recipes.zh-CN.md) · [后端、架构与安全](docs/advanced-setup.zh-CN.md) · [语音、运行参数与排障](docs/runtime.zh-CN.md) · [Agent Skill](skills/clouddive/SKILL.md) · [MIT](LICENSE)
+[自部署快捷应用指南](docs/quick-deploy.md) · [全量配置参考](docs/CONFIGURATION.md) · [安装与客户端、多 Bot、命令速查](docs/reference.zh-CN.md) · [完整提示词与 Fork](docs/agent-recipes.zh-CN.md) · [后端、架构与安全](docs/advanced-setup.zh-CN.md) · [语音、运行参数与排障](docs/runtime.zh-CN.md) · [Agent Skill](skills/clouddive/SKILL.md) · [MIT](LICENSE)

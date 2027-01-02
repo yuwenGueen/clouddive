@@ -93,37 +93,93 @@ class Onboarding(unittest.TestCase):
         self.assertIn("plugin install", (self.home / "calls").read_text())
 
     def test_bilingual_quick_start_and_references(self):
-        # English README: overseas positioning (Standalone Docker + GitHub Codespaces, zero CNB narrative)
+        # English README: international hero + 3 Ways to Run (Docker & Quick Apps, Codespaces, optional CNB)
         en_readme = ROOT / "README.md"
         en_body = en_readme.read_text()
-        self.assertLess(en_readme.stat().st_size, 8000)
-        self.assertNotRegex(en_body, re.compile(r"\bcnb\b", re.I))
+        self.assertLess(en_readme.stat().st_size, 12000)
         for word in [
-            "Standalone Docker",
+            "https://clouddive.app",
+            "https://clouddive.app/discord",
+            "https://codespaces.new/yuwenGueen/clouddive",
+            "Option 1",
+            "Option 2",
+            "Option 3",
             "GitHub Codespaces",
+            "CNB",
             "ghcr.io/yuwengueen/clouddive:latest",
+            "docs/quick-deploy.md",
+            "docs/CONFIGURATION.md",
             "clouddive init",
             "main/install.sh",
             "clouddive viewer --window",
+            "clouddive locale set",
             "clouddive rotate-token",
+            "CLOUDDIVE_DESKTOP_SLEEP_MS=0",
+            "CLOUDDIVE_NOTIFY_WEBHOOK",
             "README.zh-CN.md",
         ]:
             self.assertIn(word, en_body)
+        for jargon in ["DashScope", "Zhipu", "root-only gateway token", "mouse_down"]:
+            self.assertNotIn(jargon, en_body)
         en_references = [ROOT / "docs" / (name + ".md")
-                         for name in ("agent-recipes", "advanced-setup", "runtime", "reference")]
+                         for name in ("quick-deploy", "CONFIGURATION", "agent-recipes", "advanced-setup", "runtime", "reference")]
         for doc in en_references:
             self.assertIn(str(doc.relative_to(ROOT)), en_body)
         for doc in [en_readme, *en_references]:
             for link in re.findall(r"\]\((?!https?://)([^)]+)\)", doc.read_text()):
-                self.assertTrue((doc.parent / link).exists(), link)
+                self.assertTrue((doc.parent / link).exists(), f"{doc.name}: {link}")
 
-        # Chinese README: preserves full CNB + GitHub + Standalone Docker onboarding
+        # Quick Deploy guide: pure-image Compose + 5 self-hosted panels + reverse proxy + webhook + 24/7 toggle
+        quick_deploy = (ROOT / "docs/quick-deploy.md").read_text()
+        for word in [
+            "ghcr.io/yuwengueen/clouddive:latest",
+            "clouddive-workspace:/workspace",
+            "clouddive-state:/var/lib/clouddive",
+            "Portainer",
+            "Coolify",
+            "Dokploy",
+            "CasaOS",
+            "1Panel",
+            "./docker/deploy.sh up",
+            "clouddive-viewer --url",
+            "CLOUDDIVE_TRUST_PROXY",
+            "CLOUDDIVE_DESKTOP_SLEEP_MS",
+            "CLOUDDIVE_NOTIFY_WEBHOOK",
+        ]:
+            self.assertIn(word, quick_deploy)
+
+        # Strict 0-CNB purity on overseas manifests, plugins, and Configuration Reference
+        zero_cnb_files = [
+            ROOT / "server.json",
+            ROOT / "smithery.yaml",
+            ROOT / "glama.json",
+            ROOT / "docs/CONFIGURATION.md",
+            ROOT / ".agents/plugins/marketplace.json",
+            *(p for base in ("plugins/antigravity-clouddive", "plugins/codex-clouddive")
+              for p in (ROOT / base).rglob("*") if p.is_file() and p.suffix in (".md", ".json", ".yaml", ".yml", ".toml", ".txt", ".mjs", ".js")),
+        ]
+        cnb_re = re.compile(r"\bcnb\b", re.I)
+        for path in zero_cnb_files:
+            self.assertNotRegex(path.read_text(encoding="utf-8"), cnb_re, f"Unexpected CNB mention in {path.relative_to(ROOT)}")
+
+        # Chinese README: preserves full CNB + GitHub + Standalone Docker & Quick Apps onboarding
         zh_readme = ROOT / "README.zh-CN.md"
         zh_body = zh_readme.read_text()
         self.assertLess(zh_readme.stat().st_size, 8000)
         self.assertEqual(re.findall(r"^## Level (\d)", zh_body, re.M), ["0", "1", "2"])
-        for word in ["clouddive init", "group-resource:rw", "启动 CloudDive 云桌面（临时体验直开）",
-                     "main/install.sh", "clouddive viewer --window"]:
+        for word in [
+            "https://clouddive.app",
+            "https://clouddive.app/discord",
+            "docs/quick-deploy.md",
+            "docs/CONFIGURATION.md",
+            "CLOUDDIVE_NOTIFY_WEBHOOK",
+            "clouddive locale set",
+            "clouddive init",
+            "group-resource:rw",
+            "启动 CloudDive 云桌面（临时体验直开）",
+            "main/install.sh",
+            "clouddive viewer --window",
+        ]:
             self.assertIn(word, zh_body)
         zh_references = [ROOT / "docs" / (name + ".zh-CN.md")
                          for name in ("agent-recipes", "advanced-setup", "runtime", "reference")]
@@ -131,7 +187,7 @@ class Onboarding(unittest.TestCase):
             self.assertIn(str(doc.relative_to(ROOT)), zh_body)
         for doc in [zh_readme, *zh_references]:
             for link in re.findall(r"\]\((?!https?://)([^)]+)\)", doc.read_text()):
-                self.assertTrue((doc.parent / link).exists(), link)
+                self.assertTrue((doc.parent / link).exists(), f"{doc.name}: {link}")
 
     def test_missing_create_scope_accepts_existing_repo(self):
         self.mock_cnb()

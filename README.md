@@ -1,4 +1,7 @@
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">
+  <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a><br>
+  <sub>8 built-in desktop &amp; browser languages: EN · 简体中文 · 繁體中文 · 日本語 · 한국어 · Français · Deutsch · Español</sub>
+</p>
 
 <h1 align="center">
   <picture>
@@ -7,93 +10,120 @@
   </picture>
 </h1>
 
-An on-demand Linux desktop and headed Chrome browser for you and your AI agent. Run on **Standalone Docker** (self-hosted VPS, local Linux, or macOS) or **GitHub Codespaces** (60h/mo free tier), with persistent sessions, live screen overlays, and one-step human-in-the-loop handoff for interactive sign-in or manual verification.
+<p align="center">
+  <a href="https://clouddive.app"><img src="https://img.shields.io/badge/Website-clouddive.app-2563eb?style=flat-square" alt="Website"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=flat-square" alt="MIT License"></a>
+  <a href="https://github.com/yuwenGueen/clouddive/pkgs/container/clouddive"><img src="https://img.shields.io/badge/GHCR-ghcr.io%2Fyuwengueen%2Fclouddive-0f172a?style=flat-square&logo=docker&logoColor=white" alt="GHCR Image"></a>
+  <a href="https://clouddive.app/discord"><img src="https://img.shields.io/badge/Discord-Join%20Community-5865F2?style=flat-square&logo=discord&logoColor=white" alt="Discord"></a>
+</p>
 
-## Quick Start · Standalone Docker (Recommended, One-Line Start)
+<p align="center">
+  <a href="https://codespaces.new/yuwenGueen/clouddive"><img src="https://github.com/codespaces/badge.svg" alt="Open in GitHub Codespaces"></a>
+</p>
 
-Start a single-user desktop with one command — no `git clone`, no cloud account required. Auto-generates a root-only gateway token outside `/workspace`, auto-adapts across 4 resource tiers (`micro` / `lite` / `standard` / `performance`), persists `/workspace` locally, and automatically sleeps the desktop after `30m` idle (waking on demand in seconds).
+> **Not a headless browser — a real Chrome browser & Linux desktop you share with your AI agent.**
+> Let Claude Code, Cursor, Codex, OpenClaw, or n8n browse real websites, keep logins persistent, and hand control to you in 5 seconds whenever sign-in or manual verification appears.
+
+## Why CloudDive
+
+- **Real Chrome + Full Linux Desktop** — A real headed Chrome browser inside a full Linux desktop, so your AI agent can work across both web apps and desktop apps.
+- **5-Second Human Handoff** — Whenever a site asks for login, QR scan, or manual verification, your agent pauses and sends you a one-click takeover link; finish in your browser and hand control right back.
+- **Smart Idle Sleep or 24/7 Always-On** — Sleeps automatically after `30m` idle to cut RAM usage by ~90% while keeping logins and files intact, waking on demand in seconds; set `CLOUDDIVE_DESKTOP_SLEEP_MS=0` for 24/7 always-on.
+- **Works With Any AI Agent** — Ships 18 stdio MCP tools and a lightweight CLI that plug straight into Claude Code, Cursor, Codex, Antigravity, OpenClaw, and n8n.
+- **Global & Self-Controlled** — Hot-switch 8 built-in OS and browser languages at runtime, bring your own OpenAI / Gemini / OpenAI-compatible key for built-in chat and voice, plug in optional webhook notifications, and stay 100% MIT open source with zero cloud lock-in.
+
+## 3 Ways to Run CloudDive
+
+| Option | Cost | Setup | Best For | Persistence |
+| --- | --- | --- | --- | --- |
+| **1. Self-Hosted Docker & Quick Apps** *(Recommended)* | Free (your VPS / local / NAS) | ~60 sec | Everyday use, always-on, full control | Local Docker volumes |
+| **2. Free GitHub Codespaces** | 60h/month free | ~2 min | Zero server setup, instant cloud sandbox | Encrypted private repo snapshots |
+| **3. Free CNB Cloud Workspace** *(Optional)* | Free tier | ~2 min | Extra free cloud hours or Asia-Pacific network acceleration | Encrypted private repo snapshots |
+
+### Option 1 · Self-Hosted Docker & Quick Apps (Recommended · Any VPS / Local / NAS)
+
+Copy and run one command — no `git clone`, no cloud account required:
 
 ```sh
 # Pull and start from GHCR (global defaults: Google + en_US.UTF-8 + UTC)
 docker run -d --name clouddive --init --shm-size=1g \
   -p 127.0.0.1:18866:18866 \
   -v clouddive-workspace:/workspace \
+  -v clouddive-state:/var/lib/clouddive \
   ghcr.io/yuwengueen/clouddive:latest
 
-# Open the 30-min Viewer link (or mint a fresh link anytime)
-docker logs clouddive
+# Print your instant Viewer link (or mint a fresh one anytime)
 docker exec clouddive clouddive-viewer
-
-# Zero-downtime API token hot rotation (keeps Chrome tabs running)
-docker exec clouddive clouddive-rotate-token
 ```
 
-**Single-Image Language & Region Flags** (explicit flags always override `CLOUDDIVE_REGION`):
+**Quick-App / One-Click Panel Deploy** — Using a self-hosted server panel? Follow the copy-paste Compose guide in **[`docs/quick-deploy.md`](./docs/quick-deploy.md)** for **Portainer Stack, Coolify, Dokploy, CasaOS, and 1Panel**, or run the interactive `./docker/deploy.sh up` wizard from a clone.
 
-| Env var | Default (Docker) | Examples / Options |
-| --- | --- | --- |
-| `CLOUDDIVE_REGION` | `auto` (`global`) | `global` (Google + EN + UTC) / `cn` |
-| `CLOUDDIVE_TZ` (or `TZ`) | `UTC` | `America/New_York`, `Europe/London`, `Asia/Tokyo` |
-| `CLOUDDIVE_LANG` | `en_US.UTF-8` | 8 built-in UTF-8 locales: `en`, `zh`, `zh-TW`, `ja`, `ko`, `fr`, `de`, `es` |
-| `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`, `google`, `bing`, `duckduckgo` |
-| `CLOUDDIVE_VIEWER_LANG` | `auto` (browser) | `en` / `zh` (initial Viewer UI language; never overrides manual toggle) |
+### Option 2 · Free GitHub Codespaces (60h/month free · No Server Needed)
 
-For Docker Compose management (`./docker/deploy.sh up`), remote HTTPS via [`docker/Caddyfile.example`](docker/Caddyfile.example), webhook notifications, or full customizable parameters & end-to-end locale sync, see the [Configuration Reference](docs/CONFIGURATION.md) and [advanced setup](docs/advanced-setup.md).
+Try it straight in your browser or connect it as your personal cloud desktop with encrypted snapshots:
 
-## Connect CLI & MCP (Standalone Docker or GitHub Codespaces)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/yuwenGueen/clouddive)
 
-**1. Install the zero-dependency CLI & 18-tool stdio MCP server** on macOS or Linux (Git + Python 3):
+```sh
+gh auth login -s codespace,repo
+clouddive init --backend github --create-repo --auto-create --generate-keys
+```
+
+### Option 3 · Free CNB Cloud Workspace (Optional Free Cloud Alternative)
+
+Need extra free cloud hours or faster Asia-Pacific network routing? CloudDive also supports **CNB Cloud Workspaces** as a free cloud alternative — run `clouddive init --backend cnb` or launch directly from the CNB public template with zero local setup. See [`README.zh-CN.md`](./README.zh-CN.md) for the complete CNB setup walkthrough.
+
+## Connect to Your AI Agent (CLI & MCP)
+
+Install the lightweight CLI and 18-tool stdio MCP server on macOS or Linux (Git + Python 3):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yuwenGueen/clouddive/main/install.sh | sh -s -- --mirror github
 ```
 
-**2. Initialize your preferred backend**:
+Connect your desktop and run day-to-day commands:
 
 ```sh
-# Option A: Standalone Docker (connect to your container or HTTPS reverse proxy)
+# Connect to Self-Hosted Docker (or run `clouddive init` for the guided wizard)
 clouddive init --backend docker --docker-url http://127.0.0.1:18866 --api-token "<token>"
 
-# Option B: GitHub Codespaces (60h/mo free on 2-core, encrypted private Release snapshots)
-gh auth login -s codespace,repo
-clouddive init --backend github --create-repo --auto-create --generate-keys
+# Boot or wake your desktop and open Live Viewer
+clouddive up && clouddive viewer --window
 
-# Verify setup anytime (read-only)
+# Hot-switch remote OS, Chrome, and timezone at runtime (8 built-in languages)
+clouddive locale set --lang ja --tz Asia/Tokyo --apply
+
+# Rotate API token with zero downtime, check setup health, or put desktop to sleep
+clouddive rotate-token
 clouddive doctor
+clouddive down
 ```
 
-**3. Boot, wake, stream, and rotate**:
+Optional: add an OpenAI, Gemini, or OpenAI-compatible API key in Viewer Settings for built-in AI chat and real-time voice, or set `CLOUDDIVE_NOTIFY_WEBHOOK` to receive handoff and completion alerts in Slack, Discord, or n8n.
 
-```sh
-clouddive up && clouddive viewer --window   # Boot Codespace or wake sleeping Docker desktop
-clouddive rotate-token                      # Zero-downtime Docker token rotation + updates 0600 secrets.env
-clouddive down                              # Sleeps Docker desktop (frees RAM) or saves & destroys Codespace
-```
+## Ask Your AI Agent
 
-Enter an OpenAI, Gemini, DashScope, or Zhipu API key in Viewer settings for built-in AI chat and real-time voice (subject to model access). Live Viewer supports desktop mouse drag-to-select text (`mouse_down` / `move` / `mouse_up`, separated from touch scrolling) with HTTP copy fallback.
-
-## Ask an AI Agent
-
-**Standalone Docker**
+**Browse with automatic human handoff**
 
 ```text
-Connect to my Standalone Docker CloudDive desktop (https://github.com/yuwenGueen/clouddive).
-Verify with `clouddive doctor --json`, wake the desktop with `clouddive up`, and open Live Viewer.
-Pause with non-blocking human handoff whenever interactive sign-in or manual verification appears.
+Open my CloudDive desktop, go to my SaaS dashboard, and export this month's report.
+If it asks for login or two-factor verification, pause and send me the Viewer link so I can sign in.
 ```
 
-**GitHub Codespaces**
+**Set up a free cloud desktop on GitHub Codespaces**
 
 ```text
 Set up CloudDive on GitHub Codespaces from https://github.com/yuwenGueen/clouddive.
-Reuse my `gh` login to create a dedicated private repo, sync Codespaces Secrets, and open my desktop.
+Reuse my GitHub CLI login to create a private repo, sync secrets, and open my desktop.
 ```
 
-**Add an isolated profile for another workspace**
+**Create a separate workspace profile for another project**
 
 ```text
-Use CloudDive to add profile <name> under project <project>.
-Keep my backend and configuration, check isolation, start the matching desktop, and open Viewer.
+Use CloudDive to add an isolated profile named "qa" for project "storefront",
+start its desktop, and open Live Viewer so I can watch it run.
 ```
 
-[Configuration Reference](docs/CONFIGURATION.md) · [Installation, clients, bots and commands](docs/reference.md) · [Full prompts and forks](docs/agent-recipes.md) · [Backends, architecture and security](docs/advanced-setup.md) · [Voice, runtime and troubleshooting](docs/runtime.md) · [Plugins](plugins/README.md) · [MIT](LICENSE)
+## Documentation
+
+[Quick Deploy (Portainer / Coolify / Dokploy / CasaOS / 1Panel)](./docs/quick-deploy.md) · [Configuration Reference](./docs/CONFIGURATION.md) · [Backends, Architecture & Security](./docs/advanced-setup.md) · [CLI, MCP Clients & Commands](./docs/reference.md) · [Agent Prompts & Recipes](./docs/agent-recipes.md) · [Voice, Runtime & Troubleshooting](./docs/runtime.md) · [Editor & Agent Plugins](./plugins/README.md) · [MIT License](./LICENSE)
