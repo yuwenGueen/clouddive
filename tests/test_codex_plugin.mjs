@@ -329,7 +329,7 @@ test('public MIT hygiene: zero credentials, private paths, or commercial/interna
     /\/home\/[A-Za-z0-9._-]+\//,
     /\b(subscription|payment-checkout|billing-plan|paid-tier|paywall)\b/i,
     /\b(internal-only|confidential|proprietary)\b/i,
-    /\bcnb\b/i,
+    /cnb/i,
     /\b(scraping|anti-ban|bypass\s+captcha|circumvent)\b/i,
   ];
   for (const absPath of files) {

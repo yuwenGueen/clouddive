@@ -1730,7 +1730,7 @@ test("Agent execution boundary policy (standard / visual-browser / strict-gui) a
   assert.equal(parseHumanPacingSetting("1", "standard").enabled, true);
   assert.deepEqual(parseHumanPacingDelayRange({ CLOUDDIVE_HUMAN_PACING_MIN_MS: "25", CLOUDDIVE_HUMAN_PACING_MAX_MS: "40" }), { minMs: 25, maxMs: 40 });
 
-  // Built-in chat agent prompt encodes anti-risk boundaries
+  // Built-in chat agent prompt encodes visual-browser execution boundaries
   const sysPrompt = buildChatSystemPrompt({ width: 1280, height: 800 });
   assert.ok(sysPrompt.includes("AGENT_POLICY_BLOCKED"));
   assert.ok(sysPrompt.includes("HUMAN_CONTROL_ACTIVE"));

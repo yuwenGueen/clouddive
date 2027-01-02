@@ -23,17 +23,17 @@ CloudDive 同一份纯净公开基础镜像（CNB Docker / GHCR）同时支持 *
 3. **防转包规则**：日常 `clouddive` 开关机、状态检查、开 Viewer、操控浏览器/桌面、执行命令与人工交接（`up` / `viewer` / `status` / `doctor` / `browser` / `desktop` / `exec` / `handoff` / `down`）属于轻量交互，**必须在当前对话直接执行，严禁走 `hand-off` / 子任务 / 子 Agent 转包**。
 4. **一步到位开机规则**：当 `clouddive [--project <服务名>] --profile <bot名> profile status --json` 显示 `botMode="isolated"` 且 `autoCreateRepo=true`（GitHub `gh` 或 CNB 自动同步）时，**直接一步运行 `clouddive --project <服务名> --profile <bot名> up --json`**（自动创建私有仓并拉起，约 45 秒），**严禁先跑 `profile init` 停下来等第二轮**；开机后立刻弹 Viewer（Orca 用 `viewer --orca-tab --split right` / `handoff --open orca-tab`，Cindy 及其他客户端用 `viewer --window` / `handoff --open window`）并在回复中给出可点击的 `viewerUrl`。
 
-## Agent 执行边界与防风控硬性规范（必读）
+## Agent 执行边界与可视化操作规范（必读）
 
-为彻底防止 Agent 绕过可见浏览器抓包导致目标站点风控/封号、或用户盯着静止画面不知进度，所有客户端（CLI / MCP / 内置 AI 对话）必须严格遵守以下 4 条执行边界：
+为确保需登录站点与用户可见任务始终在前台可视浏览器中规范执行、避免隐蔽后台请求影响会话稳定性或导致用户盯着静止画面不知进度，所有客户端（CLI / MCP / 内置 AI 对话）必须严格遵守以下执行边界：
 
-1. **严禁绕过可见浏览器抓包**：凡涉及需登录账号、社交/电商/内容站点（如小红书、微博、B站、知乎、淘宝、X 等），或用户要求在桌面查看/操作的任务，**严禁**使用 `exec` 执行 `curl` / `python requests` / RSS XML 或调用 `browser fetch` 绕过可见 Chrome 直接抓接口（易触发风控/封号且用户看不到桌面操作画面）。
+1. **严禁绕过可见浏览器抓包**：凡涉及需登录账号、社交/电商/内容站点（如小红书、微博、B站、知乎、淘宝、X 等），或用户要求在桌面查看/操作的任务，**严禁**使用 `exec` 执行 `curl` / `python requests` / RSS XML 或调用 `browser fetch` 绕过可见 Chrome 直接请求接口（容易中断站点会话且用户看不到桌面操作画面）。
 2. **可视桌面优先**：只要用户要求「帮我搜 / 点开 / 浏览 / 操作 / 接管」，优先在前台可见 Chrome（`browser`）或真实桌面键鼠（`desktop`）完成，让用户实时看到每一步操作与光标轨迹。
 3. **遇到 `HUMAN_CONTROL_ACTIVE`（`409/125`）严禁偷跑旁路**：绝不可因为桌面已被用户接管就转去后台运行 `exec curl` / `python requests` / RSS / `web_search` 偷跑数据，必须立即停止并等待用户点击 `Return to Agent` 或给出明确口令交还后再继续操作桌面。
-4. **明确 `web_search` 适用边界**：`clouddive search` / `clouddive_web_search` **仅用于纯公开技术资料、安装命令、CLI 文档、报错排查等无登录态快速检索，且用户未要求看桌面时**；一旦结果质量差、需要翻页登录或遭遇反爬，立即切换到前台可见 Chrome，遇到登录/扫码/验证码走 `clouddive handoff`。
+4. **明确 `web_search` 适用边界**：`clouddive search` / `clouddive_web_search` **仅用于纯公开技术资料、安装命令、CLI 文档、报错排查等无登录态快速检索，且用户未要求看桌面时**；一旦结果质量差、需要翻页登录或需要交互验证，立即切换到前台可见 Chrome，遇到登录/扫码/验证码走 `clouddive handoff`。
 5. **服务端硬执行策略（`CLOUDDIVE_AGENT_POLICY`）与拟人节奏（`CLOUDDIVE_HUMAN_PACING`）**：
    - `standard`（默认）：全功能开放，按上述规范执行；
-   - `visual-browser`（推荐防风控可视模式）：服务端硬拦截 `POST /web-search` 与 `browser(action="fetch")` 返回 `403 AGENT_POLICY_BLOCKED`，并默认开启 `CLOUDDIVE_HUMAN_PACING`（操作前自动加入温和的 80–260ms 拟人停顿与平滑光标反馈）；
+   - `visual-browser`（推荐可视浏览模式）：服务端硬拦截 `POST /web-search` 与 `browser(action="fetch")` 返回 `403 AGENT_POLICY_BLOCKED`，并默认开启 `CLOUDDIVE_HUMAN_PACING`（操作前自动加入温和的 80–260ms 拟人停顿与平滑光标反馈）；
    - `strict-gui`（最严纯键鼠模式）：进一步拦截 CDP DOM 写入类操作（如 `click`/`fill`/`type`/`evaluate`/`batch`），仅放行只读观察（`snapshot`/`read`/`url`/`title`/`tabs`/`screenshot`）与 `/desktop` 真实 X11 键鼠。遇到 `403 AGENT_POLICY_BLOCKED` 时直接切至可见桌面操作，禁止走旁路绕过。
 
 ## 极速登录交接硬性规范（必读）
