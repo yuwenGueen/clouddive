@@ -144,8 +144,10 @@ try {
   assert.equal(health.ready, true);
   assert.equal(health.idleTimeoutMs, 2600);
 
-  // 1. Unauthenticated /status, /exec, /control/wait, and /viewer/live/providers must return 401
+  // 1. Unauthenticated /status, /control, /runtime/control, /exec, /control/wait, and /viewer/live/providers must return 401
   assert.equal((await fetch(`http://127.0.0.1:${gwPort}/status`)).status, 401);
+  assert.equal((await fetch(`http://127.0.0.1:${gwPort}/control`)).status, 401);
+  assert.equal((await fetch(`http://127.0.0.1:${gwPort}/runtime/control`)).status, 401);
   assert.equal((await fetch(`http://127.0.0.1:${gwPort}/control/wait?until=agent&timeout=500`)).status, 401);
   assert.equal((await fetch(`http://127.0.0.1:${gwPort}/viewer/live/providers`)).status, 401);
   const debugUrl = `http://127.0.0.1:${gwPort}/live/debug`;
@@ -248,6 +250,16 @@ try {
   );
 
   // 3. Switch to user control (pure in-memory ControlHub — zero disk lock files!)
+  const ctrlInitial = await fetch(`http://127.0.0.1:${gwPort}/control`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  assert.equal(ctrlInitial.ok, true);
+  assert.equal(ctrlInitial.control, "agent");
+  assert.equal(ctrlInitial.userControl, false);
+  assert.equal(ctrlInitial.revision, 0);
+  assert.equal(typeof ctrlInitial.autoReturnMs, "number");
+  assert.equal(typeof ctrlInitial.autoReturnEnabled, "boolean");
+
   const take1 = await fetch(`http://127.0.0.1:${gwPort}/control`, {
     method: "POST",
     headers: authHeaders,
@@ -259,6 +271,19 @@ try {
   assert.equal(existsSync(join(stateDir, "control-revision")), false, "Legacy control-revision file must NOT exist");
   assert.equal(existsSync(join(runDir, "control-ro.sock")), true, "Read-only control UDS socket must be active");
 
+  // GET /control & GET /runtime/control read-only aliases reflect user takeover
+  for (const ctrlPath of ["/control", "/runtime/control"]) {
+    const ctrlSnap = await fetch(`http://127.0.0.1:${gwPort}${ctrlPath}`, {
+      headers: { authorization: `Bearer ${apiToken}` },
+    }).then((r) => r.json());
+    assert.equal(ctrlSnap.ok, true);
+    assert.equal(ctrlSnap.control, "user");
+    assert.equal(ctrlSnap.userControl, true);
+    assert.equal(ctrlSnap.revision, 1);
+    assert.equal(ctrlSnap.waitingCount, 0);
+    assert.equal(ctrlSnap.interactiveWaitingCount, 0);
+  }
+
   const timeoutResp = await fetch(`http://127.0.0.1:${gwPort}/control/wait?until=agent&timeout=250`, {
     headers: { authorization: `Bearer ${apiToken}` },
   }).then((r) => r.json());
@@ -267,6 +292,32 @@ try {
   assert.equal(timeoutResp.control, "user");
   assert.equal(timeoutResp.revision, 1);
   assert.ok(timeoutResp.elapsedMs >= 200, `Expected >=200ms timeout, got ${timeoutResp.elapsedMs}`);
+
+  // Legacy plugin compat: timeoutMs fallback works, and timeout takes precedence over timeoutMs
+  const legacyTimeoutStart = Date.now();
+  const legacyTimeoutResp = await fetch(`http://127.0.0.1:${gwPort}/control/wait?until=agent&timeoutMs=220`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  const legacyTimeoutWall = Date.now() - legacyTimeoutStart;
+  assert.equal(legacyTimeoutResp.ok, true);
+  assert.equal(legacyTimeoutResp.matched, false);
+  assert.ok(legacyTimeoutWall < 2000, `timeoutMs fallback should respect 220ms instead of 25s default (got ${legacyTimeoutWall}ms)`);
+
+  const precedenceStart = Date.now();
+  const precedenceResp = await fetch(`http://127.0.0.1:${gwPort}/control/wait?until=agent&timeout=200&timeoutMs=20000`, {
+    headers: { authorization: `Bearer ${apiToken}` },
+  }).then((r) => r.json());
+  const precedenceWall = Date.now() - precedenceStart;
+  assert.equal(precedenceResp.ok, true);
+  assert.equal(precedenceResp.matched, false);
+  assert.ok(precedenceWall < 2000, `timeout must take precedence over timeoutMs (got ${precedenceWall}ms)`);
+
+  assert.equal(
+    (await fetch(`http://127.0.0.1:${gwPort}/control/wait?until=agent&timeoutMs=-5`, {
+      headers: { authorization: `Bearer ${apiToken}` },
+    })).status,
+    400,
+  );
 
   // 4. Hanging GET /control/wait wakes in <300ms when POST /viewer/control returns control to agent
   const waitPromise = fetch(`http://127.0.0.1:${gwPort}/control/wait?until=agent&timeout=10000`, {
@@ -353,6 +404,9 @@ try {
   let prevIdle = 0;
   for (let i = 0; i < 12; i++) {
     await new Promise((r) => setTimeout(r, 350));
+    await fetch(`http://127.0.0.1:${gwPort}/control`, {
+      headers: { authorization: `Bearer ${apiToken}` },
+    });
     await fetch(`http://127.0.0.1:${gwPort}/viewer/live/providers`, {
       headers: { authorization: `Bearer ${apiToken}` },
     });

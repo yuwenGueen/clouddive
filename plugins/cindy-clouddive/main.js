@@ -13842,13 +13842,13 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx, mobile
   let pageInfo = null;
 
   while (Date.now() < deadline) {
-    const sliceMs = Math.min(25000, Math.max(2000, deadline - Date.now()));
+    const sliceMs = Math.floor(Math.min(25000, Math.max(2000, deadline - Date.now())));
     sendProgress(callId, 1, 2, t('等待你在云桌面完成操作并交还控制权…', 'Waiting for you to finish and return control…'));
     try {
       const waitRes = await gatewayApi(
         active.baseUrl,
         'GET',
-        `/control/wait?until=agent&timeoutMs=${sliceMs}`,
+        `/control/wait?until=agent&timeout=${sliceMs}`,
         { timeoutMs: sliceMs + 10000, callId, vaultScope },
       );
       if (waitRes.status === 200 && waitRes.data) {
@@ -13857,6 +13857,10 @@ async function opHandoff(cfg, args = {}, { callId, sessionId, sessionCtx, mobile
           matched = true;
           break;
         }
+      } else if (waitRes.status === 401 || waitRes.status === 403) {
+        break;
+      } else {
+        await sleep(1500);
       }
     } catch {
       await sleep(1500);
@@ -14560,8 +14564,51 @@ async function opManage(cfg, args = {}, { callId, sessionId, sessionCtx } = {}) 
   if (op === 'control') {
     const owner = String(args.owner || 'status').trim().toLowerCase();
     if (owner === 'status') {
-      const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'GET', '/control', { callId, vaultScope }), { sn: reqSn });
-      return res.data;
+      const { res } = await invokeGatewayWithActiveCache(target, callId, (cur) => gatewayApi(cur.baseUrl, 'GET', '/status', { callId, vaultScope }), { sn: reqSn });
+      const raw = res.data && typeof res.data === 'object' ? res.data : {};
+      if (res.status !== 200 || raw.ok === false) {
+        return {
+          ok: false,
+          status: res.status,
+          error: raw.error || t(`查询控制态失败（HTTP ${res.status}）。`, `Failed to query control state (HTTP ${res.status}).`),
+        };
+      }
+      const ctrlObj = raw.control && typeof raw.control === 'object' ? raw.control : null;
+      const control =
+        typeof ctrlObj?.control === 'string'
+          ? ctrlObj.control
+          : typeof raw.control === 'string'
+            ? raw.control
+            : raw.userControl === true
+              ? 'user'
+              : 'agent';
+      const userControl =
+        typeof ctrlObj?.userControl === 'boolean'
+          ? ctrlObj.userControl
+          : typeof raw.userControl === 'boolean'
+            ? raw.userControl
+            : control === 'user';
+      const revision =
+        typeof ctrlObj?.revision === 'number'
+          ? ctrlObj.revision
+          : typeof raw.revision === 'number'
+            ? raw.revision
+            : 0;
+      const autoReturnMs =
+        typeof ctrlObj?.autoReturnMs === 'number'
+          ? ctrlObj.autoReturnMs
+          : typeof raw.autoReturnMs === 'number'
+            ? raw.autoReturnMs
+            : undefined;
+      return {
+        ok: true,
+        control,
+        userControl,
+        revision,
+        ...(autoReturnMs !== undefined ? { autoReturnMs, autoReturnEnabled: autoReturnMs > 0 } : {}),
+        ...(typeof raw.waitingCount === 'number' ? { waitingCount: raw.waitingCount } : {}),
+        ...(typeof raw.interactiveWaitingCount === 'number' ? { interactiveWaitingCount: raw.interactiveWaitingCount } : {}),
+      };
     }
     if (owner !== 'user' && owner !== 'agent') {
       throw new PluginError('INVALID_ARGS', t('owner 只能为 status / user / agent。', 'owner must be status, user, or agent.'));

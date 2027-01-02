@@ -2112,6 +2112,8 @@ function isReadOnlyProbe(req) {
     pathname === "/status" ||
     pathname === "/live/debug" ||
     pathname === "/overlay" ||
+    pathname === "/control" ||
+    pathname === "/runtime/control" ||
     pathname === "/control/wait" ||
     pathname === "/viewer/state" ||
     pathname === "/viewer/events" ||
@@ -6747,7 +6749,12 @@ async function handle(req, res) {
       }
       afterRevision = Number(rawAfter);
     }
-    const rawTimeout = url.searchParams.get("timeout");
+    const rawTimeoutParam = url.searchParams.get("timeout");
+    const rawTimeoutMsParam = url.searchParams.get("timeoutMs");
+    const rawTimeout =
+      rawTimeoutParam !== null && rawTimeoutParam !== ""
+        ? rawTimeoutParam
+        : rawTimeoutMsParam;
     let timeoutMs = DEFAULT_WAIT_TIMEOUT_MS;
     if (rawTimeout !== null && rawTimeout !== "") {
       const parsed = Number(rawTimeout);
@@ -6764,6 +6771,15 @@ async function handle(req, res) {
       return json(res, 200, outcome);
     }
     return;
+  }
+
+  if (req.method === "GET" && (url.pathname === "/control" || url.pathname === "/runtime/control")) {
+    const snap = controlHub.getFullSnapshot();
+    return json(res, 200, {
+      ok: true,
+      ...snap,
+      autoReturnEnabled: snap.autoReturnMs > 0,
+    });
   }
 
   if (req.method === "POST" && (url.pathname === "/control" || url.pathname === "/runtime/control")) {

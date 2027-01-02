@@ -22488,3 +22488,120 @@ test('v0.6.1 Clear Token flow: shared.deleteSecretPair handles 200/204/404 & par
   assert.match(panelJs, /if \(clean === 'github' && !isGhPatSaved\(\)\) return;/);
   assert.match(panelJs, /handleClearToken[\s\S]{0,400}requestTwoStepDeleteConfirm/);
 });
+
+test('gateway control contract: manage(control status) queries GET /status & normalizes control fields, and handoff wait uses timeout= (not timeoutMs=)', async () => {
+  const gatewayRequests = [];
+  let waitPollCount = 0;
+  let statusPayload = {
+    ok: true,
+    ready: true,
+    resolution: '1920x1080',
+    cpus: 4,
+    control: { control: 'user', userControl: true, revision: 7, autoReturnMs: 45000 },
+    autoReturnMs: 45000,
+    autoReturnEnabled: true,
+    waitingCount: 2,
+    interactiveWaitingCount: 1,
+  };
+
+  const h = createBrainHarness({
+    fastTimers: true,
+    kvInitial: {
+      default_backend: 'cnb',
+      default_resolution: '1920x1080',
+      default_cpus: 4,
+      auto_open_on_handoff: false,
+      defaultProfileId: 'desk1',
+      profiles: [{ id: 'desk1', label: 'Desk 1', backend: 'cnb', repo: 'acme/desk1', branch: 'main', port: '18866' }],
+    },
+    fetchHandler: async (req) => {
+      const m = String(req?.method || 'GET').toUpperCase();
+      const u = String(req?.url || '');
+      if (u === 'https://api.cnb.cool/acme/desk1') {
+        return { ok: true, status: 200, body: JSON.stringify({ visibility_level: 'Private', default_branch: 'main' }) };
+      }
+      if (u.startsWith('https://api.cnb.cool/workspace/list')) {
+        return {
+          ok: true,
+          status: 200,
+          body: JSON.stringify({
+            list: [{ sn: 'sn-ctrl-1', status: 'running', slug: 'acme/desk1', branch: 'main', business_id: 'biz-ctrl-1' }],
+          }),
+        };
+      }
+      if (u.startsWith('https://biz-ctrl-1-18866.cnb.run/')) {
+        const relPath = u.slice('https://biz-ctrl-1-18866.cnb.run'.length);
+        gatewayRequests.push({ method: m, path: relPath });
+        if (relPath === '/health' && m === 'GET') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ready: true, chrome: true, viewer: true, runtime: true }) };
+        }
+        if (relPath === '/status' && m === 'GET') {
+          return { ok: true, status: 200, body: JSON.stringify(statusPayload) };
+        }
+        if (relPath === '/control' && m === 'GET') {
+          return { ok: true, status: 404, body: JSON.stringify({ error: 'not found' }) };
+        }
+        if (relPath === '/control' && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, control: 'user', userControl: true, revision: 8 }) };
+        }
+        if (relPath === '/overlay' && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, count: 1, items: [] }) };
+        }
+        if (relPath.startsWith('/overlay?') && m === 'DELETE') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, count: 0, items: [] }) };
+        }
+        if (relPath === '/viewer-ticket' && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, ticket: 'v1.9999999999999.tk', viewerPath: '/viewer/index.html?ticket=v1.9999999999999.tk' }) };
+        }
+        if (relPath.startsWith('/control/wait?') && m === 'GET') {
+          waitPollCount += 1;
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, matched: true, control: 'agent', userControl: false, revision: 8 }) };
+        }
+        if (relPath === '/browser' && m === 'POST') {
+          return { ok: true, status: 200, body: JSON.stringify({ ok: true, result: { url: 'https://example.com', title: 'Example' } }) };
+        }
+      }
+      return { ok: true, status: 404, body: JSON.stringify({ error: 'unhandled mock url: ' + u }) };
+    },
+  });
+
+  // 1. manage(control, status) calls GET /status (never GET /control) and normalizes nested control object
+  const ctrlRes = await h.callTool('clouddive_manage', { profile: 'desk1', operation: 'control', owner: 'status' });
+  assert.equal(ctrlRes.resMsg.ok, true);
+  assert.equal(ctrlRes.resMsg.result.ok, true);
+  assert.equal(ctrlRes.resMsg.result.control, 'user');
+  assert.equal(ctrlRes.resMsg.result.userControl, true);
+  assert.equal(ctrlRes.resMsg.result.revision, 7);
+  assert.equal(ctrlRes.resMsg.result.autoReturnMs, 45000);
+  assert.equal(ctrlRes.resMsg.result.autoReturnEnabled, true);
+  assert.equal(ctrlRes.resMsg.result.waitingCount, 2);
+  assert.equal(ctrlRes.resMsg.result.interactiveWaitingCount, 1);
+  assert.ok(
+    gatewayRequests.some((r) => r.method === 'GET' && r.path === '/status'),
+    'manage(control, status) must query GET /status',
+  );
+  assert.equal(
+    gatewayRequests.some((r) => r.method === 'GET' && r.path === '/control'),
+    false,
+    'manage(control, status) must NOT call GET /control',
+  );
+
+  // 2. handoff(wait: true) calls GET /control/wait?until=agent&timeout=<ms> (never timeoutMs=)
+  const handoffRes = await h.callTool('clouddive_handoff', {
+    profile: 'desk1',
+    wait: true,
+    timeoutSeconds: 10,
+    title: 'Login',
+    message: 'Please sign in',
+  });
+  assert.equal(handoffRes.resMsg.ok, true);
+  assert.equal(handoffRes.resMsg.result.matched, true);
+  assert.equal(handoffRes.resMsg.result.control, 'agent');
+  assert.equal(waitPollCount, 1);
+  const waitCalls = gatewayRequests.filter((r) => r.method === 'GET' && r.path.startsWith('/control/wait?'));
+  assert.equal(waitCalls.length, 1);
+  const waitQuery = new URLSearchParams(waitCalls[0].path.split('?')[1]);
+  assert.equal(waitQuery.get('until'), 'agent');
+  assert.ok(/^\d+$/.test(waitQuery.get('timeout') || ''), `Expected integer timeout query param, got: ${waitCalls[0].path}`);
+  assert.equal(waitQuery.get('timeoutMs'), null, `Must NOT send deprecated timeoutMs query param: ${waitCalls[0].path}`);
+});
