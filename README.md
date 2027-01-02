@@ -124,6 +124,21 @@ Use CloudDive to add an isolated profile named "qa" for project "storefront",
 start its desktop, and open Live Viewer so I can watch it run.
 ```
 
+## Editions
+
+> **Single-host CloudDive (real Chrome, Linux desktop, 18 MCP tools, 5s handoff, idle sleep, and local CLI Playbooks) is MIT open source forever — never paywalled.**
+
+| Capability | Community (MIT) | Self-Hosted Team / Scale | Enterprise / Air-Gapped |
+| --- | --- | --- | --- |
+| **Runtime & Desktop** | Single-host real Chrome, Linux desktop, 18 MCP tools, 5s handoff & idle sleep (free forever) | Multi-host Live Fleet inspection & one-click takeover | Large-scale multi-region or air-gapped deployment |
+| **Playbooks & Automation** | Open `clouddive.playbook.yaml` v1 + local one-shot `clouddive playbook run` | Visual Playbooks, shared template library, scheduling & platform rate-limit queues | Cross-project orchestration, custom egress policies & audit archiving |
+| **Templates & Governance** | Local custom images & declarative `config.env` | Platform default templates & project-level fleet isolation | Custom branded templates & OEM white-labeling |
+| **Auth & Access Control** | Single-host Bearer token & zero-downtime rotation | OIDC SSO, members & project-level permissions | SAML / SCIM, offline `.lic` licensing & fine-grained policies |
+| **Credentials & Approvals** | Single-host isolated storage, 5s Viewer handoff & generic webhook | Zero-Plaintext Vault & Slack/Discord 5s approvals | Enterprise KMS integration & compliance approval workflows |
+| **Audit & Storage** | Local container logs & `/workspace` volume | Team activity logs & centralized management console | S3 / R2 audit archiving & dedicated SLA support |
+
+Compare editions and licensing at [clouddive.app/#pricing](https://clouddive.app/#pricing).
+
 ## Documentation
 
-[Quick Deploy (Portainer / Coolify / Dokploy / CasaOS / 1Panel)](./docs/quick-deploy.md) · [Configuration Reference](./docs/CONFIGURATION.md) · [Backends, Architecture & Security](./docs/advanced-setup.md) · [CLI, MCP Clients & Commands](./docs/reference.md) · [Agent Prompts & Recipes](./docs/agent-recipes.md) · [Voice, Runtime & Troubleshooting](./docs/runtime.md) · [Editor & Agent Plugins](./plugins/README.md) · [MIT License](./LICENSE)
+[Quick Deploy (Portainer / Coolify / Dokploy / CasaOS / 1Panel)](./docs/quick-deploy.md) · [Playbooks (YAML v1 & Local Runner)](./docs/playbooks.md) · [Configuration Reference](./docs/CONFIGURATION.md) · [Backends, Architecture & Security](./docs/advanced-setup.md) · [CLI, MCP Clients & Commands](./docs/reference.md) · [Agent Prompts & Recipes](./docs/agent-recipes.md) · [Voice, Runtime & Troubleshooting](./docs/runtime.md) · [Editor & Agent Plugins](./plugins/README.md) · [MIT License](./LICENSE)

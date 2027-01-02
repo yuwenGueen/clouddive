@@ -99,4 +99,21 @@ docker exec clouddive clouddive-viewer
 启动对应桌面并打开 Viewer。
 ```
 
-[自部署快捷应用指南](docs/quick-deploy.md) · [全量配置参考](docs/CONFIGURATION.md) · [安装与客户端、多 Bot、命令速查](docs/reference.zh-CN.md) · [完整提示词与 Fork](docs/agent-recipes.zh-CN.md) · [后端、架构与安全](docs/advanced-setup.zh-CN.md) · [语音、运行参数与排障](docs/runtime.zh-CN.md) · [Agent Skill](skills/clouddive/SKILL.md) · [MIT](LICENSE)
+## 版本对照（Editions）
+
+> **单机版 CloudDive（真实 Chrome、Linux 桌面、18 MCP 工具、5s 接管、空闲休眠与本地 CLI Playbooks）永久 MIT 开源，永不设付费墙。**
+
+| 能力 | Community (MIT) | Self-Hosted Team / Scale | Enterprise / Air-Gapped |
+| --- | --- | --- | --- |
+| **运行与桌面** | 单机 Chrome/桌面/18 MCP/5s 接管/休眠（永久免费） | 多机 Live Fleet 巡检与一键接管 | 大规模多区域 / 离线隔离部署 |
+| **Playbooks** | 开放 `clouddive.playbook.yaml` v1 + 单次 CLI 运行 | 可视化共享模板库、定时调度与限流队列 | 跨项目编排、自定义出口与审计归档 |
+| **模板治理** | 本地自定义镜像与 `config.env` | 平台默认模板与项目级舰队隔离 | 专属定制模板与 OEM 品牌定制 |
+| **认证权限** | 单机 Bearer Token + 零停机热轮换 | OIDC SSO、成员与项目权限 | SAML/SCIM、离线 `.lic` 与细粒度策略 |
+| **凭证审批** | 单机隔离存储 + 5s 接管 + 通用 Webhook | Zero-Plaintext Vault + Slack/Discord 审批 | 企业密钥管理与合规审批流 |
+| **审计存储** | 本地日志与 `/workspace` 卷 | 团队操作记录与集中管理面板 | S3/R2 审计归档与专属 SLA |
+
+完整版本对比与授权见 [clouddive.app/#pricing](https://clouddive.app/#pricing)。
+
+## 完整文档
+
+[自部署快捷应用指南](docs/quick-deploy.md) · [Playbooks 规范与运行器](docs/playbooks.zh-CN.md) · [全量配置参考](docs/CONFIGURATION.md) · [安装与客户端、多 Bot、命令速查](docs/reference.zh-CN.md) · [完整提示词与 Fork](docs/agent-recipes.zh-CN.md) · [后端、架构与安全](docs/advanced-setup.zh-CN.md) · [语音、运行参数与排障](docs/runtime.zh-CN.md) · [Agent Skill](skills/clouddive/SKILL.md) · [MIT](LICENSE)

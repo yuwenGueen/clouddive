@@ -1,0 +1,40 @@
+version: "1"
+id: social-draft-with-handoff
+name: Social Draft with Mandatory Human Review
+description: Open a compose page, fill draft copy into the editor, and pause immediately for human review and manual publishing — never auto-publishes.
+
+vars:
+  compose_url:
+    required: true
+    description: Compose page URL for your post
+  text:
+    required: true
+    description: Draft post copy to prefill into the editor
+  selector:
+    default: "textarea, [contenteditable='true']"
+    description: CSS selector targeting the draft input element
+
+mount:
+  step_delay_ms: 600
+
+steps:
+  - id: open_compose
+    name: Open compose page
+    action: open_url
+    url: "{{compose_url}}"
+
+  - id: fill_draft
+    name: Fill draft text into editor
+    action: browser
+    operation: fill
+    selector: "{{selector}}"
+    value: "{{text}}"
+
+  - id: review_and_publish
+    name: Hand control to human for final review and publish
+    action: handoff
+    title: Review Draft Before Publishing
+    message: Draft text has been filled. Please review the copy and click Publish yourself when ready.
+    open_viewer: window
+    wait: true
+    timeout: 300

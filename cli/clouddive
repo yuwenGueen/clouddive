@@ -16,8 +16,10 @@ import json
 import os
 from pathlib import Path
 import platform
+import posixpath
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import stat
@@ -15855,6 +15857,1477 @@ def cmd_feedback(cfg, args):
     raise CloudDiveError(f"Failed to create {target['platformLabel']} issue on {repo}: HTTP {status}")
 
 
+# ---------------------------------------------------------------------------
+# Open clouddive.playbook.yaml v1 — zero-dependency YAML loader, validator,
+# and local single-host one-shot runner (`clouddive playbook validate|run`).
+# ---------------------------------------------------------------------------
+
+PLAYBOOK_SCHEMA_VERSION = "1"
+PLAYBOOK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+PLAYBOOK_STEP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PLAYBOOK_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+PLAYBOOK_TEMPLATE_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
+PLAYBOOK_ALLOWED_ACTIONS = (
+    "open_url",
+    "browser",
+    "browser_batch",
+    "desktop",
+    "exec",
+    "handoff",
+    "wait",
+    "extract",
+)
+PLAYBOOK_ENTERPRISE_FIELDS = (
+    "approval_gate",
+    "rate_limit",
+    "fleet_tags",
+    "vault_domains",
+    "run_playbook",
+    "schedule",
+    "cron",
+)
+PLAYBOOK_ENTERPRISE_ACTIONS = ("approval_gate", "run_playbook")
+PLAYBOOK_MAX_STEP_DELAY_MS = 60000
+PLAYBOOK_MAX_WAIT_MS = 300000
+PLAYBOOK_DEFAULT_LOGIN_URL_PATTERNS = (
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/auth",
+    "/oauth",
+    "/sso",
+    "accounts.google.com",
+    "login.",
+)
+PLAYBOOK_UNSAFE_PATH_CHARS_RE = re.compile(r"[\x00\r\n\t*?\[\];&|$`()<>\\\"'~]")
+PLAYBOOK_STEP_META_KEYS = frozenset({"id", "name", "action", "when", *PLAYBOOK_ENTERPRISE_FIELDS})
+PLAYBOOK_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
+def _yaml_strip_comment(text):
+    """Strip an unquoted YAML trailing `# ...` comment from a single line."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "#" and (idx == 0 or text[idx - 1] in (" ", "\t")):
+            return text[:idx].rstrip()
+    return text.rstrip()
+
+
+def _yaml_unescape_double_quoted(inner, lineno):
+    out = []
+    i = 0
+    n = len(inner)
+    simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "/": "/", "0": "\0"}
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            if nxt == "u" and i + 5 < n:
+                hex_part = inner[i + 2 : i + 6]
+                try:
+                    out.append(chr(int(hex_part, 16)))
+                    i += 6
+                    continue
+                except ValueError:
+                    raise CloudDiveError(f"YAML line {lineno}: invalid unicode escape \\u{hex_part}")
+            out.append(nxt)
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _yaml_split_flow_items(inner, lineno):
+    items = []
+    buf = []
+    depth_sq = 0
+    depth_cu = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in inner:
+        if in_double:
+            buf.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+        elif ch == "'":
+            in_single = True
+            buf.append(ch)
+        elif ch == "[":
+            depth_sq += 1
+            buf.append(ch)
+        elif ch == "]":
+            depth_sq -= 1
+            if depth_sq < 0:
+                raise CloudDiveError(f"YAML line {lineno}: unmatched ']'")
+            buf.append(ch)
+        elif ch == "{":
+            depth_cu += 1
+            buf.append(ch)
+        elif ch == "}":
+            depth_cu -= 1
+            if depth_cu < 0:
+                raise CloudDiveError(f"YAML line {lineno}: unmatched '}}'")
+            buf.append(ch)
+        elif ch == "," and depth_sq == 0 and depth_cu == 0:
+            items.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    if in_single or in_double or depth_sq != 0 or depth_cu != 0:
+        raise CloudDiveError(f"YAML line {lineno}: unterminated inline collection or string")
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _yaml_split_mapping_entry(text):
+    """Split a mapping line `key: value` outside quotes and flow brackets, or return None."""
+    in_single = False
+    in_double = False
+    escaped = False
+    depth_sq = 0
+    depth_cu = 0
+    n = len(text)
+    for idx, ch in enumerate(text):
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            continue
+        if ch == '"':
+            in_double = True
+        elif ch == "'":
+            in_single = True
+        elif ch == "[":
+            depth_sq += 1
+        elif ch == "]":
+            depth_sq = max(0, depth_sq - 1)
+        elif ch == "{":
+            depth_cu += 1
+        elif ch == "}":
+            depth_cu = max(0, depth_cu - 1)
+        elif ch == ":" and depth_sq == 0 and depth_cu == 0:
+            if idx + 1 == n or text[idx + 1] in (" ", "\t"):
+                raw_key = text[:idx].strip()
+                raw_val = text[idx + 1 :].strip()
+                if not raw_key:
+                    return None
+                return raw_key, raw_val
+    return None
+
+
+def _yaml_parse_key(raw_key, lineno):
+    if len(raw_key) >= 2 and raw_key[0] == '"' and raw_key[-1] == '"':
+        return _yaml_unescape_double_quoted(raw_key[1:-1], lineno)
+    if len(raw_key) >= 2 and raw_key[0] == "'" and raw_key[-1] == "'":
+        return raw_key[1:-1].replace("''", "'")
+    return raw_key
+
+
+def _yaml_parse_flow(text, lineno):
+    s = text.strip()
+    if s.startswith("["):
+        if not s.endswith("]"):
+            raise CloudDiveError(f"YAML line {lineno}: unterminated inline list")
+        inner = s[1:-1].strip()
+        if not inner:
+            return []
+        return [_yaml_parse_scalar(item, lineno) for item in _yaml_split_flow_items(inner, lineno)]
+    if s.startswith("{"):
+        if not s.endswith("}"):
+            raise CloudDiveError(f"YAML line {lineno}: unterminated inline mapping")
+        inner = s[1:-1].strip()
+        if not inner:
+            return {}
+        out = {}
+        for item in _yaml_split_flow_items(inner, lineno):
+            pair = _yaml_split_mapping_entry(item)
+            if pair is None:
+                raise CloudDiveError(f"YAML line {lineno}: invalid inline mapping entry '{item}'")
+            k = _yaml_parse_key(pair[0], lineno)
+            out[k] = _yaml_parse_scalar(pair[1], lineno)
+        return out
+    raise CloudDiveError(f"YAML line {lineno}: invalid inline collection '{s}'")
+
+
+def _yaml_parse_scalar(text, lineno):
+    s = text.strip()
+    if s == "":
+        return None
+    if s.startswith('"'):
+        if len(s) < 2 or not s.endswith('"'):
+            raise CloudDiveError(f"YAML line {lineno}: unterminated double-quoted string")
+        return _yaml_unescape_double_quoted(s[1:-1], lineno)
+    if s.startswith("'"):
+        if len(s) < 2 or not s.endswith("'"):
+            raise CloudDiveError(f"YAML line {lineno}: unterminated single-quoted string")
+        return s[1:-1].replace("''", "'")
+    if s.startswith("[") or s.startswith("{"):
+        return _yaml_parse_flow(s, lineno)
+    if s in ("null", "Null", "NULL", "~"):
+        return None
+    if s in ("true", "True", "TRUE"):
+        return True
+    if s in ("false", "False", "FALSE"):
+        return False
+    if re.fullmatch(r"[+-]?(?:0|[1-9][0-9]*)", s):
+        return int(s)
+    if re.fullmatch(r"[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", s) or re.fullmatch(
+        r"[+-]?[0-9]+[eE][+-]?[0-9]+", s
+    ):
+        return float(s)
+    return s
+
+
+def _yaml_is_block_scalar_header(val):
+    return bool(re.fullmatch(r"[|>][+-]?[1-9]?|[|>][1-9][+-]?", val.strip()))
+
+
+def _stdlib_yaml_load(raw_text):
+    """Pure-stdlib safe YAML 1.2 subset parser (also accepts JSON)."""
+    if not isinstance(raw_text, str):
+        raise CloudDiveError("Playbook content must be a UTF-8 text string.")
+    stripped_doc = raw_text.lstrip("\ufeff").strip()
+    if not stripped_doc:
+        return None
+    if stripped_doc[0] in ("{", "["):
+        try:
+            return json.loads(stripped_doc)
+        except json.JSONDecodeError:
+            pass
+
+    raw_lines = raw_text.lstrip("\ufeff").splitlines()
+    # Validate indentation tabs only on non-empty lines outside block scalars during parse.
+    tokens = []
+    for lineno, raw_line in enumerate(raw_lines, start=1):
+        leading = len(raw_line) - len(raw_line.lstrip(" \t"))
+        prefix = raw_line[:leading]
+        if "\t" in prefix and raw_line.strip() and not raw_line.lstrip().startswith("#"):
+            raise CloudDiveError(f"YAML line {lineno}: tabs are not allowed for indentation")
+        content = _yaml_strip_comment(raw_line[leading:])
+        tokens.append((lineno, leading, content, raw_line))
+
+    n_lines = len(tokens)
+
+    def next_non_empty(idx):
+        while idx < n_lines:
+            _ln, ind, content, _raw = tokens[idx]
+            if not content:
+                idx += 1
+                continue
+            if ind == 0 and content in ("---", "..."):
+                idx += 1
+                continue
+            return idx
+        return n_lines
+
+    def consume_block_scalar(start_idx, parent_indent, header):
+        style = header[0]
+        chomp = "clip"
+        if "-" in header:
+            chomp = "strip"
+        elif "+" in header:
+            chomp = "keep"
+        explicit_ind_m = re.search(r"[1-9]", header)
+        explicit_ind = int(explicit_ind_m.group(0)) if explicit_ind_m else None
+
+        collected = []
+        idx = start_idx
+        base_indent = parent_indent + explicit_ind if explicit_ind is not None else None
+        while idx < n_lines:
+            _ln, ind, _content, raw_line = tokens[idx]
+            if raw_line.strip() == "":
+                collected.append((None, ""))
+                idx += 1
+                continue
+            if ind <= parent_indent:
+                break
+            if base_indent is None:
+                base_indent = ind
+            if ind < base_indent:
+                break
+            collected.append((ind - base_indent, raw_line[base_indent:]))
+            idx += 1
+
+        # Trim trailing empty lines according to chomp mode.
+        trailing_blanks = 0
+        while collected and collected[-1][0] is None:
+            collected.pop()
+            trailing_blanks += 1
+
+        if style == "|":
+            body = "\n".join(line for _extra, line in collected)
+        else:
+            # Folded scalar `>`: join adjacent non-empty non-more-indented lines with spaces.
+            parts = []
+            prev_plain = False
+            for extra, line in collected:
+                if extra is None:
+                    parts.append("\n")
+                    prev_plain = False
+                elif extra > 0:
+                    if parts and not parts[-1].endswith("\n"):
+                        parts.append("\n")
+                    parts.append(line)
+                    parts.append("\n")
+                    prev_plain = False
+                else:
+                    if prev_plain:
+                        parts.append(" ")
+                    parts.append(line)
+                    prev_plain = True
+            body = "".join(parts).rstrip("\n")
+
+        if not collected:
+            return ("\n" * trailing_blanks if chomp == "keep" else ""), idx
+        if chomp == "strip":
+            return body, idx
+        if chomp == "keep":
+            return body + "\n" + ("\n" * trailing_blanks), idx
+        return body + "\n", idx
+
+    def parse_block(idx, expected_indent=None):
+        idx = next_non_empty(idx)
+        if idx >= n_lines:
+            return None, idx
+        ln, ind, content, _raw = tokens[idx]
+        if expected_indent is not None and ind < expected_indent:
+            return None, idx
+        if content == "-" or content.startswith("- "):
+            return parse_sequence(idx, ind)
+        if _yaml_split_mapping_entry(content) is not None:
+            return parse_mapping(idx, ind)
+        return _yaml_parse_scalar(content, ln), idx + 1
+
+    def parse_sequence(idx, seq_indent):
+        result = []
+        while True:
+            idx = next_non_empty(idx)
+            if idx >= n_lines:
+                break
+            ln, ind, content, _raw = tokens[idx]
+            if ind < seq_indent:
+                break
+            if ind > seq_indent:
+                raise CloudDiveError(f"YAML line {ln}: unexpected indentation in list")
+            if not (content == "-" or content.startswith("- ")):
+                break
+            after_dash = content[1:]
+            extra_spaces = len(after_dash) - len(after_dash.lstrip(" "))
+            rest = after_dash.strip()
+            item_indent = seq_indent + 1 + max(1, extra_spaces)
+            idx += 1
+
+            if not rest:
+                nxt = next_non_empty(idx)
+                if nxt < n_lines and tokens[nxt][1] > seq_indent:
+                    val, idx = parse_block(nxt, tokens[nxt][1])
+                else:
+                    val = None
+                result.append(val)
+                continue
+
+            if _yaml_is_block_scalar_header(rest):
+                val, idx = consume_block_scalar(idx, seq_indent, rest)
+                result.append(val)
+                continue
+
+            if rest == "-" or rest.startswith("- "):
+                # Inline nested list on same line as `- - item`
+                inner_val = _yaml_parse_scalar(rest[1:].strip(), ln) if rest != "-" else None
+                nested = [inner_val]
+                nxt = next_non_empty(idx)
+                if nxt < n_lines and tokens[nxt][1] == item_indent and (
+                    tokens[nxt][2] == "-" or tokens[nxt][2].startswith("- ")
+                ):
+                    more, idx = parse_sequence(nxt, item_indent)
+                    nested.extend(more)
+                result.append(nested)
+                continue
+
+            pair = _yaml_split_mapping_entry(rest)
+            if pair is not None:
+                item_map = {}
+                key = _yaml_parse_key(pair[0], ln)
+                val_str = pair[1]
+                if not val_str:
+                    nxt = next_non_empty(idx)
+                    if nxt < n_lines and (
+                        tokens[nxt][1] > item_indent
+                        or (
+                            tokens[nxt][1] == item_indent
+                            and (tokens[nxt][2] == "-" or tokens[nxt][2].startswith("- "))
+                        )
+                    ):
+                        val, idx = parse_block(nxt, tokens[nxt][1])
+                    else:
+                        val = None
+                elif _yaml_is_block_scalar_header(val_str):
+                    val, idx = consume_block_scalar(idx, item_indent, val_str)
+                else:
+                    val = _yaml_parse_scalar(val_str, ln)
+                item_map[key] = val
+
+                # Consume remaining keys of this mapping at item_indent
+                nxt = next_non_empty(idx)
+                if nxt < n_lines and tokens[nxt][1] == item_indent and not (
+                    tokens[nxt][2] == "-" or tokens[nxt][2].startswith("- ")
+                ):
+                    rest_map, idx = parse_mapping(nxt, item_indent)
+                    item_map.update(rest_map)
+                result.append(item_map)
+                continue
+
+            result.append(_yaml_parse_scalar(rest, ln))
+        return result, idx
+
+    def parse_mapping(idx, map_indent):
+        result = {}
+        while True:
+            idx = next_non_empty(idx)
+            if idx >= n_lines:
+                break
+            ln, ind, content, _raw = tokens[idx]
+            if ind < map_indent:
+                break
+            if ind > map_indent:
+                raise CloudDiveError(f"YAML line {ln}: unexpected indentation in mapping")
+            if content == "-" or content.startswith("- "):
+                break
+            pair = _yaml_split_mapping_entry(content)
+            if pair is None:
+                raise CloudDiveError(f"YAML line {ln}: expected 'key: value' mapping entry, got '{content}'")
+            key = _yaml_parse_key(pair[0], ln)
+            val_str = pair[1]
+            idx += 1
+
+            if not val_str:
+                nxt = next_non_empty(idx)
+                if nxt < n_lines and (
+                    tokens[nxt][1] > map_indent
+                    or (
+                        tokens[nxt][1] == map_indent
+                        and (tokens[nxt][2] == "-" or tokens[nxt][2].startswith("- "))
+                    )
+                ):
+                    val, idx = parse_block(nxt, tokens[nxt][1])
+                else:
+                    val = None
+            elif _yaml_is_block_scalar_header(val_str):
+                val, idx = consume_block_scalar(idx, map_indent, val_str)
+            else:
+                val = _yaml_parse_scalar(val_str, ln)
+            result[key] = val
+        return result, idx
+
+    parsed, end_idx = parse_block(0)
+    leftover = next_non_empty(end_idx)
+    if leftover < n_lines:
+        ln, _ind, content, _raw = tokens[leftover]
+        raise CloudDiveError(f"YAML line {ln}: unexpected trailing content '{content}'")
+    return parsed
+
+
+def _load_playbook_yaml_with_engine(raw_text, *, force_stdlib=False):
+    if not force_stdlib:
+        try:
+            import yaml as _pyyaml  # type: ignore
+        except ImportError:
+            _pyyaml = None
+        if _pyyaml is not None:
+            try:
+                return _pyyaml.safe_load(raw_text), "pyyaml"
+            except Exception as err:
+                raise CloudDiveError(f"Invalid YAML syntax: {err}")
+    return _stdlib_yaml_load(raw_text), "stdlib"
+
+
+def load_playbook_yaml(raw_text, *, force_stdlib=False):
+    data, _engine = _load_playbook_yaml_with_engine(raw_text, force_stdlib=force_stdlib)
+    return data
+
+
+def parse_playbook_var_overrides(raw_pairs):
+    overrides = {}
+    for item in raw_pairs or ():
+        s = str(item)
+        if "=" not in s:
+            raise CloudDiveError(f"Invalid --var '{s}': expected key=value format.")
+        key, val = s.split("=", 1)
+        key = key.strip()
+        if not key or not PLAYBOOK_VAR_NAME_RE.match(key):
+            raise CloudDiveError(f"Invalid --var key '{key}'.")
+        overrides[key] = val
+    return overrides
+
+
+def normalize_playbook_workspace_path(raw_path, *, field_name="path"):
+    """Validate and normalize a container path strictly inside /workspace/ (no traversal, root, or shell metachars)."""
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise CloudDiveError(f"{field_name} must be a non-empty string.")
+    candidate = raw_path.strip()
+    if PLAYBOOK_UNSAFE_PATH_CHARS_RE.search(candidate):
+        raise CloudDiveError(
+            f"Unsafe {field_name} '{candidate}': wildcards, quotes, and shell metacharacters are forbidden."
+        )
+    parts = [p for p in candidate.split("/") if p != ""]
+    if any(p == ".." for p in parts):
+        raise CloudDiveError(f"Unsafe {field_name} '{candidate}': path traversal ('..') is forbidden.")
+    if candidate.startswith("/"):
+        if candidate in ("/", "/workspace", "/workspace/"):
+            raise CloudDiveError(f"Unsafe {field_name} '{candidate}': root and /workspace root cannot be targeted.")
+        if not candidate.startswith("/workspace/"):
+            raise CloudDiveError(f"Unsafe {field_name} '{candidate}': only subpaths inside /workspace/ are allowed.")
+        combined = candidate
+    else:
+        if candidate in (".", "./"):
+            raise CloudDiveError(f"Unsafe {field_name} '{candidate}': /workspace root cannot be targeted.")
+        combined = "/workspace/" + candidate.lstrip("./")
+    norm = posixpath.normpath(combined)
+    norm_parts = [p for p in norm.split("/") if p != ""]
+    if (
+        norm == "/workspace"
+        or not norm.startswith("/workspace/")
+        or any(p == ".." for p in norm_parts)
+    ):
+        raise CloudDiveError(f"Unsafe {field_name} '{candidate}': resolved path '{norm}' escapes /workspace/.")
+    return norm
+
+
+def _describe_enterprise_field(field, scope):
+    if field == "approval_gate":
+        return {
+            "scope": scope,
+            "field": field,
+            "mode": "degraded_to_handoff" if scope.startswith("step:") else "skipped",
+            "message": (
+                f"[{scope}] 'approval_gate' runs as a team approval workflow in Self-Hosted Team / Scale; "
+                "in single-host CLI mode it degrades to manual handoff (for approval_gate steps) or is skipped."
+            ),
+        }
+    descriptions = {
+        "rate_limit": "platform-wide rate-limit queues apply in Self-Hosted Team / Scale; skipped in single-host CLI mode.",
+        "fleet_tags": "multi-host fleet routing applies in Self-Hosted Team / Scale; skipped in single-host CLI mode.",
+        "vault_domains": "Zero-Plaintext Vault credential binding applies in Self-Hosted Team / Scale; skipped in single-host CLI mode.",
+        "run_playbook": "cross-playbook orchestration applies in Self-Hosted Team / Scale; skipped in single-host CLI mode.",
+        "schedule": "background scheduling applies in Self-Hosted Team / Scale; skipped in single-host one-shot CLI mode.",
+        "cron": "cron scheduling applies in Self-Hosted Team / Scale; skipped in single-host one-shot CLI mode.",
+    }
+    return {
+        "scope": scope,
+        "field": field,
+        "mode": "skipped",
+        "message": f"[{scope}] '{field}': {descriptions.get(field, 'skipped in single-host CLI mode.')}",
+    }
+
+
+def _render_playbook_templates(obj, declared_vars, resolved_vars, errors, path, *, skip_keys=()):
+    if isinstance(obj, str):
+        matches = list(PLAYBOOK_TEMPLATE_RE.finditer(obj))
+        if not matches:
+            if "{{" in obj or "}}" in obj:
+                errors.append(f"{path}: malformed or unclosed template placeholder in '{obj}'")
+            return obj
+        # Single full-string placeholder preserves scalar type (int/float/bool) when available.
+        if len(matches) == 1 and matches[0].start() == 0 and matches[0].end() == len(obj):
+            raw_expr = matches[0].group(1).strip()
+            vname = raw_expr[5:] if raw_expr.startswith("vars.") else raw_expr
+            if vname not in declared_vars:
+                errors.append(f"{path}: undeclared template variable '{{{{{raw_expr}}}}}'")
+                return obj
+            val = resolved_vars.get(vname)
+            if val is None:
+                errors.append(f"{path}: unresolved template variable '{{{{{raw_expr}}}}}'")
+                return obj
+            return val
+
+        def _replace(match):
+            raw_expr = match.group(1).strip()
+            vname = raw_expr[5:] if raw_expr.startswith("vars.") else raw_expr
+            if vname not in declared_vars:
+                errors.append(f"{path}: undeclared template variable '{{{{{raw_expr}}}}}'")
+                return match.group(0)
+            val = resolved_vars.get(vname)
+            if val is None:
+                errors.append(f"{path}: unresolved template variable '{{{{{raw_expr}}}}}'")
+                return match.group(0)
+            return str(val)
+
+        rendered = PLAYBOOK_TEMPLATE_RE.sub(_replace, obj)
+        if "{{" in rendered or "}}" in rendered:
+            # Avoid duplicate error when already reported above for missing/undeclared var
+            if not any(e.startswith(f"{path}:") for e in errors):
+                errors.append(f"{path}: malformed or unresolved template placeholder in '{rendered}'")
+        return rendered
+    if isinstance(obj, list):
+        return [
+            _render_playbook_templates(item, declared_vars, resolved_vars, errors, f"{path}[{idx}]")
+            for idx, item in enumerate(obj)
+        ]
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in skip_keys:
+                out[k] = v
+            else:
+                out[k] = _render_playbook_templates(v, declared_vars, resolved_vars, errors, f"{path}.{k}")
+        return out
+    return obj
+
+
+def _validate_when_expr(expr, declared_vars, prior_step_ids, errors, path):
+    if isinstance(expr, bool):
+        return
+    if not isinstance(expr, str) or not expr.strip():
+        errors.append(f"{path}: 'when' must be a non-empty expression string or boolean.")
+        return
+    s = expr.strip()
+    if s.startswith("!"):
+        s = s[1:].strip()
+    elif s.lower().startswith("not "):
+        s = s[4:].strip()
+    for op in ("==", "!="):
+        if op in s:
+            lhs, _rhs = s.split(op, 1)
+            s = lhs.strip()
+            break
+    if s in ("true", "false", "True", "False"):
+        return
+    if s.startswith("vars."):
+        vname = s[5:].split(".", 1)[0]
+        if vname not in declared_vars:
+            errors.append(f"{path}: 'when' references undeclared variable '{vname}'.")
+        return
+    if s.startswith("steps."):
+        parts = s.split(".")
+        if len(parts) < 3 or not parts[1]:
+            errors.append(f"{path}: 'when' steps reference must be 'steps.<step_id>.<field>', got '{expr}'.")
+            return
+        if parts[1] not in prior_step_ids:
+            errors.append(f"{path}: 'when' references unknown or later step id '{parts[1]}'.")
+        return
+    if s in declared_vars:
+        return
+    errors.append(
+        f"{path}: unsupported 'when' reference '{expr}' (use 'vars.<name>', 'steps.<prior_step_id>.<field>', or a declared var name)."
+    )
+
+
+def _eval_when_expr(expr, vars_map, step_results):
+    if isinstance(expr, bool):
+        return expr
+    s = str(expr or "").strip()
+    if not s:
+        return True
+    negate = False
+    if s.startswith("!"):
+        negate = True
+        s = s[1:].strip()
+    elif s.lower().startswith("not "):
+        negate = True
+        s = s[4:].strip()
+
+    cmp_op = None
+    rhs_raw = None
+    for op in ("==", "!="):
+        if op in s:
+            lhs_raw, rhs_raw = s.split(op, 1)
+            s = lhs_raw.strip()
+            rhs_raw = rhs_raw.strip()
+            cmp_op = op
+            break
+
+    def _resolve_ref(ref):
+        if ref in ("true", "True"):
+            return True
+        if ref in ("false", "False"):
+            return False
+        if ref.startswith("vars."):
+            return vars_map.get(ref[5:])
+        if ref.startswith("steps."):
+            parts = ref.split(".")
+            cur = step_results.get(parts[1])
+            for key in parts[2:]:
+                if isinstance(cur, dict):
+                    cur = cur.get(key)
+                else:
+                    return None
+            return cur
+        return vars_map.get(ref)
+
+    lhs_val = _resolve_ref(s)
+    if cmp_op is not None:
+        rhs_val = _yaml_parse_scalar(rhs_raw, 0)
+        matched = (lhs_val == rhs_val) or (str(lhs_val) == str(rhs_val) and lhs_val is not None and rhs_val is not None)
+        res = matched if cmp_op == "==" else not matched
+    else:
+        if isinstance(lhs_val, str):
+            res = lhs_val.strip().lower() not in ("", "0", "false", "no", "null", "none")
+        else:
+            res = bool(lhs_val)
+    return (not res) if negate else res
+
+
+def _coerce_positive_int(val, *, field_name, errors, minimum=1, maximum=None):
+    if isinstance(val, bool):
+        errors.append(f"{field_name} must be an integer, got boolean.")
+        return None
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        errors.append(f"{field_name} must be an integer, got {val!r}.")
+        return None
+    if num < minimum:
+        errors.append(f"{field_name} must be >= {minimum}, got {num}.")
+        return None
+    if maximum is not None and num > maximum:
+        errors.append(f"{field_name} must be <= {maximum}, got {num}.")
+        return None
+    return num
+
+
+def op_playbook_validate(playbook_path, *, cli_vars=None, force_stdlib=False):
+    """Load, validate, render variables, and normalize a clouddive.playbook.yaml v1 document."""
+    src = Path(playbook_path).expanduser()
+    if not src.is_file():
+        raise CloudDiveError(f"Playbook file not found: {src}")
+    raw_text = src.read_text(encoding="utf-8")
+    doc, yaml_engine = _load_playbook_yaml_with_engine(raw_text, force_stdlib=force_stdlib)
+
+    errors = []
+    warnings = []
+    enterprise_fields = []
+
+    if not isinstance(doc, dict):
+        return {
+            "ok": False,
+            "file": str(src),
+            "yamlEngine": yaml_engine,
+            "errors": ["Playbook root document must be a YAML mapping/object."],
+            "warnings": [],
+            "enterpriseFields": [],
+        }
+
+    # Version check
+    raw_version = doc.get("version")
+    if isinstance(raw_version, bool) or str(raw_version) != PLAYBOOK_SCHEMA_VERSION:
+        errors.append(f"Top-level 'version' must be '{PLAYBOOK_SCHEMA_VERSION}' (got {raw_version!r}).")
+
+    # Identity fields
+    pb_id = doc.get("id")
+    if not isinstance(pb_id, str) or not PLAYBOOK_ID_RE.match(pb_id):
+        errors.append(
+            f"Top-level 'id' must be a lowercase slug matching {PLAYBOOK_ID_RE.pattern} (got {pb_id!r})."
+        )
+    pb_name = doc.get("name")
+    if not isinstance(pb_name, str) or not pb_name.strip():
+        errors.append("Top-level 'name' must be a non-empty string.")
+    pb_desc = doc.get("description", "")
+    if pb_desc is None:
+        pb_desc = ""
+    elif not isinstance(pb_desc, str):
+        errors.append("Top-level 'description' must be a string.")
+
+    # Detect top-level enterprise governance fields (forward-compatible warning, never hard error)
+    for ekey in PLAYBOOK_ENTERPRISE_FIELDS:
+        if ekey in doc and doc[ekey] is not None:
+            info = _describe_enterprise_field(ekey, "top")
+            enterprise_fields.append(info)
+            warnings.append(info["message"])
+
+    # Vars parsing & CLI overrides
+    raw_vars = doc.get("vars")
+    declared_vars = {}
+    resolved_vars = {}
+    cli_overrides = dict(cli_vars or {})
+
+    if raw_vars is not None and not isinstance(raw_vars, dict):
+        errors.append("Top-level 'vars' must be a mapping.")
+        raw_vars = {}
+    for vname, vspec in (raw_vars or {}).items():
+        if not isinstance(vname, str) or not PLAYBOOK_VAR_NAME_RE.match(vname):
+            errors.append(f"Invalid variable name '{vname}' in vars.")
+            continue
+        if isinstance(vspec, dict):
+            has_default = "default" in vspec and vspec.get("default") is not None
+            default_val = vspec.get("default") if has_default else None
+            required = bool(vspec.get("required", False))
+            desc = str(vspec.get("description") or "")
+        else:
+            has_default = vspec is not None
+            default_val = vspec
+            required = False
+            desc = ""
+        declared_vars[vname] = {"required": required, "default": default_val, "description": desc}
+        if vname in cli_overrides:
+            resolved_vars[vname] = cli_overrides[vname]
+        elif has_default:
+            resolved_vars[vname] = default_val
+        else:
+            resolved_vars[vname] = None
+            if required:
+                errors.append(f"Missing required variable '{vname}' (pass --var {vname}=<value>).")
+
+    for extra_k in cli_overrides:
+        if extra_k not in declared_vars:
+            warnings.append(f"CLI --var '{extra_k}' is not declared in playbook vars and will not resolve undeclared placeholders.")
+
+    # Mount section
+    raw_mount = doc.get("mount")
+    mount_cfg = {"step_delay_ms": 0, "packages": []}
+    if raw_mount is not None:
+        if not isinstance(raw_mount, dict):
+            errors.append("Top-level 'mount' must be a mapping.")
+        else:
+            rendered_mount = _render_playbook_templates(raw_mount, declared_vars, resolved_vars, errors, "mount")
+            if "step_delay_ms" in rendered_mount and rendered_mount["step_delay_ms"] is not None:
+                delay = _coerce_positive_int(
+                    rendered_mount["step_delay_ms"],
+                    field_name="mount.step_delay_ms",
+                    errors=errors,
+                    minimum=0,
+                    maximum=PLAYBOOK_MAX_STEP_DELAY_MS,
+                )
+                if delay is not None:
+                    mount_cfg["step_delay_ms"] = delay
+            if "packages" in rendered_mount and rendered_mount["packages"] is not None:
+                pkgs = rendered_mount["packages"]
+                if not isinstance(pkgs, list) or not all(isinstance(p, str) and p.strip() for p in pkgs):
+                    errors.append("mount.packages must be a list of non-empty strings.")
+                else:
+                    mount_cfg["packages"] = [p.strip() for p in pkgs]
+
+    # Steps validation & template rendering
+    raw_steps = doc.get("steps")
+    normalized_steps = []
+    seen_step_ids = set()
+    prior_step_ids = set()
+
+    if not isinstance(raw_steps, list) or len(raw_steps) == 0:
+        errors.append("Top-level 'steps' must be a non-empty list.")
+        raw_steps = []
+
+    for idx, raw_step in enumerate(raw_steps, start=1):
+        spath = f"steps[{idx - 1}]"
+        if not isinstance(raw_step, dict):
+            errors.append(f"{spath}: each step must be a mapping.")
+            continue
+        step_id = raw_step.get("id")
+        if step_id is None or (isinstance(step_id, str) and not step_id.strip()):
+            step_id = f"step-{idx}"
+        elif not isinstance(step_id, str) or not PLAYBOOK_STEP_ID_RE.match(step_id):
+            errors.append(f"{spath}.id: invalid step id {step_id!r}.")
+            step_id = f"step-{idx}"
+        if step_id in seen_step_ids:
+            errors.append(f"{spath}.id: duplicate step id '{step_id}'.")
+        seen_step_ids.add(step_id)
+
+        # Render templates on all fields except `when` and enterprise governance metadata
+        step = _render_playbook_templates(
+            raw_step,
+            declared_vars,
+            resolved_vars,
+            errors,
+            spath,
+            skip_keys=("when", *PLAYBOOK_ENTERPRISE_FIELDS),
+        )
+        action = step.get("action")
+        if not isinstance(action, str) or not action.strip():
+            errors.append(f"{spath}.action: must be a non-empty string.")
+            prior_step_ids.add(step_id)
+            continue
+        action = action.strip()
+        step_name = str(step.get("name") or step_id)
+
+        # Validate optional `when` condition
+        when_expr = step.get("when")
+        if when_expr is not None:
+            _validate_when_expr(when_expr, declared_vars, prior_step_ids, errors, f"{spath}.when")
+
+        # Record step-level enterprise fields without failing validation
+        step_ent_keys = []
+        for ekey in PLAYBOOK_ENTERPRISE_FIELDS:
+            if ekey in raw_step and raw_step[ekey] is not None:
+                info = _describe_enterprise_field(ekey, f"step:{step_id}")
+                enterprise_fields.append(info)
+                warnings.append(info["message"])
+                step_ent_keys.append(ekey)
+
+        norm_step = {
+            "id": step_id,
+            "name": step_name,
+            "action": action,
+            "when": when_expr,
+            "params": {},
+            "enterpriseFields": step_ent_keys,
+        }
+
+        if action in PLAYBOOK_ENTERPRISE_ACTIONS:
+            if action not in step_ent_keys:
+                info = _describe_enterprise_field(action, f"step:{step_id}")
+                enterprise_fields.append(info)
+                warnings.append(info["message"])
+                norm_step["enterpriseFields"].append(action)
+            norm_step["degraded"] = "handoff" if action == "approval_gate" else "skipped"
+            norm_step["params"] = {k: v for k, v in step.items() if k not in PLAYBOOK_STEP_META_KEYS}
+        elif action not in PLAYBOOK_ALLOWED_ACTIONS:
+            errors.append(
+                f"{spath}.action: unsupported action '{action}' (allowed: {', '.join(PLAYBOOK_ALLOWED_ACTIONS)})."
+            )
+        elif action == "open_url":
+            url = step.get("url")
+            if not isinstance(url, str) or not url.strip():
+                errors.append(f"{spath}: open_url requires a non-empty 'url'.")
+            else:
+                norm_step["params"] = {
+                    "url": url.strip(),
+                    **({} if step.get("wait_until") is None else {"wait_until": str(step["wait_until"])}),
+                    **({} if step.get("new_tab") is None else {"new_tab": bool(step["new_tab"])}),
+                }
+        elif action == "browser":
+            op = step.get("operation") or step.get("browser_action")
+            if not isinstance(op, str) or not op.strip():
+                errors.append(f"{spath}: browser step requires 'operation' (or 'browser_action').")
+            else:
+                payload = {"action": op.strip()}
+                if isinstance(step.get("params"), dict):
+                    payload.update(step["params"])
+                for k, v in step.items():
+                    if k not in PLAYBOOK_STEP_META_KEYS and k not in ("operation", "browser_action", "params"):
+                        payload[k] = v
+                norm_step["params"] = payload
+        elif action == "browser_batch":
+            batch_steps = step.get("steps") if isinstance(step.get("steps"), list) else step.get("actions")
+            if not isinstance(batch_steps, list) or len(batch_steps) == 0:
+                errors.append(f"{spath}: browser_batch requires a non-empty 'steps' (or 'actions') list.")
+            else:
+                payload = {"action": "batch", "steps": batch_steps}
+                for k, v in step.items():
+                    if k not in PLAYBOOK_STEP_META_KEYS and k not in ("steps", "actions"):
+                        payload[k] = v
+                norm_step["params"] = payload
+        elif action == "desktop":
+            op = step.get("operation") or step.get("desktop_action")
+            if not isinstance(op, str) or not op.strip():
+                errors.append(f"{spath}: desktop step requires 'operation' (or 'desktop_action').")
+            else:
+                payload = {"action": op.strip()}
+                if isinstance(step.get("params"), dict):
+                    payload.update(step["params"])
+                for k, v in step.items():
+                    if k not in PLAYBOOK_STEP_META_KEYS and k not in ("operation", "desktop_action", "params"):
+                        payload[k] = v
+                norm_step["params"] = payload
+        elif action == "exec":
+            cmd_str = step.get("command")
+            if not isinstance(cmd_str, str) or not cmd_str.strip():
+                errors.append(f"{spath}: exec step requires a non-empty 'command'.")
+            else:
+                cwd = str(step.get("cwd") or "/workspace")
+                timeout_ms = 120000
+                if step.get("timeout_ms") is not None:
+                    coerced = _coerce_positive_int(
+                        step.get("timeout_ms"),
+                        field_name=f"{spath}.timeout_ms",
+                        errors=errors,
+                        minimum=1000,
+                        maximum=600000,
+                    )
+                    if coerced is not None:
+                        timeout_ms = coerced
+                norm_step["params"] = {"command": cmd_str.strip(), "cwd": cwd, "timeout_ms": timeout_ms}
+        elif action == "handoff":
+            open_viewer = step.get("open_viewer", "none")
+            if isinstance(open_viewer, bool):
+                open_mode = "window" if open_viewer else "none"
+            else:
+                open_mode = str(open_viewer or "none").strip().lower()
+                if open_mode not in ("none", "window", "orca-tab"):
+                    errors.append(f"{spath}.open_viewer: must be boolean or one of none, window, orca-tab.")
+                    open_mode = "none"
+            timeout_sec = 300
+            if step.get("timeout") is not None:
+                coerced = _coerce_positive_int(
+                    step.get("timeout"),
+                    field_name=f"{spath}.timeout",
+                    errors=errors,
+                    minimum=1,
+                    maximum=3600,
+                )
+                if coerced is not None:
+                    timeout_sec = coerced
+            norm_step["params"] = {
+                "message": str(step.get("message") or ""),
+                "title": str(step.get("title") or ""),
+                "url": str(step.get("url") or "") or None,
+                "open_mode": open_mode,
+                "wait": bool(step.get("wait", True)),
+                "timeout": timeout_sec,
+            }
+        elif action == "wait":
+            raw_ms = step.get("ms") if step.get("ms") is not None else step.get("duration_ms")
+            ms_val = _coerce_positive_int(
+                raw_ms,
+                field_name=f"{spath}.ms",
+                errors=errors,
+                minimum=0,
+                maximum=PLAYBOOK_MAX_WAIT_MS,
+            )
+            norm_step["params"] = {"ms": ms_val if ms_val is not None else 0}
+        elif action == "extract":
+            max_chars = 4000
+            if step.get("max_chars") is not None:
+                coerced = _coerce_positive_int(
+                    step.get("max_chars"),
+                    field_name=f"{spath}.max_chars",
+                    errors=errors,
+                    minimum=1,
+                    maximum=200000,
+                )
+                if coerced is not None:
+                    max_chars = coerced
+            save_to = None
+            if step.get("save_to") is not None and str(step.get("save_to")).strip():
+                try:
+                    save_to = normalize_playbook_workspace_path(str(step["save_to"]), field_name=f"{spath}.save_to")
+                except CloudDiveError as err:
+                    errors.append(str(err))
+            screenshot_to = None
+            if step.get("screenshot_to") is not None and str(step.get("screenshot_to")).strip():
+                try:
+                    screenshot_to = normalize_playbook_workspace_path(
+                        str(step["screenshot_to"]), field_name=f"{spath}.screenshot_to"
+                    )
+                except CloudDiveError as err:
+                    errors.append(str(err))
+            login_patterns = step.get("login_url_patterns")
+            if login_patterns is not None:
+                if not isinstance(login_patterns, list) or not all(isinstance(p, str) and p.strip() for p in login_patterns):
+                    errors.append(f"{spath}.login_url_patterns must be a list of non-empty strings.")
+                    login_patterns = list(PLAYBOOK_DEFAULT_LOGIN_URL_PATTERNS)
+                else:
+                    login_patterns = [p.strip() for p in login_patterns]
+            else:
+                login_patterns = list(PLAYBOOK_DEFAULT_LOGIN_URL_PATTERNS)
+            norm_step["params"] = {
+                "max_chars": max_chars,
+                "screenshot": bool(step.get("screenshot", False)),
+                "save_to": save_to,
+                "screenshot_to": screenshot_to,
+                "detect_login_redirect": bool(step.get("detect_login_redirect", False) or ("login_url_patterns" in step)),
+                "login_url_patterns": login_patterns,
+            }
+
+        normalized_steps.append(norm_step)
+        prior_step_ids.add(step_id)
+
+    # Unmount section (strict workspace-only cleanup path check)
+    raw_unmount = doc.get("unmount")
+    cleanup_paths = []
+    if raw_unmount is not None:
+        if not isinstance(raw_unmount, dict):
+            errors.append("Top-level 'unmount' must be a mapping.")
+        else:
+            rendered_unmount = _render_playbook_templates(raw_unmount, declared_vars, resolved_vars, errors, "unmount")
+            raw_paths = rendered_unmount.get("cleanup_paths")
+            if raw_paths is not None:
+                if not isinstance(raw_paths, list):
+                    errors.append("unmount.cleanup_paths must be a list of paths inside /workspace/.")
+                else:
+                    for idx, rp in enumerate(raw_paths):
+                        try:
+                            cleanup_paths.append(
+                                normalize_playbook_workspace_path(rp, field_name=f"unmount.cleanup_paths[{idx}]")
+                            )
+                        except CloudDiveError as err:
+                            errors.append(str(err))
+
+    return {
+        "ok": len(errors) == 0,
+        "file": str(src),
+        "yamlEngine": yaml_engine,
+        "playbook": {
+            "version": PLAYBOOK_SCHEMA_VERSION,
+            "id": pb_id if isinstance(pb_id, str) else "",
+            "name": pb_name.strip() if isinstance(pb_name, str) else "",
+            "description": pb_desc if isinstance(pb_desc, str) else "",
+        },
+        "vars": resolved_vars,
+        "mount": mount_cfg,
+        "steps": normalized_steps,
+        "unmount": {"cleanup_paths": cleanup_paths},
+        "warnings": warnings,
+        "enterpriseFields": enterprise_fields,
+        "errors": errors,
+    }
+
+
+def _playbook_extract_text_and_meta(raw_data):
+    res_obj = raw_data.get("result", raw_data) if isinstance(raw_data, dict) else {}
+    if not isinstance(res_obj, dict):
+        res_obj = {}
+    url = str(res_obj.get("url") or raw_data.get("url") or "") if isinstance(raw_data, dict) else ""
+    title = str(res_obj.get("title") or raw_data.get("title") or "") if isinstance(raw_data, dict) else ""
+    text = res_obj.get("text")
+    if text is None:
+        text = res_obj.get("content")
+    if text is None:
+        text = res_obj.get("excerpt")
+    if text is None:
+        text = ""
+    return url, title, str(text)
+
+
+def op_playbook_run(
+    cfg,
+    playbook_path,
+    *,
+    cli_vars=None,
+    dry_run=False,
+    timeout_override=None,
+    log_stderr=False,
+    force_stdlib=False,
+):
+    """Validate and execute a clouddive.playbook.yaml v1 once on a single host with try/finally cleanup."""
+    plan = op_playbook_validate(playbook_path, cli_vars=cli_vars, force_stdlib=force_stdlib)
+    if not plan["ok"]:
+        raise CloudDiveError(
+            "Playbook validation failed:\n  - " + "\n  - ".join(plan["errors"]),
+            details=plan,
+        )
+
+    if dry_run:
+        return {
+            **plan,
+            "dryRun": True,
+            "executed": False,
+            "cleanupPreview": list(plan["unmount"]["cleanup_paths"]),
+        }
+
+    require_config(cfg)
+    active = resolve_active(cfg)
+    started = time.monotonic()
+    step_delay_ms = int(plan["mount"].get("step_delay_ms") or 0)
+    cleanup_paths = list(plan["unmount"].get("cleanup_paths") or [])
+    step_results = {}
+    executed_steps = []
+    cleanup_info = {"paths": cleanup_paths, "executed": False, "ok": True, "error": None}
+    run_error = None
+
+    try:
+        steps = plan["steps"]
+        for idx, step in enumerate(steps):
+            step_id = step["id"]
+            action = step["action"]
+            when_expr = step.get("when")
+
+            if when_expr is not None and not _eval_when_expr(when_expr, plan["vars"], step_results):
+                entry = {"id": step_id, "name": step["name"], "action": action, "status": "skipped_condition"}
+                executed_steps.append(entry)
+                step_results[step_id] = entry
+                continue
+
+            if action == "run_playbook":
+                entry = {
+                    "id": step_id,
+                    "name": step["name"],
+                    "action": action,
+                    "status": "skipped_enterprise",
+                    "note": "run_playbook is skipped in single-host CLI mode (available in Self-Hosted Team / Scale).",
+                }
+                executed_steps.append(entry)
+                step_results[step_id] = entry
+                continue
+
+            params = step["params"]
+            step_started = time.monotonic()
+
+            if action == "approval_gate":
+                out = op_handoff(
+                    cfg,
+                    message=str(params.get("message") or f"Approval required for step '{step['name']}'."),
+                    title=str(params.get("title") or "Approval Required"),
+                    open_mode="window" if params.get("open_viewer") else "none",
+                    timeout=int(timeout_override or params.get("timeout") or 300),
+                    wait=bool(params.get("wait", True)),
+                    log_stderr=log_stderr,
+                )
+                step_out = {"degradedFrom": "approval_gate", "result": out}
+            elif action == "open_url":
+                payload = {"action": "open", "url": params["url"]}
+                if "wait_until" in params:
+                    payload["wait_until"] = params["wait_until"]
+                if "new_tab" in params:
+                    payload["new_tab"] = params["new_tab"]
+                out = op_browser(cfg, payload, active=active)
+                url, title, _text = _playbook_extract_text_and_meta(out)
+                step_out = {"url": url or params["url"], "title": title, "result": out}
+            elif action == "browser":
+                out = op_browser(cfg, dict(params), active=active)
+                step_out = {"result": out}
+            elif action == "browser_batch":
+                out = op_browser(cfg, dict(params), active=active)
+                step_out = {"result": out}
+            elif action == "desktop":
+                out = op_desktop(cfg, dict(params), active=active)
+                step_out = {"result": out}
+            elif action == "exec":
+                eff_timeout = int(timeout_override) if timeout_override is not None else max(1, int(params["timeout_ms"] // 1000))
+                out = op_exec(cfg, command=params["command"], cwd=params["cwd"], timeout=eff_timeout, active=active)
+                rc = int(out.get("exitCode", 0)) if isinstance(out, dict) else 0
+                if rc != 0:
+                    raise CloudDiveError(
+                        f"Playbook step '{step_id}' exec failed (exitCode={rc}): {str(out.get('stderr') or out.get('stdout') or '')[:300]}"
+                    )
+                step_out = {"exitCode": rc, "stdout": out.get("stdout", ""), "stderr": out.get("stderr", ""), "result": out}
+            elif action == "handoff":
+                eff_timeout = int(timeout_override) if timeout_override is not None else int(params["timeout"])
+                out = op_handoff(
+                    cfg,
+                    url=params.get("url"),
+                    message=params.get("message") or None,
+                    title=params.get("title") or None,
+                    open_mode=params.get("open_mode") or "none",
+                    timeout=eff_timeout,
+                    wait=bool(params.get("wait", True)),
+                    log_stderr=log_stderr,
+                )
+                step_out = {
+                    "matched": bool(out.get("matched")),
+                    "viewerUrl": out.get("viewerUrl", ""),
+                    "result": out,
+                }
+            elif action == "wait":
+                ms = int(params.get("ms") or 0)
+                if ms > 0:
+                    time.sleep(ms / 1000.0)
+                step_out = {"sleptMs": ms}
+            elif action == "extract":
+                read_out = op_browser(cfg, {"action": "read", "max_chars": int(params["max_chars"])}, active=active)
+                cur_url, cur_title, text = _playbook_extract_text_and_meta(read_out)
+                max_chars = int(params["max_chars"])
+                excerpt = text[:max_chars]
+
+                remote_shot = None
+                shot_saved_to = None
+                if params.get("screenshot"):
+                    shot_out = op_browser(cfg, {"action": "screenshot"}, active=active)
+                    shot_res = shot_out.get("result", shot_out) if isinstance(shot_out, dict) else {}
+                    if isinstance(shot_res, dict):
+                        remote_shot = shot_res.get("screenshot")
+
+                save_to = params.get("save_to")
+                screenshot_to = params.get("screenshot_to")
+                saved_to = None
+
+                if save_to and posixpath.splitext(save_to)[1].lower() in PLAYBOOK_IMAGE_EXTENSIONS:
+                    screenshot_to = screenshot_to or save_to
+                    save_to = None
+
+                if screenshot_to and remote_shot:
+                    parent_dir = posixpath.dirname(screenshot_to)
+                    copy_cmd = f"mkdir -p -- {shlex.quote(parent_dir)} && cp -- {shlex.quote(str(remote_shot))} {shlex.quote(screenshot_to)}"
+                    op_exec(cfg, command=copy_cmd, cwd="/workspace", timeout=30, active=active)
+                    shot_saved_to = screenshot_to
+
+                redirected = False
+                matched_pattern = None
+                if params.get("detect_login_redirect"):
+                    low_url = cur_url.lower()
+                    for pat in params.get("login_url_patterns") or ():
+                        if pat.lower() in low_url:
+                            redirected = True
+                            matched_pattern = pat
+                            break
+
+                summary_obj = {
+                    "url": cur_url,
+                    "title": cur_title,
+                    "text": excerpt,
+                    "textLength": len(excerpt),
+                    "screenshot": remote_shot,
+                    "screenshotSavedTo": shot_saved_to,
+                    "redirected_to_login": redirected,
+                    "logged_in": not redirected,
+                    "matched_login_pattern": matched_pattern,
+                }
+                if save_to:
+                    parent_dir = posixpath.dirname(save_to)
+                    if save_to.endswith(".json"):
+                        payload_bytes = json.dumps(summary_obj, ensure_ascii=False, indent=2).encode("utf-8")
+                    else:
+                        payload_bytes = (f"# {cur_title}\nURL: {cur_url}\n\n{excerpt}\n").encode("utf-8")
+                    b64 = base64.b64encode(payload_bytes).decode("ascii")
+                    write_cmd = (
+                        f"mkdir -p -- {shlex.quote(parent_dir)} && "
+                        f"printf %s {shlex.quote(b64)} | base64 -d > {shlex.quote(save_to)}"
+                    )
+                    op_exec(cfg, command=write_cmd, cwd="/workspace", timeout=30, active=active)
+                    saved_to = save_to
+
+                step_out = {**summary_obj, "savedTo": saved_to}
+            else:
+                raise CloudDiveError(f"Unsupported playbook action '{action}' in step '{step_id}'.")
+
+            entry = {
+                "id": step_id,
+                "name": step["name"],
+                "action": action,
+                "status": "ok",
+                "elapsedMs": round((time.monotonic() - step_started) * 1000),
+                **step_out,
+            }
+            executed_steps.append(entry)
+            step_results[step_id] = entry
+
+            if step_delay_ms > 0 and idx < len(steps) - 1:
+                time.sleep(step_delay_ms / 1000.0)
+    except BaseException as exc:
+        run_error = exc
+        raise
+    finally:
+        if cleanup_paths:
+            cleanup_info["executed"] = True
+            rm_cmd = "rm -rf -- " + " ".join(shlex.quote(p) for p in cleanup_paths)
+            try:
+                res = op_exec(cfg, command=rm_cmd, cwd="/workspace", timeout=30, active=active)
+                rc = int(res.get("exitCode", 0)) if isinstance(res, dict) else 0
+                if rc != 0:
+                    cleanup_info["ok"] = False
+                    cleanup_info["error"] = f"cleanup rm exited with {rc}"
+            except Exception as cleanup_exc:
+                cleanup_info["ok"] = False
+                cleanup_info["error"] = str(cleanup_exc)
+                if run_error is None:
+                    raise CloudDiveError(f"Playbook unmount cleanup failed: {cleanup_exc}")
+
+    return {
+        "ok": True,
+        "dryRun": False,
+        "executed": True,
+        "file": plan["file"],
+        "yamlEngine": plan["yamlEngine"],
+        "playbook": plan["playbook"],
+        "vars": plan["vars"],
+        "steps": executed_steps,
+        "cleanup": cleanup_info,
+        "warnings": plan["warnings"],
+        "enterpriseFields": plan["enterpriseFields"],
+        "elapsedMs": round((time.monotonic() - started) * 1000),
+    }
+
+
+def cmd_playbook(cfg, args):
+    cli_vars = parse_playbook_var_overrides(getattr(args, "vars", None))
+    subcmd = getattr(args, "playbook_cmd", "")
+    if subcmd == "validate":
+        res = op_playbook_validate(args.file, cli_vars=cli_vars)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            pb = res.get("playbook") or {}
+            status_label = "VALID" if res["ok"] else "INVALID"
+            print(
+                f"Playbook {status_label}: {pb.get('id') or '(unknown)'} — {pb.get('name') or '(unnamed)'} "
+                f"(v{pb.get('version', '?')}, {len(res.get('steps') or [])} step(s), parser={res.get('yamlEngine')})"
+            )
+            if res.get("unmount", {}).get("cleanup_paths"):
+                print(f"  Cleanup paths: {', '.join(res['unmount']['cleanup_paths'])}")
+            for w in res.get("warnings") or ():
+                print(f"  WARNING: {w}")
+            for e in res.get("errors") or ():
+                print(f"  ERROR: {e}", file=sys.stderr)
+        if not res["ok"]:
+            sys.exit(1)
+        return
+
+    if subcmd == "run":
+        if args.dry_run:
+            res = op_playbook_run(cfg, args.file, cli_vars=cli_vars, dry_run=True)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                pb = res["playbook"]
+                print(f"Dry-run plan: {pb['id']} — {pb['name']} (v{pb['version']})")
+                for idx, st in enumerate(res["steps"], start=1):
+                    when_txt = f" [when: {st['when']}]" if st.get("when") is not None else ""
+                    deg_txt = f" [single-host: {st['degraded']}]" if st.get("degraded") else ""
+                    print(f"  {idx}. {st['id']} ({st['action']}){when_txt}{deg_txt}")
+                if res["cleanupPreview"]:
+                    print(f"  Unmount cleanup (try/finally): {', '.join(res['cleanupPreview'])}")
+                for w in res.get("warnings") or ():
+                    print(f"  WARNING: {w}")
+            return
+
+        res = op_playbook_run(
+            cfg,
+            args.file,
+            cli_vars=cli_vars,
+            dry_run=False,
+            timeout_override=getattr(args, "timeout", None),
+            log_stderr=not args.json,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            pb = res["playbook"]
+            print(f"Playbook completed: {pb['id']} ({len(res['steps'])} step(s), {res['elapsedMs']}ms)")
+            for st in res["steps"]:
+                print(f"  - {st['id']} [{st['action']}]: {st['status']}")
+            if res["cleanup"]["paths"]:
+                print(f"  Cleanup: {'ok' if res['cleanup']['ok'] else res['cleanup']['error']} ({len(res['cleanup']['paths'])} path(s))")
+            for w in res.get("warnings") or ():
+                print(f"  WARNING: {w}")
+        return
+
+    raise CloudDiveError(f"Unknown playbook subcommand: {subcmd}")
+
+
 def cmd_mcp(cfg, _args):
     run_mcp_stdio(cfg)
 
@@ -16530,6 +18003,54 @@ def build_parser():
     p_fb.add_argument("--json", action="store_true")
     p_fb.set_defaults(func=cmd_feedback)
 
+    p_pb = sub.add_parser(
+        "playbook",
+        help="Validate or run a local single-host clouddive.playbook.yaml v1 workflow",
+    )
+    pb_sub = p_pb.add_subparsers(dest="playbook_cmd", required=True)
+
+    p_pb_val = pb_sub.add_parser(
+        "validate",
+        help="Validate a clouddive.playbook.yaml v1 file, resolve variables, and inspect compatibility warnings",
+    )
+    p_pb_val.add_argument("file", help="Path to a .playbook.yaml file")
+    p_pb_val.add_argument(
+        "--var",
+        dest="vars",
+        action="append",
+        default=[],
+        help="Variable value override in key=value format (repeatable)",
+    )
+    p_pb_val.add_argument("--json", action="store_true")
+    p_pb_val.set_defaults(func=cmd_playbook)
+
+    p_pb_run = pb_sub.add_parser(
+        "run",
+        help="Run a clouddive.playbook.yaml v1 file once on a single CloudDive host",
+    )
+    add_profile_args(p_pb_run)
+    p_pb_run.add_argument("file", help="Path to a .playbook.yaml file")
+    p_pb_run.add_argument(
+        "--var",
+        dest="vars",
+        action="append",
+        default=[],
+        help="Variable value override in key=value format (repeatable)",
+    )
+    p_pb_run.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Resolve variables and preview steps and unmount cleanup paths without calling the gateway",
+    )
+    p_pb_run.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help="Override default timeout (seconds) for exec and handoff steps",
+    )
+    p_pb_run.add_argument("--json", action="store_true")
+    p_pb_run.set_defaults(func=cmd_playbook)
+
     p_mcp = sub.add_parser("mcp", help="Run standard JSON-RPC 2.0 stdio MCP server")
     add_profile_args(p_mcp)
     p_mcp.set_defaults(func=cmd_mcp)
@@ -16545,11 +18066,15 @@ def main():
     project_override = getattr(args, "project", None)
     profile_override = getattr(args, "profile", None)
     mode_override = getattr(args, "bot_mode", None)
+    offline_cmd = args.cmd == "setup" or (
+        args.cmd == "playbook"
+        and (getattr(args, "playbook_cmd", "") == "validate" or getattr(args, "dry_run", False))
+    )
     cfg = None
     try:
         cfg = load_config(
             env=({**os.environ, "CLOUDDIVE_DISABLE_GIT_CREDENTIAL": "1", "CLOUDDIVE_DISABLE_GH_CLI": "1"}
-                 if args.cmd == "setup" else None),
+                 if offline_cmd else None),
             repo_override=repo_override,
             backend_override=backend_override,
             profile_override=profile_override,
@@ -16560,8 +18085,9 @@ def main():
     except CloudDiveError as err:
         preserve_paste = isinstance(err.details, dict) and bool(err.details.get("needsSecretsPaste"))
         safe_err = _scrub_url_userinfo_in_text(str(err)) if preserve_paste else _scrub_sensitive_text(str(err), cfg)
-        if getattr(args, "json", False) and preserve_paste:
-            payload = {"ok": False, "error": safe_err, **err.details}
+        if getattr(args, "json", False) and (preserve_paste or args.cmd == "playbook"):
+            extra = err.details if isinstance(err.details, dict) else {}
+            payload = {"ok": False, "error": safe_err, **extra}
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         print(f"ERROR: {safe_err}", file=sys.stderr)
         sys.exit(err.exit_code)

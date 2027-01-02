@@ -1,0 +1,41 @@
+version: "1"
+id: session-health-check
+name: Session Health Check with Handoff
+description: Open a workspace dashboard URL, check whether the browser was redirected to a sign-in page, and pause for a 5-second human handoff if login is needed.
+
+vars:
+  url:
+    required: true
+    description: Authenticated dashboard URL to verify
+
+mount:
+  step_delay_ms: 500
+
+steps:
+  - id: open_dashboard
+    name: Open target dashboard
+    action: open_url
+    url: "{{url}}"
+
+  - id: check_session
+    name: Inspect current page for login redirect
+    action: extract
+    max_chars: 1500
+    detect_login_redirect: true
+    login_url_patterns:
+      - /login
+      - /signin
+      - /sign-in
+      - /auth
+      - /oauth
+      - /sso
+
+  - id: human_login
+    name: Pause for manual sign-in if session expired
+    action: handoff
+    when: steps.check_session.redirected_to_login
+    title: Sign-In Required
+    message: Session redirected to a sign-in page. Please sign in inside Live Viewer, then click Done · Return to Agent.
+    open_viewer: window
+    wait: true
+    timeout: 300

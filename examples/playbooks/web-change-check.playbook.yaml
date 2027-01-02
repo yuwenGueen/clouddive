@@ -1,0 +1,34 @@
+version: "1"
+id: web-change-check
+name: Web Page Change Check
+description: Open a target webpage, extract a text summary and screenshot into /workspace/tmp, and clean temporary files on exit.
+
+vars:
+  url:
+    required: true
+    description: Target webpage URL to inspect
+  max_chars:
+    default: 4000
+    description: Maximum number of text characters to capture
+
+mount:
+  step_delay_ms: 800
+
+steps:
+  - id: open_page
+    name: Open target webpage
+    action: open_url
+    url: "{{url}}"
+
+  - id: capture_summary
+    name: Extract text summary and screenshot
+    action: extract
+    max_chars: "{{max_chars}}"
+    screenshot: true
+    save_to: /workspace/tmp/web-change-check.json
+    screenshot_to: /workspace/tmp/web-change-check.png
+
+unmount:
+  cleanup_paths:
+    - /workspace/tmp/web-change-check.json
+    - /workspace/tmp/web-change-check.png
