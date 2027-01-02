@@ -38,7 +38,7 @@ docker exec clouddive clouddive-rotate-token
 | `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`, `google`, `bing`, `duckduckgo` |
 | `CLOUDDIVE_VIEWER_LANG` | `auto` (browser) | `en` / `zh` (initial Viewer UI language; never overrides manual toggle) |
 
-For Docker Compose management (`./docker/deploy.sh up`), remote HTTPS via [`docker/Caddyfile.example`](docker/Caddyfile.example), or full customizable parameters & end-to-end locale sync, see the [Configuration Reference](docs/CONFIGURATION.md) and [advanced setup](docs/advanced-setup.md).
+For Docker Compose management (`./docker/deploy.sh up`), remote HTTPS via [`docker/Caddyfile.example`](docker/Caddyfile.example), webhook notifications, or full customizable parameters & end-to-end locale sync, see the [Configuration Reference](docs/CONFIGURATION.md) and [advanced setup](docs/advanced-setup.md).
 
 ## Connect CLI & MCP (Standalone Docker or GitHub Codespaces)
 

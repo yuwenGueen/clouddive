@@ -3641,23 +3641,56 @@ def _redact_proxy_url(raw):
         return "[redacted-invalid-proxy]"
 
 
+def _redact_webhook_url(raw):
+    val = str(raw or "").strip()
+    if not val:
+        return None
+    try:
+        u = urllib.parse.urlparse(val)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return "[redacted-invalid-url]"
+        host = u.hostname
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{u.port}" if u.port else ""
+        return f"{u.scheme}://{host}{port}/***"
+    except Exception:
+        return "[redacted-invalid-url]"
+
+
 def _redact_effective_config(raw_cfg):
     if not isinstance(raw_cfg, dict):
         return None
     out = {}
     for k, entry in raw_cfg.items():
         lk = str(k).lower()
+        if lk == "notifysecret":
+            if isinstance(entry, dict):
+                configured = bool(entry.get("configured")) if "configured" in entry else (entry.get("value") not in (None, "", False))
+                out[k] = {
+                    "value": "[REDACTED]" if configured else None,
+                    "configured": configured,
+                    "source": str(entry.get("source") or "default"),
+                }
+            else:
+                configured = bool(entry)
+                out[k] = {"value": "[REDACTED]" if configured else None, "configured": configured, "source": "default"}
+            continue
         if any(tok in lk for tok in ("token", "secret", "password", "apikey", "api_key", "archive_key")):
             continue
         if isinstance(entry, dict) and "value" in entry:
             val = entry.get("value")
             if lk == "proxy" and isinstance(val, str) and val:
                 val = _redact_proxy_url(val)
+            elif lk == "notifywebhook" and isinstance(val, str) and val:
+                val = _redact_webhook_url(val)
             out[k] = {"value": val, "source": str(entry.get("source") or "default")}
         else:
             val = entry
             if lk == "proxy" and isinstance(val, str) and val:
                 val = _redact_proxy_url(val)
+            elif lk == "notifywebhook" and isinstance(val, str) and val:
+                val = _redact_webhook_url(val)
             out[k] = val
     return out
 

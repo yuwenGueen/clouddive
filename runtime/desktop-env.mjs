@@ -56,6 +56,17 @@ export const MIN_AUTO_RETURN_MS = 5_000;
 export const MAX_AUTO_RETURN_MS = 3_600_000;
 export const DEFAULT_HOST = "0.0.0.0";
 export const DEFAULT_PORT = 18866;
+export const VALID_NOTIFY_EVENTS = Object.freeze(["handoff", "done", "error", "control", "sleep", "wake"]);
+const VALID_NOTIFY_EVENT_SET = new Set(VALID_NOTIFY_EVENTS);
+export const DEFAULT_NOTIFY_EVENTS = Object.freeze(["handoff", "done", "error"]);
+export const DEFAULT_NOTIFY_TIMEOUT_MS = 5_000;
+export const MIN_NOTIFY_TIMEOUT_MS = 1_000;
+export const MAX_NOTIFY_TIMEOUT_MS = 15_000;
+export const MAX_NOTIFY_WEBHOOK_URL_LENGTH = 2048;
+export const MAX_NOTIFY_SECRET_LENGTH = 512;
+const ALLOWED_NOTIFY_WEBHOOK_SCHEMES = new Set(["http:", "https:"]);
+const FORBIDDEN_NOTIFY_WEBHOOK_CHARS_RE = /[\x00-\x1f\x7f\s'"`<>\\]/;
+const NOTIFY_SECRET_CONTROL_RE = /[\x00-\x1f\x7f]/;
 export const VALID_PROFILES = Object.freeze(["standard", "lite"]);
 export const VALID_MACHINE_TIERS = Object.freeze(["micro", "lite", "standard", "performance"]);
 export const VALID_AGENT_POLICIES = Object.freeze(["standard", "visual-browser", "strict-gui"]);
@@ -1553,6 +1564,187 @@ export function parsePortSetting(raw, fallback = DEFAULT_PORT) {
   };
 }
 
+export function redactNotifyWebhookUrl(raw) {
+  const val = String(raw ?? "").trim();
+  if (!val) return null;
+  try {
+    const u = new URL(val);
+    if (!ALLOWED_NOTIFY_WEBHOOK_SCHEMES.has(u.protocol) || !u.hostname) {
+      return "[redacted-invalid-url]";
+    }
+    return `${u.protocol}//${u.host}/***`;
+  } catch {
+    return "[redacted-invalid-url]";
+  }
+}
+
+export function parseNotifyWebhookUrl(raw) {
+  const val = String(raw ?? "").trim();
+  if (!val) {
+    return {
+      url: "",
+      configured: false,
+      redacted: null,
+      valid: true,
+      warning: null,
+    };
+  }
+  const invalid = (reason) => ({
+    url: "",
+    configured: false,
+    redacted: null,
+    valid: false,
+    warning: `Invalid CLOUDDIVE_NOTIFY_WEBHOOK (${reason}); webhook notifications disabled.`,
+  });
+  if (val.length > MAX_NOTIFY_WEBHOOK_URL_LENGTH) {
+    return invalid(`exceeds ${MAX_NOTIFY_WEBHOOK_URL_LENGTH} chars`);
+  }
+  if (val.startsWith("-") || FORBIDDEN_NOTIFY_WEBHOOK_CHARS_RE.test(val)) {
+    return invalid("contains forbidden characters or whitespace");
+  }
+  let parsed;
+  try {
+    parsed = new URL(val);
+  } catch {
+    return invalid("malformed URL");
+  }
+  if (!ALLOWED_NOTIFY_WEBHOOK_SCHEMES.has(parsed.protocol)) {
+    return invalid("only http:// and https:// schemes are allowed");
+  }
+  if (!parsed.hostname) {
+    return invalid("missing hostname");
+  }
+  return {
+    url: val,
+    configured: true,
+    redacted: redactNotifyWebhookUrl(val),
+    valid: true,
+    warning: null,
+  };
+}
+
+export function parseNotifyEvents(raw) {
+  if (raw === undefined || raw === null) {
+    return {
+      events: [...DEFAULT_NOTIFY_EVENTS],
+      mode: "default",
+      valid: true,
+      warning: null,
+    };
+  }
+  const text = Array.isArray(raw)
+    ? raw.map((x) => String(x ?? "").trim()).filter(Boolean).join(",")
+    : String(raw).trim();
+  if (!text) {
+    return {
+      events: [...DEFAULT_NOTIFY_EVENTS],
+      mode: "default",
+      valid: true,
+      warning: null,
+    };
+  }
+  const lower = text.toLowerCase();
+  if (lower === "off" || lower === "none" || lower === "0" || lower === "false") {
+    return {
+      events: [],
+      mode: "off",
+      valid: true,
+      warning: null,
+    };
+  }
+  if (lower === "all" || lower === "*") {
+    return {
+      events: [...VALID_NOTIFY_EVENTS],
+      mode: "all",
+      valid: true,
+      warning: null,
+    };
+  }
+  const events = [];
+  const seen = new Set();
+  const invalid = [];
+  for (const part of lower.split(",")) {
+    const item = part.trim();
+    if (!item) continue;
+    if (item === "all" || item === "*") {
+      for (const ev of VALID_NOTIFY_EVENTS) {
+        if (!seen.has(ev)) {
+          seen.add(ev);
+          events.push(ev);
+        }
+      }
+      continue;
+    }
+    if (VALID_NOTIFY_EVENT_SET.has(item)) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        events.push(item);
+      }
+      continue;
+    }
+    invalid.push(item.slice(0, 32));
+  }
+  if (events.length === 0 && invalid.length > 0) {
+    return {
+      events: [...DEFAULT_NOTIFY_EVENTS],
+      mode: "default",
+      valid: false,
+      warning: `Invalid CLOUDDIVE_NOTIFY_EVENTS value (valid: ${VALID_NOTIFY_EVENTS.join(", ")}, all, off); defaulting to ${DEFAULT_NOTIFY_EVENTS.join(",")}.`,
+    };
+  }
+  return {
+    events,
+    mode: events.length === VALID_NOTIFY_EVENTS.length ? "all" : "custom",
+    valid: invalid.length === 0,
+    warning:
+      invalid.length > 0
+        ? `Ignored unknown event(s) in CLOUDDIVE_NOTIFY_EVENTS: ${invalid.slice(0, 5).join(", ")}.`
+        : null,
+  };
+}
+
+export function parseNotifySecret(raw) {
+  if (raw === undefined || raw === null) {
+    return { secret: "", configured: false, valid: true, warning: null };
+  }
+  const val = String(raw).trim();
+  if (!val) {
+    return { secret: "", configured: false, valid: true, warning: null };
+  }
+  if (val.length > MAX_NOTIFY_SECRET_LENGTH || NOTIFY_SECRET_CONTROL_RE.test(val)) {
+    return {
+      secret: "",
+      configured: false,
+      valid: false,
+      warning: `Invalid CLOUDDIVE_NOTIFY_SECRET (must not contain control characters or exceed ${MAX_NOTIFY_SECRET_LENGTH} chars); webhook signing disabled.`,
+    };
+  }
+  return {
+    secret: val,
+    configured: true,
+    valid: true,
+    warning: null,
+  };
+}
+
+export function parseNotifyTimeoutMs(raw) {
+  if (raw === undefined || raw === null || raw === false) {
+    return { timeoutMs: DEFAULT_NOTIFY_TIMEOUT_MS, valid: true, warning: null };
+  }
+  if (typeof raw === "string" && raw.trim() === "") {
+    return { timeoutMs: DEFAULT_NOTIFY_TIMEOUT_MS, valid: true, warning: null };
+  }
+  const parsed = parseDurationMs(raw);
+  if (parsed !== null && parsed >= MIN_NOTIFY_TIMEOUT_MS && parsed <= MAX_NOTIFY_TIMEOUT_MS) {
+    return { timeoutMs: parsed, valid: true, warning: null };
+  }
+  return {
+    timeoutMs: DEFAULT_NOTIFY_TIMEOUT_MS,
+    valid: false,
+    warning: `Invalid CLOUDDIVE_NOTIFY_TIMEOUT_MS value (expected ${MIN_NOTIFY_TIMEOUT_MS}..${MAX_NOTIFY_TIMEOUT_MS} ms); defaulting to ${DEFAULT_NOTIFY_TIMEOUT_MS}.`,
+  };
+}
+
 export function deriveViewerLangFromDesktopLang(raw) {
   const s = String(raw ?? "").trim().toLowerCase().replace(/_/g, "-");
   if (!s || s === "auto" || s === "c" || s === "c.utf-8" || s === "posix" || s === "posix.utf-8") {
@@ -1795,6 +1987,10 @@ export function resolveDesktopEnv(env = process.env) {
   const autoReturnInfo = parseAutoReturnSetting(src.CLOUDDIVE_AUTO_RETURN_MS, DEFAULT_AUTO_RETURN_MS);
   const hostInfo = parseHostSetting(src.CLOUDDIVE_HOST, DEFAULT_HOST);
   const portInfo = parsePortSetting(src.CLOUDDIVE_PORT, DEFAULT_PORT);
+  const notifyWebhookInfo = parseNotifyWebhookUrl(src.CLOUDDIVE_NOTIFY_WEBHOOK);
+  const notifyEventsInfo = parseNotifyEvents(src.CLOUDDIVE_NOTIFY_EVENTS);
+  const notifySecretInfo = parseNotifySecret(src.CLOUDDIVE_NOTIFY_SECRET);
+  const notifyTimeoutInfo = parseNotifyTimeoutMs(src.CLOUDDIVE_NOTIFY_TIMEOUT_MS);
 
   const warnings = [...privilegeSpec.warnings];
   for (const item of [
@@ -1824,6 +2020,10 @@ export function resolveDesktopEnv(env = process.env) {
     autoReturnInfo,
     hostInfo,
     portInfo,
+    notifyWebhookInfo,
+    notifyEventsInfo,
+    notifySecretInfo,
+    notifyTimeoutInfo,
   ]) {
     if (item.warning) warnings.push(item.warning);
   }
@@ -1947,6 +2147,11 @@ export function resolveDesktopEnv(env = process.env) {
     startUrlConfigured: startUrlInfo.startUrlConfigured,
     startUrlRedacted: startUrlInfo.startUrlRedacted,
     chromeExtraArgs: chromeExtraArgsInfo.args,
+    notifyWebhookConfigured: notifyWebhookInfo.configured,
+    notifyWebhookRedacted: notifyWebhookInfo.redacted,
+    notifyEvents: notifyEventsInfo.events,
+    notifySecretConfigured: notifySecretInfo.configured,
+    notifyTimeoutMs: notifyTimeoutInfo.timeoutMs,
     configFileKeys: [...configFileKeys],
     runtimeOverrideKeys: [...runtimeOverrideKeys],
     warnings,
@@ -2174,6 +2379,23 @@ export function buildEffectiveConfig(
       value: Boolean(resolved.hideDock),
       source: sourceFor(["CLOUDDIVE_HIDE_DOCK"], { allowAuto: true }),
     },
+    notifyWebhook: {
+      value: resolved.notifyWebhookRedacted || null,
+      source: sourceFor(["CLOUDDIVE_NOTIFY_WEBHOOK"], { allowAuto: true }),
+    },
+    notifyEvents: {
+      value: [...(resolved.notifyEvents || DEFAULT_NOTIFY_EVENTS)],
+      source: sourceFor(["CLOUDDIVE_NOTIFY_EVENTS"], { allowAuto: true }),
+    },
+    notifySecret: {
+      value: resolved.notifySecretConfigured ? "[REDACTED]" : null,
+      configured: Boolean(resolved.notifySecretConfigured),
+      source: sourceFor(["CLOUDDIVE_NOTIFY_SECRET"], { allowAuto: true }),
+    },
+    notifyTimeoutMs: {
+      value: Number(resolved.notifyTimeoutMs) || DEFAULT_NOTIFY_TIMEOUT_MS,
+      source: sourceFor(["CLOUDDIVE_NOTIFY_TIMEOUT_MS"], { allowAuto: true }),
+    },
   };
 }
 
@@ -2226,6 +2448,11 @@ export function toPublicDesktopEnvMeta(resolved, fallbackLang = "C.UTF-8") {
     ticketTtlMs: Number(resolved.ticketTtlMs) || DEFAULT_TICKET_TTL_MS,
     humanPacingMinMs: Number(resolved.humanPacingMinMs) ?? DEFAULT_HUMAN_PACING_MIN_MS,
     humanPacingMaxMs: Number(resolved.humanPacingMaxMs) ?? DEFAULT_HUMAN_PACING_MAX_MS,
+    notifyWebhookConfigured: Boolean(resolved.notifyWebhookConfigured),
+    notifyWebhookRedacted: resolved.notifyWebhookRedacted || null,
+    notifyEvents: [...(resolved.notifyEvents || DEFAULT_NOTIFY_EVENTS)],
+    notifySecretConfigured: Boolean(resolved.notifySecretConfigured),
+    notifyTimeoutMs: Number(resolved.notifyTimeoutMs) || DEFAULT_NOTIFY_TIMEOUT_MS,
   };
 }
 

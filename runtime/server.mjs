@@ -70,6 +70,7 @@ import { createFeedbackController } from "./feedback.mjs";
 import { containsSensitiveOrSecret, formatChatToolErrorLog, normalizeTrustedTimeoutMs, redactText } from "./live-debug.mjs";
 import { createLiveEngine } from "./live-engine.mjs";
 import { runBatchGuardHook } from "./live-tasks.mjs";
+import { createNotifyWebhook } from "./notify-webhook.mjs";
 import { isFavicon, serveFavicon } from "./favicon.mjs";
 import {
   createLiveConfigManager,
@@ -640,6 +641,22 @@ let overlaySeq = 0;
 // In-memory control & lifecycle state machine
 const controlHub = createControlHub();
 const automationClient = createAutomationClient({ socketPath: AUTOMATION_SOCK, defaultTimeoutMs: 120_000 });
+const notifyWebhook = createNotifyWebhook({
+  env: process.env,
+  version: BUILD_INFO.version,
+  getBackend: () => detectRuntimeBackend(process.env),
+  getHost: () => {
+    const pub = String(process.env.CLOUDDIVE_PUBLIC_URL || resolvePublicBaseUrl(process.env) || "").trim();
+    if (pub) {
+      try {
+        const u = new URL(pub);
+        if (u.host) return u.host;
+      } catch {}
+    }
+    return "";
+  },
+  getSecretValues: () => getAllRuntimeSecrets(),
+});
 
 function json(res, status, body, extraHeaders = {}) {
   const data = JSON.stringify(body);
@@ -1621,6 +1638,18 @@ controlHub.on("control", (payload) => {
   lastControl = payload.control;
   if (returned) syncControlToDaemon(payload);
   broadcastViewerEvent("control", payload);
+  if (payload.previousOwner !== undefined && payload.control !== payload.previousOwner) {
+    notifyWebhook.emit("control", {
+      control: payload.control,
+      previousOwner: payload.previousOwner,
+      revision: payload.revision,
+      reason:
+        payload.reason ||
+        (payload.autoReturned ? "auto_return" : payload.autoTakeover ? "auto_takeover" : "control_change"),
+      autoTakeover: Boolean(payload.autoTakeover),
+      autoReturned: Boolean(payload.autoReturned),
+    });
+  }
   if (!returned) return;
 
   // Manual warnings can be unrelated to ownership. Preserve them and all non-callouts.
@@ -2408,10 +2437,12 @@ async function sleepDesktop({ reason = "idle" } = {}) {
       // Activity arrived while stopping; mark sleeping so next demand wake restarts cleanly.
       desktopSleeping = true;
       broadcastViewerEvent("desktop_state", { desktopSleeping: true, reason });
+      notifyWebhook.emit("sleep", { desktopSleeping: true, reason });
       return { ok: true, desktopSleeping: true, alreadySleeping: false, reason };
     }
     desktopSleeping = true;
     broadcastViewerEvent("desktop_state", { desktopSleeping: true, reason });
+    notifyWebhook.emit("sleep", { desktopSleeping: true, reason });
     console.log(`[clouddive] desktop put to sleep (reason=${reason}, sleepThresholdMs=${DESKTOP_SLEEP_MS}).`);
     return { ok: true, desktopSleeping: true, alreadySleeping: false, reason };
   })().finally(() => {
@@ -2448,6 +2479,7 @@ async function wakeDesktop({ reason = "demand", forceStart = false } = {}) {
     controlHub.touchActivity();
     broadcastViewerEvent("desktop_state", { desktopSleeping: false, reason });
     if (wasSleeping) {
+      notifyWebhook.emit("wake", { desktopSleeping: false, woke: true, reason });
       console.log(`[clouddive] desktop woken on demand (reason=${reason}).`);
     }
     return { ok: true, desktopSleeping: false, woke: wasSleeping, alreadyAwake: !wasSleeping, reason };
@@ -2812,6 +2844,13 @@ function getAllRuntimeSecrets() {
   try {
     if (typeof liveConfigManager?.getSecretValues === "function") {
       for (const s of liveConfigManager.getSecretValues() || []) {
+        if (typeof s === "string" && s.length >= 4) out.add(s);
+      }
+    }
+  } catch {}
+  try {
+    if (typeof notifyWebhook?.getSecretValues === "function") {
+      for (const s of notifyWebhook.getSecretValues() || []) {
         if (typeof s === "string" && s.length >= 4) out.add(s);
       }
     }
@@ -6207,9 +6246,44 @@ async function handle(req, res) {
         .trim()
         .slice(0, 180);
 
+    const chatStartedAt = Date.now();
+    let chatHandoffNotified = false;
     const writeSse = (eventName, payload, meta = null) => {
       if (eventName === "error") {
         console.error(`[clouddive-chat] error: ${sanitizeChatLog(payload?.message || "unknown")}`);
+        notifyWebhook.emit("error", {
+          durationMs: Math.max(0, Date.now() - chatStartedAt),
+          reason: "chat_error",
+          error: payload?.message || "Chat execution failed.",
+        });
+      } else if (eventName === "handoff") {
+        chatHandoffNotified = true;
+        notifyWebhook.emit("handoff", {
+          reason: payload?.externalHandoffWaiting ? "external_handoff_waiting" : "chat_handoff",
+          message: payload?.message || "",
+          toolName: payload?.toolName || "",
+          action: payload?.action || "",
+          externalHandoffWaiting: Boolean(payload?.externalHandoffWaiting),
+        });
+      } else if (eventName === "done") {
+        if (payload?.awaitingReturn && !chatHandoffNotified) {
+          chatHandoffNotified = true;
+          notifyWebhook.emit("handoff", {
+            reason: "chat_awaiting_return",
+            message: "Waiting for human action and Return to Agent.",
+            revision: payload?.awaitingReturnRevision,
+          });
+        }
+        notifyWebhook.emit("done", {
+          durationMs: Math.max(0, Date.now() - chatStartedAt),
+          stepsCount: Number(payload?.toolCallsCount) || 0,
+          iterations: Number(payload?.iterations) || 0,
+          reason: payload?.reason || "stop",
+          aborted: Boolean(payload?.aborted),
+          abortReason: payload?.abortReason || undefined,
+          handoff: Boolean(payload?.handoff),
+          awaitingReturn: Boolean(payload?.awaitingReturn),
+        });
       } else if (eventName === "tool_result" && payload && !payload.ok && !payload.handoff) {
         const secrets = getAllRuntimeSecrets();
         console.error(
@@ -6760,6 +6834,19 @@ async function handle(req, res) {
     return handleLiveTestRequest(req, res);
   }
 
+  if (req.method === "POST" && url.pathname === "/notify/test") {
+    let body = {};
+    try {
+      body = await readJson(req, 4096);
+    } catch (err) {
+      return json(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+    const out = await notifyWebhook.sendTest(
+      typeof body?.message === "string" && body.message.trim() ? { message: body.message } : {},
+    );
+    return json(res, 200, out, { "cache-control": "no-store" });
+  }
+
   if (req.method === "GET" && url.pathname === "/chat/history") {
     const pendingReturn = chatAgent.getPendingReturn?.() || null;
     return json(res, 200, {
@@ -7131,11 +7218,37 @@ async function handle(req, res) {
     const control = body.control;
     if (control !== "user" && control !== "agent") return json(res, 400, { error: "Pass control: 'user' or 'agent'." });
     markDirty();
+    const handoffCallout =
+      control === "user"
+        ? overlays.get("handoff-callout") ||
+          [...overlays.values()].find(
+            (item) => item.type === "callout" && (item.tone === "warning" || /handoff/i.test(String(item.id || ""))),
+          )
+        : null;
+    const explicitReason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "";
     const out = controlHub.setOwner(
       control,
       typeof body.revision === "number" ? body.revision : undefined,
-      { reason: control === "agent" ? "viewer_return" : "viewer_takeover" },
+      {
+        reason:
+          control === "agent"
+            ? explicitReason || "viewer_return"
+            : explicitReason || (handoffCallout ? "handoff" : "viewer_takeover"),
+      },
     );
+    if (control === "user") {
+      notifyWebhook.emit("handoff", {
+        reason: explicitReason || (handoffCallout ? "handoff_callout" : "agent_handoff"),
+        message:
+          (typeof body.message === "string" && body.message.trim()) ||
+          handoffCallout?.text ||
+          handoffCallout?.title ||
+          "Human action requested.",
+        url: typeof body.url === "string" ? body.url : "",
+        control: out.control,
+        revision: out.revision,
+      });
+    }
     return json(res, 200, out);
   }
 

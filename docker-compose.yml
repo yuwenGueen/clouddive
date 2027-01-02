@@ -75,6 +75,11 @@ services:
       CLOUDDIVE_AUTO_OVERLAY: "${CLOUDDIVE_AUTO_OVERLAY:-1}"
       CLOUDDIVE_DISPLAY_BACKEND: "${CLOUDDIVE_DISPLAY_BACKEND:-auto}"
       CLOUDDIVE_AUDIO: "${CLOUDDIVE_AUDIO:-1}"
+      # Optional generic webhook notifications (leave blank to disable; URL & secret are redacted in /status):
+      # CLOUDDIVE_NOTIFY_WEBHOOK: "${CLOUDDIVE_NOTIFY_WEBHOOK:-}"
+      # CLOUDDIVE_NOTIFY_EVENTS: "${CLOUDDIVE_NOTIFY_EVENTS:-handoff,done,error}"
+      # CLOUDDIVE_NOTIFY_SECRET: "${CLOUDDIVE_NOTIFY_SECRET:-}"
+      # CLOUDDIVE_NOTIFY_TIMEOUT_MS: "${CLOUDDIVE_NOTIFY_TIMEOUT_MS:-5000}"
       # Optional privilege-drop knobs:
       # CLOUDDIVE_DROP_PRIVILEGES: "1"
       # CLOUDDIVE_DESKTOP_USER: "clouddive"

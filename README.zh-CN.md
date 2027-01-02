@@ -69,7 +69,7 @@ docker exec clouddive clouddive-viewer
 | `CLOUDDIVE_SEARCH_ENGINE` | `google` | `auto`、`google`、`baidu`、`bing`、`duckduckgo` |
 | `CLOUDDIVE_VIEWER_LANG` | `auto`（跟浏览器） | `zh` / `en`（网页控制台默认语言，不覆盖用户手动切换） |
 
-需要 Compose 托管（`./docker/deploy.sh up`）、[`docker/Caddyfile.example`](docker/Caddyfile.example) 自动 HTTPS 反代、完整参数与多语端到端同步说明，或接入本机 CLI / MCP（`clouddive init --backend docker`），见 [全量配置参考](docs/CONFIGURATION.md) 与 [进阶配置](docs/advanced-setup.zh-CN.md)。
+需要 Compose 托管（`./docker/deploy.sh up`）、[`docker/Caddyfile.example`](docker/Caddyfile.example) 自动 HTTPS 反代、通用事件 Webhook 通知、完整参数与多语端到端同步说明，或接入本机 CLI / MCP（`clouddive init --backend docker`），见 [全量配置参考](docs/CONFIGURATION.md) 与 [进阶配置](docs/advanced-setup.zh-CN.md)。
 
 ## Level 2 · 一句话交给 AI Agent
 

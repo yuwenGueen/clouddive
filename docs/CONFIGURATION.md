@@ -144,7 +144,97 @@ CloudDive automatically classifies container resources into 4 tiers when `CLOUDD
 
 ---
 
-## 7. Practical Examples
+## 7. Webhook Notifications
+
+CloudDive includes an optional, zero-dependency, non-blocking HTTP/HTTPS webhook notifier (`runtime/notify-webhook.mjs`) so you can route human handoff requests, built-in chat completions/errors, or lifecycle events to Slack, Discord, n8n, PagerDuty, or your own automation endpoint.
+
+Webhook delivery runs asynchronously with bounded concurrency and per-request timeouts—unreachable or slow receivers never block gateway requests, SSE streams, or desktop actions.
+
+| Variable | Type | Default | Valid Values & Security Notes |
+| --- | --- | --- | --- |
+| `CLOUDDIVE_NOTIFY_WEBHOOK` | URL | *(empty / disabled)* | Target `http://` or `https://` endpoint. Treated as sensitive: pass via container `-e` / Secrets (blocked in `/etc/clouddive/config.env`), stripped from child `/exec` & Chrome environments, and strictly redacted to `https://host/***` in `GET /status`, `clouddive doctor --json`, and logs. |
+| `CLOUDDIVE_NOTIFY_EVENTS` | CSV / enum | `handoff,done,error` | Comma-separated subset of `handoff`, `done`, `error`, `control`, `sleep`, `wake`, or `all` / `off` (`none`). Allowed in `/etc/clouddive/config.env`. |
+| `CLOUDDIVE_NOTIFY_SECRET` | string | *(empty)* | Optional HMAC-SHA256 signing secret. When set, every POST includes `X-CloudDive-Timestamp` and `X-CloudDive-Signature`. Pass via `-e` / Secrets only; never logged or returned in plaintext (`[REDACTED]` / `configured: true` in `effectiveConfig`). |
+| `CLOUDDIVE_NOTIFY_TIMEOUT_MS` | int / duration | `5000` | Per-request POST timeout (`1000..15000` ms, or duration strings like `5s`). Allowed in `/etc/clouddive/config.env`. |
+
+### Payload Format
+
+Payloads contain only sanitized summary metadata (never API tokens, signed tickets, cookies, model keys, or raw URL query parameters):
+
+```json
+{
+  "event": "handoff",
+  "timestamp": "2026-06-01T12:00:00.000Z",
+  "version": "1.0.0",
+  "backend": "docker",
+  "host": "desk.example.com",
+  "data": {
+    "reason": "handoff_callout",
+    "message": "Please complete sign-in, then click Return to Agent.",
+    "url": "https://accounts.example.com/login",
+    "control": "user",
+    "revision": 1
+  }
+}
+```
+
+Supported event `data` summaries:
+- `handoff`: `reason`, `message`, sanitized `url` (origin + path only), `control`, `revision`
+- `done`: `durationMs`, `stepsCount`, `iterations`, `reason`, `aborted`, `handoff`, `awaitingReturn`
+- `error`: `durationMs`, `reason`, redacted `error` summary
+- `control`: `control`, `previousOwner`, `revision`, `reason` *(opt-in via `CLOUDDIVE_NOTIFY_EVENTS`)*
+- `sleep` / `wake`: `desktopSleeping`, `reason` *(opt-in via `CLOUDDIVE_NOTIFY_EVENTS`)*
+
+### HMAC-SHA256 Signature Verification
+
+When `CLOUDDIVE_NOTIFY_SECRET` is configured, each webhook request includes:
+- `X-CloudDive-Event`: event name (`handoff`, `done`, `error`, `control`, `sleep`, `wake`, `test`)
+- `X-CloudDive-Timestamp`: Unix timestamp in seconds
+- `X-CloudDive-Signature`: `sha256=<hex(HMAC-SHA256(secret, "${timestamp}.${rawBody}"))>`
+
+Example verification in Node.js:
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+function verifyCloudDiveWebhook(req, rawBody, secret) {
+  const ts = String(req.headers["x-clouddive-timestamp"] || "");
+  const sig = String(req.headers["x-clouddive-signature"] || "");
+  if (!ts || !sig.startsWith("sha256=")) return false;
+  const expected = `sha256=${createHmac("sha256", secret).update(`${ts}.${rawBody}`).digest("hex")}`;
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+```
+
+### Testing Your Webhook (`POST /notify/test`)
+
+Trigger an immediate `event: "test"` delivery via the Bearer-authenticated self-test endpoint:
+
+```sh
+curl -fsS -X POST http://127.0.0.1:18866/notify/test \
+  -H "Authorization: Bearer ${CLOUDDIVE_API_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{}'
+```
+
+Example response (target URL credentials are always redacted):
+
+```json
+{
+  "ok": true,
+  "configured": true,
+  "target": "https://hooks.example.com/***",
+  "status": 200,
+  "latencyMs": 42,
+  "signed": true
+}
+```
+
+---
+
+## 8. Practical Examples
 
 ### Declarative Config File (`/etc/clouddive/config.env`)
 
